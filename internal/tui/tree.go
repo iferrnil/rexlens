@@ -9,33 +9,37 @@ import (
 )
 
 type treeNode struct {
-	name      string
-	fullPath  string
-	isDir     bool
-	fileIdx   int // >= 0 for files, -1 for directories
-	status    string
-	additions int
-	deletions int
-	children  map[string]*treeNode
+	name       string
+	fullPath   string
+	isDir      bool
+	fileIdx    int // >= 0 for changed files, -1 for unchanged files or directories
+	status     string
+	hasChanges bool
+	additions  int
+	deletions  int
+	children   map[string]*treeNode
 }
 
 // treeRow is a single flattened visible row in the sidebar file tree.
 type treeRow struct {
-	path      string
-	label     string
-	depth     int
-	isDir     bool
-	expanded  bool
-	fileIdx   int // >= 0 for files, -1 for directories
-	status    string
-	additions int
-	deletions int
+	path       string
+	label      string
+	depth      int
+	isDir      bool
+	expanded   bool
+	fileIdx    int // >= 0 for changed files, -1 for unchanged files or directories
+	status     string
+	hasChanges bool
+	additions  int
+	deletions  int
 }
 
-// buildTreeRows builds a path-first collapsible tree from changed files, applies
-// single-child directory chain compression, and filters by query (case-insensitive subsequence/substring).
+// buildTreeRows builds a path-first collapsible tree from either all repository files
+// (marking changed files and their ancestor directories, like rexmod/VS Code) or only changed files.
 func buildTreeRows(
 	files []snapshot.FileChange,
+	allFiles []string,
+	showAll bool,
 	collapsed map[string]bool,
 	filterQuery string,
 ) []treeRow {
@@ -46,10 +50,14 @@ func buildTreeRows(
 	}
 
 	query := strings.ToLower(strings.TrimSpace(filterQuery))
-	for idx, f := range files {
-		clean := path.Clean(strings.ReplaceAll(f.Path, "\\", "/"))
+
+	insertPath := func(rawPath string, fileIdx int, status string, adds, dels int) {
+		clean := path.Clean(strings.ReplaceAll(rawPath, "\\", "/"))
+		if clean == "." || clean == "" {
+			return
+		}
 		if query != "" && !fuzzyMatch(strings.ToLower(clean), query) {
-			continue
+			return
 		}
 
 		parts := strings.Split(clean, "/")
@@ -76,13 +84,27 @@ func buildTreeRows(
 			}
 			if isFile {
 				child.isDir = false
-				child.fileIdx = idx
-				child.status = f.Status
-				child.additions = f.Additions
-				child.deletions = f.Deletions
+				if fileIdx >= 0 {
+					child.fileIdx = fileIdx
+					child.status = status
+					child.hasChanges = true
+					child.additions = adds
+					child.deletions = dels
+				}
 			}
 			cur = child
 		}
+	}
+
+	if showAll {
+		for _, p := range allFiles {
+			insertPath(p, -1, "", 0, 0)
+		}
+	}
+
+	// Overlay changed files (including deleted files not present in ls-files).
+	for idx, f := range files {
+		insertPath(f.Path, idx, f.Status, f.Additions, f.Deletions)
 	}
 
 	rollupStats(root)
@@ -92,20 +114,25 @@ func buildTreeRows(
 	return rows
 }
 
-func rollupStats(n *treeNode) (int, int) {
+func rollupStats(n *treeNode) (int, int, bool) {
 	if !n.isDir {
-		return n.additions, n.deletions
+		return n.additions, n.deletions, n.hasChanges
 	}
 	addSum := 0
 	delSum := 0
+	changed := false
 	for _, c := range n.children {
-		a, d := rollupStats(c)
+		a, d, ch := rollupStats(c)
 		addSum += a
 		delSum += d
+		if ch {
+			changed = true
+		}
 	}
 	n.additions = addSum
 	n.deletions = delSum
-	return addSum, delSum
+	n.hasChanges = changed
+	return addSum, delSum, changed
 }
 
 func flattenNode(
@@ -129,14 +156,15 @@ func flattenNode(
 	for _, c := range children {
 		if !c.isDir {
 			*out = append(*out, treeRow{
-				path:      c.fullPath,
-				label:     c.name,
-				depth:     depth,
-				isDir:     false,
-				fileIdx:   c.fileIdx,
-				status:    c.status,
-				additions: c.additions,
-				deletions: c.deletions,
+				path:       c.fullPath,
+				label:      c.name,
+				depth:      depth,
+				isDir:      false,
+				fileIdx:    c.fileIdx,
+				status:     c.status,
+				hasChanges: c.hasChanges,
+				additions:  c.additions,
+				deletions:  c.deletions,
 			})
 			continue
 		}
@@ -158,14 +186,15 @@ func flattenNode(
 
 		isExpanded := forceExpand || !collapsed[cur.fullPath]
 		*out = append(*out, treeRow{
-			path:      cur.fullPath,
-			label:     label,
-			depth:     depth,
-			isDir:     true,
-			expanded:  isExpanded,
-			fileIdx:   -1,
-			additions: cur.additions,
-			deletions: cur.deletions,
+			path:       cur.fullPath,
+			label:      label,
+			depth:      depth,
+			isDir:      true,
+			expanded:   isExpanded,
+			fileIdx:    -1,
+			hasChanges: cur.hasChanges,
+			additions:  cur.additions,
+			deletions:  cur.deletions,
 		})
 
 		if isExpanded {

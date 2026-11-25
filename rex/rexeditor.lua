@@ -52,16 +52,69 @@ local function centered_bounds(w, h)
   return { x, y, w, h }
 end
 
+local function parse_file_url(url)
+  if type(url) ~= "string" then
+    return nil
+  end
+  local path = url:match("^file://[^/]*(/.*)$")
+  if not path then
+    return nil
+  end
+  path = path:gsub("%%(%x%x)", function(hex)
+    return string.char(tonumber(hex, 16))
+  end)
+  return path
+end
+
+local function resolve_focused_cwd(ctx)
+  if not ctx or not ctx.session_id or not ctx.block_id then
+    return nil
+  end
+
+  local ok_proc, pres = pcall(rex.call, "com.superlogical.terminal.process", {
+    session_id = ctx.session_id,
+    block_id = ctx.block_id,
+    args = {},
+  })
+  if ok_proc and type(pres) == "table" then
+    if type(pres.foreground) == "table" and type(pres.foreground.cwd) == "string" and pres.foreground.cwd ~= "" then
+      return pres.foreground.cwd
+    end
+    if type(pres.child) == "table" and type(pres.child.cwd) == "string" and pres.child.cwd ~= "" then
+      return pres.child.cwd
+    end
+  end
+
+  local ok_pwd, pwd_res = pcall(rex.call, "com.superlogical.terminal.pwd", {
+    session_id = ctx.session_id,
+    block_id = ctx.block_id,
+    args = {},
+  })
+  if ok_pwd and type(pwd_res) == "table" and type(pwd_res.pwd) == "string" then
+    return parse_file_url(pwd_res.pwd)
+  end
+
+  return nil
+end
+
 function M.setup(user_opts)
   local config = merge_tables(defaults, user_opts)
 
-  local function rexeditor_block()
+  local function rexeditor_block(ctx)
+    local cmd = { config.bin, "ui", "--tree", config.tree_side }
+    local opts = { command = cmd }
+
+    local cwd = resolve_focused_cwd(ctx)
+    if cwd and cwd ~= "" then
+      opts.cwd = cwd
+      table.insert(cmd, "--repo")
+      table.insert(cmd, cwd)
+    end
+
     return rex.layout.block({
       flavor = shell,
       label = "rexeditor",
-      options = {
-        command = { config.bin, "ui", "--tree", config.tree_side },
-      },
+      options = opts,
     })
   end
 
@@ -70,7 +123,7 @@ function M.setup(user_opts)
       session_id = ctx.session_id,
       bounds = centered_bounds(config.float_width, config.float_height),
       focus = true,
-      layout = rexeditor_block(),
+      layout = rexeditor_block(ctx),
     })
   end
 
@@ -83,7 +136,7 @@ function M.setup(user_opts)
       side = "after",
       ratio = before_ratio,
       focus = true,
-      layout = rexeditor_block(),
+      layout = rexeditor_block(ctx),
     })
   end
 

@@ -63,6 +63,7 @@ type DiffSummary struct {
 	TotalDeletions int          `json:"totalDeletions"`
 	Truncated      bool         `json:"truncated,omitempty"`
 	Files          []FileChange `json:"files"`
+	AllFiles       []string     `json:"allFiles,omitempty"`
 }
 
 // TurnState persists the temporary git tree hashes for Last Turn diffing.
@@ -194,6 +195,8 @@ func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary,
 		totalDel += f.Deletions
 	}
 
+	allFiles := listRepoFiles(ctx, repoDir)
+
 	return DiffSummary{
 		Scope:          scope,
 		BaseRef:        baseRef,
@@ -202,7 +205,62 @@ func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary,
 		TotalAdditions: totalAdd,
 		TotalDeletions: totalDel,
 		Files:          files,
+		AllFiles:       allFiles,
 	}, nil
+}
+
+// listRepoFiles returns tracked and non-ignored untracked repository paths (capped at 10,000).
+func listRepoFiles(ctx context.Context, repoDir string) []string {
+	out, err := runGitBytes(ctx, repoDir, nil, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err != nil || len(out) == 0 {
+		return []string{}
+	}
+
+	const maxAllFiles = 10000
+	parts := bytes.Split(out, []byte{0})
+	result := make([]string, 0, min(len(parts), maxAllFiles))
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		result = append(result, string(p))
+		if len(result) >= maxAllFiles {
+			break
+		}
+	}
+	return result
+}
+
+// ReadFilePreview reads an unchanged file for syntax-highlighted preview in the TUI.
+func ReadFilePreview(repoDir, relPath string) ([]string, bool, bool, error) {
+	fullPath := filepath.Join(repoDir, relPath)
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("stat %q: %w", relPath, err)
+	}
+	if info.Size() > maxFileBytes {
+		return nil, false, true, nil
+	}
+
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("reading %q: %w", relPath, err)
+	}
+
+	// Quick binary check on the first 8KB.
+	probe := data
+	if len(probe) > 8192 {
+		probe = probe[:8192]
+	}
+	if bytes.IndexByte(probe, 0) >= 0 {
+		return nil, true, false, nil
+	}
+
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	if len(lines) > maxFileLines {
+		return nil, false, true, nil
+	}
+	return lines, false, false, nil
 }
 
 func resolveBaseRef(ctx context.Context, repoDir string, scope Scope) (string, error) {

@@ -84,8 +84,9 @@ type Model struct {
 	focused       bool
 	activePane    focusArea
 	showSidebar   bool
+	showAllFiles  bool
 	splitMode     bool
-	selectedIdx   int
+	selectedIdx   int // >= 0 when viewing a changed file, -1 when viewing an unchanged file
 	selectedPath  string
 	collapsedDirs map[string]bool
 	treeRows      []treeRow
@@ -142,7 +143,9 @@ func newModel(opts Options) Model {
 		focused:       true,
 		activePane:    focusDiff,
 		showSidebar:   true,
+		showAllFiles:  true,
 		splitMode:     false,
+		selectedIdx:   -1,
 		rows:          []renderedRow{},
 		theme:         newTheme(true),
 		hl:            newSyntaxHighlighter(),
@@ -295,11 +298,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) reconcileSelection() {
-	if len(m.summary.Files) == 0 {
-		m.selectedIdx = 0
-		m.selectedPath = ""
-		return
-	}
 	if m.selectedPath != "" {
 		for i, f := range m.summary.Files {
 			if f.Path == m.selectedPath || (f.OldPath != "" && f.OldPath == m.selectedPath) {
@@ -308,24 +306,38 @@ func (m *Model) reconcileSelection() {
 				return
 			}
 		}
+		// Keep unchanged file selected if it still exists in AllFiles.
+		if m.showAllFiles {
+			for _, p := range m.summary.AllFiles {
+				if p == m.selectedPath {
+					m.selectedIdx = -1
+					return
+				}
+			}
+		}
 	}
-	if m.selectedIdx >= len(m.summary.Files) {
-		m.selectedIdx = len(m.summary.Files) - 1
-	}
-	if m.selectedIdx < 0 {
+
+	if len(m.summary.Files) > 0 {
 		m.selectedIdx = 0
+		m.selectedPath = m.summary.Files[0].Path
+		return
 	}
-	m.selectedPath = m.summary.Files[m.selectedIdx].Path
+
+	m.selectedIdx = -1
+	if m.showAllFiles && len(m.summary.AllFiles) > 0 {
+		m.selectedPath = m.summary.AllFiles[0]
+		return
+	}
+	m.selectedPath = ""
 }
 
 func (m *Model) rebuildTree() {
-	m.treeRows = buildTreeRows(m.summary.Files, m.collapsedDirs, m.filterQuery)
+	m.treeRows = buildTreeRows(m.summary.Files, m.summary.AllFiles, m.showAllFiles, m.collapsedDirs, m.filterQuery)
 	if m.treeCursor >= len(m.treeRows) {
 		m.treeCursor = max(0, len(m.treeRows)-1)
 	}
-	// Sync treeCursor to selected file if present.
 	for i, r := range m.treeRows {
-		if !r.isDir && r.fileIdx == m.selectedIdx {
+		if !r.isDir && r.path == m.selectedPath {
 			m.treeCursor = i
 			break
 		}
@@ -343,9 +355,9 @@ func (m *Model) activateTreeRow(idx int) {
 		m.rebuildTree()
 		return
 	}
-	if row.fileIdx >= 0 && row.fileIdx < len(m.summary.Files) && row.fileIdx != m.selectedIdx {
+	if row.path != m.selectedPath || row.fileIdx != m.selectedIdx {
 		m.selectedIdx = row.fileIdx
-		m.selectedPath = m.summary.Files[row.fileIdx].Path
+		m.selectedPath = row.path
 		m.diffScroll = 0
 		m.cursorRow = 0
 		m.rebuildDiffRows()
@@ -472,6 +484,17 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusMsg = "File tree moved to left"
 		}
 		return m, nil
+	case "a":
+		m.showAllFiles = !m.showAllFiles
+		if m.showAllFiles {
+			m.statusMsg = "Tree: full repository (changed files marked)"
+		} else {
+			m.statusMsg = "Tree: changed files only"
+		}
+		m.reconcileSelection()
+		m.rebuildTree()
+		m.rebuildDiffRows()
+		return m, nil
 	case "s":
 		m.splitMode = !m.splitMode
 		m.rebuildDiffRows()
@@ -593,10 +616,10 @@ func (m Model) startComment() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) saveCommentCmd(target *snapshot.DiffLine, body string) tea.Cmd {
-	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+	filePath := m.selectedPath
+	if filePath == "" {
 		return nil
 	}
-	filePath := m.summary.Files[m.selectedIdx].Path
 	repoDir := m.repoDir
 
 	side := comments.SideNew
@@ -750,11 +773,10 @@ func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) openExternalEditor() (tea.Model, tea.Cmd) {
-	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+	if m.selectedPath == "" {
 		return m, nil
 	}
-	file := m.summary.Files[m.selectedIdx]
-	absPath := filepath.Join(m.repoDir, file.Path)
+	absPath := filepath.Join(m.repoDir, m.selectedPath)
 
 	editorBin := os.Getenv("VISUAL")
 	if editorBin == "" {
@@ -822,9 +844,9 @@ func (m *Model) moveTreeCursor(delta int) {
 	m.ensureTreeVisible()
 
 	row := m.treeRows[m.treeCursor]
-	if !row.isDir && row.fileIdx >= 0 && row.fileIdx != m.selectedIdx {
+	if !row.isDir && (row.path != m.selectedPath || row.fileIdx != m.selectedIdx) {
 		m.selectedIdx = row.fileIdx
-		m.selectedPath = m.summary.Files[row.fileIdx].Path
+		m.selectedPath = row.path
 		m.diffScroll = 0
 		m.cursorRow = 0
 		m.rebuildDiffRows()
@@ -1025,39 +1047,86 @@ func (m Model) commentsForLine(path string, line snapshot.DiffLine) []comments.C
 
 func (m *Model) rebuildDiffRows() {
 	m.rows = []renderedRow{}
-	if len(m.summary.Files) == 0 || m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
-		return
-	}
-
-	file := m.summary.Files[m.selectedIdx]
 	innerWidth := max(16, m.diffWidth()-5)
 
-	if file.Binary {
-		msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file changed (preview skipped)")
-		m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
-		return
-	}
-	if file.Truncated {
-		msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  File exceeds display limit (>2MB or >50k lines)")
-		m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
-		return
-	}
-
-	useSplit := m.splitMode && innerWidth >= 84
-	for idx, hunk := range file.Hunks {
-		if idx > 0 {
-			m.rows = append(m.rows, renderedRow{text: "", hunkIdx: -1})
+	// Changed file: render full unified/split diff.
+	if m.selectedIdx >= 0 && m.selectedIdx < len(m.summary.Files) {
+		file := m.summary.Files[m.selectedIdx]
+		if file.Binary {
+			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file changed (preview skipped)")
+			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			return
 		}
-		header := lipgloss.NewStyle().
-			Foreground(m.theme.HunkHeader).
-			Bold(true).
-			Render(ansi.Truncate(hunk.Header, innerWidth, "…"))
-		m.rows = append(m.rows, renderedRow{text: header, isHunk: true, hunkIdx: idx})
+		if file.Truncated {
+			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  File exceeds display limit (>2MB or >50k lines)")
+			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			return
+		}
 
-		if useSplit {
-			m.appendSplitHunk(file.Path, idx, hunk, innerWidth)
-		} else {
-			m.appendUnifiedHunk(file.Path, idx, hunk, innerWidth)
+		useSplit := m.splitMode && innerWidth >= 84
+		for idx, hunk := range file.Hunks {
+			if idx > 0 {
+				m.rows = append(m.rows, renderedRow{text: "", hunkIdx: -1})
+			}
+			header := lipgloss.NewStyle().
+				Foreground(m.theme.HunkHeader).
+				Bold(true).
+				Render(ansi.Truncate(hunk.Header, innerWidth, "…"))
+			m.rows = append(m.rows, renderedRow{text: header, isHunk: true, hunkIdx: idx})
+
+			if useSplit {
+				m.appendSplitHunk(file.Path, idx, hunk, innerWidth)
+			} else {
+				m.appendUnifiedHunk(file.Path, idx, hunk, innerWidth)
+			}
+		}
+		return
+	}
+
+	// Unchanged file selected in full-repo tree: render Chroma syntax-highlighted read-only preview.
+	if m.selectedPath != "" {
+		lines, isBin, isTrunc, err := snapshot.ReadFilePreview(m.repoDir, m.selectedPath)
+		if err != nil {
+			msg := lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("  Cannot read file: " + err.Error())
+			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			return
+		}
+		if isBin {
+			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file (preview skipped)")
+			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			return
+		}
+		if isTrunc {
+			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  File exceeds preview limit (>2MB or >50k lines)")
+			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			return
+		}
+
+		codeW := max(8, innerWidth-8)
+		gutterStyle := lipgloss.NewStyle().Foreground(m.theme.LineNumFg)
+		for i, text := range lines {
+			lineObj := snapshot.DiffLine{
+				Kind:    snapshot.LineContext,
+				OldLine: i + 1,
+				NewLine: i + 1,
+				Text:    text,
+			}
+			rendered := m.hl.renderCodeLine(m.selectedPath, lineObj, m.theme, nil, nil)
+			rendered = ansi.Truncate(rendered, codeW, "…")
+			row := gutterStyle.Render(fmt.Sprintf(" %4d │ ", i+1)) + rendered
+			m.rows = append(m.rows, renderedRow{
+				text:    row,
+				hunkIdx: -1,
+				line:    &lineObj,
+			})
+			for _, c := range m.commentsForLine(m.selectedPath, lineObj) {
+				m.rows = append(m.rows, renderedRow{
+					text:      m.renderInlineComment(c, innerWidth),
+					isComment: true,
+					commentID: c.ID,
+					hunkIdx:   -1,
+				})
+			}
 		}
 	}
 }
@@ -1344,7 +1413,7 @@ func (m Model) renderBody() string {
 			Height(h + 2).
 			Render("  Error: " + m.loadErr.Error())
 	}
-	if len(m.summary.Files) == 0 {
+	if len(m.treeRows) == 0 && len(m.summary.Files) == 0 {
 		return lipgloss.NewStyle().
 			Foreground(m.theme.TextMuted).
 			Height(h + 2).
@@ -1384,28 +1453,39 @@ func (m Model) renderSidebar(h int) string {
 			if !r.expanded {
 				arrow = "▸"
 			}
-			dirStyle := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Bold(true)
-			row = " " + indent + dirStyle.Render(arrow+" "+ansi.Truncate(r.label+"/", max(4, innerW-len(indent)-4), "…"))
-		} else {
-			badgeColor := m.theme.StatusMod
-			switch r.status {
-			case "A":
-				badgeColor = m.theme.StatusAdd
-			case "D":
-				badgeColor = m.theme.StatusDel
-			case "R":
-				badgeColor = m.theme.StatusRename
+			dirColor := m.theme.TextMuted
+			dot := ""
+			if r.hasChanges {
+				dirColor = m.theme.TextPrimary
+				dot = " " + lipgloss.NewStyle().Foreground(m.theme.StatusMod).Render("•")
 			}
+			dirStyle := lipgloss.NewStyle().Foreground(dirColor).Bold(true)
+			row = " " + indent + dirStyle.Render(arrow+" "+ansi.Truncate(r.label+"/", max(4, innerW-len(indent)-6), "…")) + dot
+		} else {
 			cmtSuffix := ""
 			if cnt := m.fileOpenCommentCount(r.path); cnt > 0 {
 				cmtSuffix = fmt.Sprintf(" (%d)", cnt)
 			}
-			badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(r.status)
-			text := ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…")
-			row = " " + indent + badge + " " + text
+			if r.hasChanges {
+				badgeColor := m.theme.StatusMod
+				switch r.status {
+				case "A":
+					badgeColor = m.theme.StatusAdd
+				case "D":
+					badgeColor = m.theme.StatusDel
+				case "R":
+					badgeColor = m.theme.StatusRename
+				}
+				badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(r.status)
+				text := lipgloss.NewStyle().Foreground(badgeColor).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
+				row = " " + indent + badge + " " + text
+			} else {
+				text := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
+				row = " " + indent + "  " + text
+			}
 		}
 
-		isSelected := (!r.isDir && r.fileIdx == m.selectedIdx) || (m.activePane == focusFiles && i == m.treeCursor)
+		isSelected := (!r.isDir && r.path == m.selectedPath) || (m.activePane == focusFiles && i == m.treeCursor)
 		if isSelected {
 			vis := ansi.StringWidth(row)
 			if vis < innerW {
@@ -1498,12 +1578,15 @@ func (m Model) renderFooter() string {
 	}
 
 	fileInfo := ""
-	if len(m.summary.Files) > 0 && m.selectedIdx < len(m.summary.Files) {
-		f := m.summary.Files[m.selectedIdx]
-		fileInfo = fmt.Sprintf(" %s (%d/%d)  ", f.Path, m.selectedIdx+1, len(m.summary.Files))
+	if m.selectedPath != "" {
+		fileInfo = fmt.Sprintf(" %s  ", m.selectedPath)
 	}
 
-	keys := "j/k move · / filter · c/t/D comment · x/X revert · e $EDITOR · s split · b/B tree · 1/2/3 scope · q quit"
+	treeMode := "all"
+	if !m.showAllFiles {
+		treeMode = "changed"
+	}
+	keys := fmt.Sprintf("j/k · / filter · a %s · c/t/D comment · x/X revert · e $EDITOR · s split · b/B tree · 1/2/3 · q", treeMode)
 	line := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(fileInfo) +
 		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(keys)
 	return ansi.Truncate(line, m.width, "…")
