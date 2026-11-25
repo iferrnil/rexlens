@@ -9,12 +9,13 @@ import (
 	"github.com/lang/rexeditor/internal/snapshot"
 )
 
-func TestModelResponsiveLayoutAndRender(t *testing.T) {
+func TestModelResponsiveLayoutAndTreeSideToggle(t *testing.T) {
 	t.Parallel()
 
 	m := newModel(Options{
-		RepoDir: ".",
-		Scope:   snapshot.ScopeUncommitted,
+		RepoDir:  ".",
+		Scope:    snapshot.ScopeUncommitted,
+		TreeSide: TreeLeft,
 	})
 
 	summary := snapshot.DiffSummary{
@@ -49,12 +50,26 @@ func TestModelResponsiveLayoutAndRender(t *testing.T) {
 	next, _ := m.Update(diffLoadedMsg{summary: summary})
 	m = next.(Model)
 
-	// Wide pane shows sidebar + diff.
+	// Wide pane shows sidebar on left.
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	m = next.(Model)
-	if !m.sidebarVisible() {
-		t.Fatalf("expected sidebar to be visible at width 120")
+	if !m.sidebarVisible() || m.treeSide != TreeLeft {
+		t.Fatalf("expected left sidebar visible at width 120, got side=%s", m.treeSide)
 	}
+	if !m.isPointInSidebar(5) || m.isPointInSidebar(115) {
+		t.Fatalf("unexpected hit-testing for left sidebar")
+	}
+
+	// Shift+B flips sidebar to right.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "B"})
+	m = next.(Model)
+	if m.treeSide != TreeRight {
+		t.Fatalf("expected treeSide to flip to right, got %s", m.treeSide)
+	}
+	if m.isPointInSidebar(5) || !m.isPointInSidebar(115) {
+		t.Fatalf("unexpected hit-testing for right sidebar")
+	}
+
 	view := m.View()
 	if !strings.Contains(view.Content, "main.go") {
 		t.Fatalf("expected rendered view to contain file name main.go")

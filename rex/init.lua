@@ -16,6 +16,9 @@ local config = {
   -- Default open mode for Cmd+Shift+F: "float" | "split"
   default_mode = "float",
 
+  -- File tree sidebar position: "left" | "right" (can also flip live inside TUI with Shift+B)
+  tree_side = "left",
+
   -- Floating pane size as fractions of window size (auto-centered).
   -- 0.90 x 0.90 leaves breathing room around the edges while fitting sidebar tree + split diff.
   float_width = 0.90,
@@ -38,7 +41,7 @@ local function rexeditor_block()
     flavor = shell,
     label = "rexeditor",
     options = {
-      command = { config.bin },
+      command = { config.bin, "ui", "--tree", config.tree_side },
     },
   })
 end

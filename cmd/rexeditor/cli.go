@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/lang/rexeditor/internal/comments"
 	"github.com/lang/rexeditor/internal/hook"
@@ -39,6 +40,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runComments(rest, stdout, stderr)
 	case "hook":
 		return runHook(ctx, rest, stderr)
+	case "install":
+		return runInstall(rest, stdout, stderr)
 	default:
 		printUsage(stderr)
 		return fmt.Errorf("%w: %q", errUnknownCommand, subcmd)
@@ -51,14 +54,16 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) error {
 
 	scope := fs.String("scope", string(snapshot.ScopeUncommitted), "diff scope: last-turn|uncommitted|branch")
 	repoDir := fs.String("repo", ".", "path to git repository")
+	treeSide := fs.String("tree", string(tui.TreeLeft), "file tree position: left|right")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parsing ui flags: %w", err)
 	}
 
 	return tui.Run(ctx, tui.Options{
-		RepoDir: *repoDir,
-		Scope:   snapshot.Scope(*scope),
+		RepoDir:  *repoDir,
+		Scope:    snapshot.Scope(*scope),
+		TreeSide: tui.TreeSide(*treeSide),
 	})
 }
 
@@ -126,6 +131,41 @@ func runHook(ctx context.Context, args []string, stderr io.Writer) error {
 	return nil
 }
 
+func runInstall(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	agent := fs.String("agent", "all", "agent to configure: agy|claude|codex|all")
+	repoDir := fs.String("repo", ".", "path to git repository")
+
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parsing install flags: %w", err)
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		exePath = "rexeditor"
+	}
+
+	targets := []hook.Agent{}
+	if *agent == "all" {
+		targets = []hook.Agent{hook.AgentAgy, hook.AgentClaude, hook.AgentCodex}
+	} else {
+		targets = []hook.Agent{hook.Agent(*agent)}
+	}
+
+	results := make([]hook.InstallResult, 0, len(targets))
+	for _, a := range targets {
+		res, err := hook.Install(*repoDir, a, exePath)
+		if err != nil {
+			return fmt.Errorf("installing %s hooks: %w", a, err)
+		}
+		results = append(results, res)
+	}
+
+	return writeJSON(stdout, results)
+}
+
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -139,9 +179,10 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "rexeditor - Rex translucent Diff viewer & Agent review sidebar")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Usage:")
-	_, _ = fmt.Fprintln(w, "  rexeditor [ui]     [--scope last-turn|uncommitted|branch] [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexeditor [ui]     [--scope last-turn|uncommitted|branch] [--tree left|right] [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor diff     [--scope last-turn|uncommitted|branch] [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor comments [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor hook     --agent agy|claude|codex --event turn-start|turn-end|after-edit [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexeditor install  --agent agy|claude|codex|all [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor version")
 }

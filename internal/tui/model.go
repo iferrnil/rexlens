@@ -5,14 +5,27 @@ import (
 	"context"
 	"fmt"
 	"image/color"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/lang/rexeditor/internal/comments"
 	"github.com/lang/rexeditor/internal/snapshot"
+)
+
+// TreeSide controls whether the changed-files sidebar renders on the left or right.
+type TreeSide string
+
+// Supported sidebar positions.
+const (
+	TreeLeft  TreeSide = "left"
+	TreeRight TreeSide = "right"
 )
 
 type focusArea int
@@ -23,28 +36,42 @@ const (
 )
 
 type diffLoadedMsg struct {
-	summary snapshot.DiffSummary
-	err     error
+	summary  snapshot.DiffSummary
+	comments []comments.Comment
+	err      error
+}
+
+type actionDoneMsg struct {
+	status string
+	reload bool
+	err    error
 }
 
 type renderedRow struct {
-	text   string
-	isHunk bool
+	text      string
+	isHunk    bool
+	isComment bool
+	hunkIdx   int
+	line      *snapshot.DiffLine
 }
 
 // Options configures the TUI startup state.
 type Options struct {
-	RepoDir string
-	Scope   snapshot.Scope
+	RepoDir  string
+	Scope    snapshot.Scope
+	TreeSide TreeSide
 }
 
 // Model holds the state of the Bubble Tea v2 diff viewer.
 type Model struct {
 	repoDir     string
 	scope       snapshot.Scope
+	treeSide    TreeSide
 	summary     snapshot.DiffSummary
+	comments    []comments.Comment
 	loadErr     error
 	loading     bool
+	statusMsg   string
 	width       int
 	height      int
 	focused     bool
@@ -54,9 +81,16 @@ type Model struct {
 	selectedIdx int
 	fileScroll  int
 	diffScroll  int
+	cursorRow   int
 	rows        []renderedRow
 	theme       Theme
 	hl          *syntaxHighlighter
+
+	// Inline comment input state.
+	commentMode   bool
+	commentInput  string
+	commentTarget *snapshot.DiffLine
+	quitConfirm   bool
 }
 
 // Run starts the interactive Bubble Tea v2 TUI program.
@@ -66,6 +100,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if opts.Scope == "" {
 		opts.Scope = snapshot.ScopeUncommitted
+	}
+	if opts.TreeSide != TreeRight {
+		opts.TreeSide = TreeLeft
 	}
 
 	m := newModel(opts)
@@ -77,9 +114,15 @@ func Run(ctx context.Context, opts Options) error {
 }
 
 func newModel(opts Options) Model {
+	side := opts.TreeSide
+	if side != TreeRight {
+		side = TreeLeft
+	}
 	return Model{
 		repoDir:     opts.RepoDir,
 		scope:       opts.Scope,
+		treeSide:    side,
+		comments:    []comments.Comment{},
 		loading:     true,
 		focused:     true,
 		activePane:  focusDiff,
@@ -91,7 +134,7 @@ func newModel(opts Options) Model {
 	}
 }
 
-// Init queries the Rex terminal background color (OSC 11) and loads the initial diff.
+// Init queries the Rex terminal background color (OSC 11) and loads the initial diff + comments.
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		tea.RequestBackgroundColor,
@@ -102,11 +145,19 @@ func (m Model) Init() tea.Cmd {
 func loadDiffCmd(repoDir string, scope snapshot.Scope) tea.Cmd {
 	return func() tea.Msg {
 		summary, err := snapshot.ComputeDiff(context.Background(), repoDir, scope)
-		return diffLoadedMsg{summary: summary, err: err}
+		if err != nil {
+			return diffLoadedMsg{err: err}
+		}
+		store := comments.NewStore(repoDir)
+		cmts, cErr := store.Load()
+		if cErr != nil {
+			cmts = []comments.Comment{}
+		}
+		return diffLoadedMsg{summary: summary, comments: cmts}
 	}
 }
 
-// Update handles keyboard, mouse, resize, focus, and async diff messages.
+// Update handles keyboard, mouse, resize, focus, and async diff/review messages.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -133,11 +184,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.loadErr = msg.err
 		if msg.err == nil {
 			m.summary = msg.summary
+			m.comments = msg.comments
 			if m.selectedIdx >= len(m.summary.Files) {
 				m.selectedIdx = max(0, len(m.summary.Files)-1)
 			}
-			m.diffScroll = 0
 			m.rebuildDiffRows()
+			m.clampCursor()
+		}
+		return m, nil
+
+	case actionDoneMsg:
+		if msg.err != nil {
+			m.statusMsg = "Error: " + msg.err.Error()
+			return m, nil
+		}
+		m.statusMsg = msg.status
+		if msg.reload {
+			m.loading = true
+			return m, loadDiffCmd(m.repoDir, m.scope)
 		}
 		return m, nil
 
@@ -146,35 +210,90 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Button == tea.MouseWheelUp {
 			delta = -3
 		}
-		if m.sidebarVisible() && msg.X < m.sidebarWidth() {
+		if m.isPointInSidebar(msg.X) {
 			m.moveFileSelection(delta / 3)
 		} else {
-			m.scrollDiff(delta)
+			m.moveCursor(delta)
 		}
 		return m, nil
 
 	case tea.MouseClickMsg:
-		if msg.Button == tea.MouseLeft && m.sidebarVisible() && msg.X < m.sidebarWidth() {
-			// Header takes 2 rows, sidebar border takes 1 row.
+		if msg.Button == tea.MouseLeft && m.isPointInSidebar(msg.X) {
 			row := msg.Y - 3 + m.fileScroll
 			if row >= 0 && row < len(m.summary.Files) && row != m.selectedIdx {
 				m.selectedIdx = row
 				m.diffScroll = 0
+				m.cursorRow = 0
 				m.rebuildDiffRows()
 			}
 		}
 		return m, nil
 
 	case tea.KeyPressMsg:
+		if m.commentMode {
+			return m.handleCommentKey(msg)
+		}
 		return m.handleKey(msg)
 	}
 
 	return m, nil
 }
 
-func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
-	case "q", "ctrl+c":
+	case "esc":
+		m.commentMode = false
+		m.commentInput = ""
+		m.commentTarget = nil
+		m.statusMsg = "Comment cancelled"
+		return m, nil
+	case "enter":
+		body := strings.TrimSpace(m.commentInput)
+		target := m.commentTarget
+		m.commentMode = false
+		m.commentInput = ""
+		m.commentTarget = nil
+		if body == "" || target == nil {
+			return m, nil
+		}
+		return m, m.saveCommentCmd(target, body)
+	case "backspace":
+		runes := []rune(m.commentInput)
+		if len(runes) > 0 {
+			m.commentInput = string(runes[:len(runes)-1])
+		}
+		return m, nil
+	default:
+		if msg.Text != "" {
+			m.commentInput += msg.Text
+		}
+		return m, nil
+	}
+}
+
+func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if m.quitConfirm {
+		if key == "q" || key == "ctrl+c" {
+			return m, tea.Quit
+		}
+		m.quitConfirm = false
+		m.statusMsg = ""
+		if key == "esc" {
+			return m, nil
+		}
+	}
+
+	switch key {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "q":
+		if openCnt := m.openCommentCount(); openCnt > 0 {
+			m.quitConfirm = true
+			m.statusMsg = fmt.Sprintf("%d open comment(s) pending — press q again to quit, Esc to stay", openCnt)
+			return m, nil
+		}
 		return m, tea.Quit
 	case "tab":
 		if m.sidebarVisible() {
@@ -192,6 +311,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.rebuildDiffRows()
 		return m, nil
+	case "B":
+		if m.treeSide == TreeLeft {
+			m.treeSide = TreeRight
+			m.statusMsg = "File tree moved to right"
+		} else {
+			m.treeSide = TreeLeft
+			m.statusMsg = "File tree moved to left"
+		}
+		return m, nil
 	case "s":
 		m.splitMode = !m.splitMode
 		m.rebuildDiffRows()
@@ -204,6 +332,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.switchScope(snapshot.ScopeBranch)
 	case "r":
 		m.loading = true
+		m.statusMsg = "Reloading..."
 		return m, loadDiffCmd(m.repoDir, m.scope)
 	case "[":
 		m.moveFileSelection(-1)
@@ -221,26 +350,28 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.activePane == focusFiles && m.sidebarVisible() {
 			m.moveFileSelection(1)
 		} else {
-			m.scrollDiff(1)
+			m.moveCursor(1)
 		}
 		return m, nil
 	case "k", "up":
 		if m.activePane == focusFiles && m.sidebarVisible() {
 			m.moveFileSelection(-1)
 		} else {
-			m.scrollDiff(-1)
+			m.moveCursor(-1)
 		}
 		return m, nil
 	case "d", "ctrl+d", "pgdown":
-		m.scrollDiff(max(1, m.contentHeight()/2))
+		m.moveCursor(max(1, m.contentHeight()/2))
 		return m, nil
 	case "u", "ctrl+u", "pgup":
-		m.scrollDiff(-max(1, m.contentHeight()/2))
+		m.moveCursor(-max(1, m.contentHeight()/2))
 		return m, nil
 	case "g", "home":
+		m.cursorRow = 0
 		m.diffScroll = 0
 		return m, nil
 	case "G", "end":
+		m.cursorRow = max(0, len(m.rows)-1)
 		m.diffScroll = m.maxDiffScroll()
 		return m, nil
 	case "enter":
@@ -248,9 +379,172 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.activePane = focusDiff
 		}
 		return m, nil
+	case "c":
+		return m.startComment()
+	case "x":
+		return m.revertCurrentHunk()
+	case "X":
+		return m.revertCurrentFile()
+	case "e":
+		return m.openExternalEditor()
 	}
 
 	return m, nil
+}
+
+func (m Model) startComment() (tea.Model, tea.Cmd) {
+	if len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
+		return m, nil
+	}
+	target := m.rows[m.cursorRow].line
+	if target == nil {
+		m.statusMsg = "Move cursor to a code line to add a comment"
+		return m, nil
+	}
+	m.commentMode = true
+	m.commentInput = ""
+	m.commentTarget = target
+	m.statusMsg = ""
+	return m, nil
+}
+
+func (m Model) saveCommentCmd(target *snapshot.DiffLine, body string) tea.Cmd {
+	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+		return nil
+	}
+	filePath := m.summary.Files[m.selectedIdx].Path
+	repoDir := m.repoDir
+
+	side := comments.SideNew
+	lineNo := target.NewLine
+	if target.Kind == snapshot.LineDel {
+		side = comments.SideOld
+		lineNo = target.OldLine
+	}
+
+	return func() tea.Msg {
+		store := comments.NewStore(repoDir)
+		existing, err := store.Load()
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+
+		now := time.Now().UTC()
+		item := comments.Comment{
+			ID:          fmt.Sprintf("c-%d", now.UnixNano()),
+			Path:        filePath,
+			Side:        side,
+			StartLine:   lineNo,
+			EndLine:     lineNo,
+			Snippet:     target.Text,
+			ContextHash: comments.HashContext(target.Text),
+			Body:        body,
+			Status:      comments.StatusOpen,
+			Author:      "human",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		existing = append(existing, item)
+		if err := store.Save(existing); err != nil {
+			return actionDoneMsg{err: err}
+		}
+
+		return actionDoneMsg{
+			status: fmt.Sprintf("Saved comment on %s:%d", filepath.Base(filePath), lineNo),
+			reload: true,
+		}
+	}
+}
+
+func (m Model) revertCurrentHunk() (tea.Model, tea.Cmd) {
+	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) || len(m.rows) == 0 {
+		return m, nil
+	}
+	file := m.summary.Files[m.selectedIdx]
+	hunkIdx := m.rows[m.cursorRow].hunkIdx
+	if hunkIdx < 0 || hunkIdx >= len(file.Hunks) {
+		m.statusMsg = "Move cursor inside a hunk to revert it"
+		return m, nil
+	}
+	repoDir := m.repoDir
+
+	return m, func() tea.Msg {
+		if err := snapshot.RevertHunk(context.Background(), repoDir, file, hunkIdx); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			status: fmt.Sprintf("Reverted hunk #%d of %s", hunkIdx+1, filepath.Base(file.Path)),
+			reload: true,
+		}
+	}
+}
+
+func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
+	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+		return m, nil
+	}
+	file := m.summary.Files[m.selectedIdx]
+	repoDir := m.repoDir
+	baseRef := m.summary.BaseRef
+
+	return m, func() tea.Msg {
+		if err := snapshot.RevertFile(context.Background(), repoDir, baseRef, file); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			status: fmt.Sprintf("Reverted file %s", filepath.Base(file.Path)),
+			reload: true,
+		}
+	}
+}
+
+func (m Model) openExternalEditor() (tea.Model, tea.Cmd) {
+	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+		return m, nil
+	}
+	file := m.summary.Files[m.selectedIdx]
+	absPath := filepath.Join(m.repoDir, file.Path)
+
+	editorBin := os.Getenv("VISUAL")
+	if editorBin == "" {
+		editorBin = os.Getenv("EDITOR")
+	}
+	if editorBin == "" {
+		editorBin = "vi"
+	}
+
+	lineNo := 1
+	if m.cursorRow >= 0 && m.cursorRow < len(m.rows) && m.rows[m.cursorRow].line != nil {
+		if l := m.rows[m.cursorRow].line.NewLine; l > 0 {
+			lineNo = l
+		}
+	}
+
+	args := buildEditorArgs(editorBin, absPath, lineNo)
+	cmd := exec.Command(editorBin, args...)
+	return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			status: fmt.Sprintf("Returned from %s", filepath.Base(editorBin)),
+			reload: true,
+		}
+	})
+}
+
+func buildEditorArgs(editorBin, path string, lineNo int) []string {
+	base := filepath.Base(editorBin)
+	switch base {
+	case "vi", "vim", "nvim", "nano":
+		return []string{fmt.Sprintf("+%d", lineNo), path}
+	case "hx", "helix":
+		return []string{fmt.Sprintf("%s:%d", path, lineNo)}
+	case "code", "cursor":
+		return []string{"--wait", "--goto", fmt.Sprintf("%s:%d", path, lineNo)}
+	default:
+		return []string{path}
+	}
 }
 
 func (m Model) switchScope(scope snapshot.Scope) (tea.Model, tea.Cmd) {
@@ -278,6 +572,7 @@ func (m *Model) moveFileSelection(delta int) {
 	}
 	m.selectedIdx = next
 	m.diffScroll = 0
+	m.cursorRow = 0
 	m.ensureFileVisible()
 	m.rebuildDiffRows()
 }
@@ -295,10 +590,32 @@ func (m *Model) ensureFileVisible() {
 	}
 }
 
-func (m *Model) scrollDiff(delta int) {
-	m.diffScroll += delta
-	if m.diffScroll < 0 {
+func (m *Model) moveCursor(delta int) {
+	if len(m.rows) == 0 {
+		return
+	}
+	m.cursorRow += delta
+	m.clampCursor()
+}
+
+func (m *Model) clampCursor() {
+	if len(m.rows) == 0 {
+		m.cursorRow = 0
 		m.diffScroll = 0
+		return
+	}
+	if m.cursorRow < 0 {
+		m.cursorRow = 0
+	}
+	if m.cursorRow >= len(m.rows) {
+		m.cursorRow = len(m.rows) - 1
+	}
+	h := m.contentHeight()
+	if m.cursorRow < m.diffScroll {
+		m.diffScroll = m.cursorRow
+	}
+	if m.cursorRow >= m.diffScroll+h {
+		m.diffScroll = m.cursorRow - h + 1
 	}
 	if maxS := m.maxDiffScroll(); m.diffScroll > maxS {
 		m.diffScroll = maxS
@@ -310,17 +627,19 @@ func (m *Model) jumpHunk(dir int) {
 		return
 	}
 	if dir > 0 {
-		for i := m.diffScroll + 1; i < len(m.rows); i++ {
+		for i := m.cursorRow + 1; i < len(m.rows); i++ {
 			if m.rows[i].isHunk {
-				m.diffScroll = min(i, m.maxDiffScroll())
+				m.cursorRow = i
+				m.clampCursor()
 				return
 			}
 		}
 		return
 	}
-	for i := m.diffScroll - 1; i >= 0; i-- {
+	for i := m.cursorRow - 1; i >= 0; i-- {
 		if m.rows[i].isHunk {
-			m.diffScroll = i
+			m.cursorRow = i
+			m.clampCursor()
 			return
 		}
 	}
@@ -336,6 +655,16 @@ func (m Model) maxDiffScroll() int {
 
 func (m Model) sidebarVisible() bool {
 	return m.showSidebar && m.width >= 76
+}
+
+func (m Model) isPointInSidebar(x int) bool {
+	if !m.sidebarVisible() {
+		return false
+	}
+	if m.treeSide == TreeRight {
+		return x >= m.diffWidth()
+	}
+	return x < m.sidebarWidth()
 }
 
 func (m Model) sidebarWidth() int {
@@ -361,12 +690,46 @@ func (m Model) diffWidth() int {
 }
 
 func (m Model) contentHeight() int {
-	// Reserve 2 lines for header, 1 line for footer, 2 lines for box borders.
 	h := m.height - 5
 	if h < 1 {
 		return 1
 	}
 	return h
+}
+
+func (m Model) openCommentCount() int {
+	count := 0
+	for _, c := range m.comments {
+		if c.Status == comments.StatusOpen {
+			count++
+		}
+	}
+	return count
+}
+
+func (m Model) fileOpenCommentCount(path string) int {
+	count := 0
+	for _, c := range m.comments {
+		if c.Path == path && c.Status == comments.StatusOpen {
+			count++
+		}
+	}
+	return count
+}
+
+func (m Model) commentsForLine(path string, line snapshot.DiffLine) []comments.Comment {
+	out := []comments.Comment{}
+	for _, c := range m.comments {
+		if c.Path != path {
+			continue
+		}
+		matchOld := c.Side == comments.SideOld && line.OldLine > 0 && line.OldLine == c.StartLine
+		matchNew := c.Side == comments.SideNew && line.NewLine > 0 && line.NewLine == c.StartLine
+		if matchOld || matchNew {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (m *Model) rebuildDiffRows() {
@@ -376,43 +739,46 @@ func (m *Model) rebuildDiffRows() {
 	}
 
 	file := m.summary.Files[m.selectedIdx]
-	innerWidth := max(16, m.diffWidth()-4)
+	innerWidth := max(16, m.diffWidth()-5) // leave 1 col for cursor marker
 
 	if file.Binary {
 		msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file changed (preview skipped)")
-		m.rows = append(m.rows, renderedRow{text: msg})
+		m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
 		return
 	}
 	if file.Truncated {
 		msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  File exceeds display limit (>2MB or >50k lines)")
-		m.rows = append(m.rows, renderedRow{text: msg})
+		m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
 		return
 	}
 
 	useSplit := m.splitMode && innerWidth >= 84
 	for idx, hunk := range file.Hunks {
 		if idx > 0 {
-			m.rows = append(m.rows, renderedRow{text: ""})
+			m.rows = append(m.rows, renderedRow{text: "", hunkIdx: -1})
 		}
 		header := lipgloss.NewStyle().
 			Foreground(m.theme.HunkHeader).
 			Bold(true).
 			Render(ansi.Truncate(hunk.Header, innerWidth, "…"))
-		m.rows = append(m.rows, renderedRow{text: header, isHunk: true})
+		m.rows = append(m.rows, renderedRow{text: header, isHunk: true, hunkIdx: idx})
 
 		if useSplit {
-			m.appendSplitHunk(file.Path, hunk, innerWidth)
+			m.appendSplitHunk(file.Path, idx, hunk, innerWidth)
 		} else {
-			m.appendUnifiedHunk(file.Path, hunk, innerWidth)
+			m.appendUnifiedHunk(file.Path, idx, hunk, innerWidth)
 		}
 	}
 }
 
-func (m *Model) appendUnifiedHunk(path string, hunk snapshot.Hunk, width int) {
-	gutterW := 11 // " 1234 1234 "
+func (m *Model) appendUnifiedHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
+	gutterW := 11
 	codeW := max(8, width-gutterW-2)
 
-	for _, line := range hunk.Lines {
+	for i := range hunk.Lines {
+		line := hunk.Lines[i]
+		lineCopy := line
+
 		oldStr := "    "
 		if line.OldLine > 0 {
 			oldStr = fmt.Sprintf("%4d", line.OldLine)
@@ -453,7 +819,6 @@ func (m *Model) appendUnifiedHunk(path string, hunk snapshot.Hunk, width int) {
 		renderedCode := m.hl.renderCodeLine(path, line, m.theme, lineBg, wordBg)
 		renderedCode = ansi.Truncate(renderedCode, codeW, "…")
 
-		// Pad tinted diff lines to full pane width for clean visual bands.
 		if lineBg != nil {
 			vis := ansi.StringWidth(renderedCode)
 			if vis < codeW {
@@ -463,20 +828,33 @@ func (m *Model) appendUnifiedHunk(path string, hunk snapshot.Hunk, width int) {
 		}
 
 		row := gutterStyle.Render(" "+oldStr+" "+newStr+" ") + markStyle.Render(marker+" ") + renderedCode
-		m.rows = append(m.rows, renderedRow{text: row})
+		m.rows = append(m.rows, renderedRow{
+			text:    row,
+			hunkIdx: hunkIdx,
+			line:    &lineCopy,
+		})
+
+		for _, c := range m.commentsForLine(path, line) {
+			m.rows = append(m.rows, renderedRow{
+				text:      m.renderInlineComment(c, width),
+				isComment: true,
+				hunkIdx:   hunkIdx,
+			})
+		}
 	}
 }
 
-func (m *Model) appendSplitHunk(path string, hunk snapshot.Hunk, width int) {
+func (m *Model) appendSplitHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
 	sep := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render(" │ ")
 	colW := max(10, (width-3)/2)
 
 	lines := hunk.Lines
 	for i := 0; i < len(lines); {
 		if lines[i].Kind == snapshot.LineContext {
-			left := m.renderSplitCell(path, &lines[i], colW, true)
-			right := m.renderSplitCell(path, &lines[i], colW, false)
-			m.rows = append(m.rows, renderedRow{text: left + sep + right})
+			lineCopy := lines[i]
+			left := m.renderSplitCell(path, &lineCopy, colW, true)
+			right := m.renderSplitCell(path, &lineCopy, colW, false)
+			m.rows = append(m.rows, renderedRow{text: left + sep + right, hunkIdx: hunkIdx, line: &lineCopy})
 			i++
 			continue
 		}
@@ -497,15 +875,20 @@ func (m *Model) appendSplitHunk(path string, hunk snapshot.Hunk, width int) {
 		for k := range rows {
 			var leftLine *snapshot.DiffLine
 			var rightLine *snapshot.DiffLine
+			var primary *snapshot.DiffLine
 			if delStart+k < delEnd {
-				leftLine = &lines[delStart+k]
+				lc := lines[delStart+k]
+				leftLine = &lc
+				primary = leftLine
 			}
 			if addStart+k < addEnd {
-				rightLine = &lines[addStart+k]
+				rc := lines[addStart+k]
+				rightLine = &rc
+				primary = rightLine
 			}
 			left := m.renderSplitCell(path, leftLine, colW, true)
 			right := m.renderSplitCell(path, rightLine, colW, false)
-			m.rows = append(m.rows, renderedRow{text: left + sep + right})
+			m.rows = append(m.rows, renderedRow{text: left + sep + right, hunkIdx: hunkIdx, line: primary})
 		}
 	}
 }
@@ -553,6 +936,24 @@ func (m *Model) renderSplitCell(path string, line *snapshot.DiffLine, colW int, 
 	}
 
 	return gutterStyle.Render(numStr+" ") + code
+}
+
+func (m Model) renderInlineComment(c comments.Comment, width int) string {
+	badgeColor := m.theme.StatusMod
+	switch c.Status {
+	case comments.StatusResolved:
+		badgeColor = m.theme.StatusAdd
+	case comments.StatusStale:
+		badgeColor = m.theme.StatusDel
+	}
+
+	badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render("[" + string(c.Status) + "]")
+	body := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(" " + c.Body)
+	box := lipgloss.NewStyle().
+		Background(m.theme.AccentBg).
+		Padding(0, 1).
+		Render("↳ " + badge + body)
+	return "   " + ansi.Truncate(box, max(10, width-4), "…")
 }
 
 // View renders the translucent Bubble Tea v2 view.
@@ -614,6 +1015,13 @@ func (m Model) renderHeader() string {
 		lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render(fmt.Sprintf("-%d", m.summary.TotalDeletions)),
 	)
 
+	if openCnt := m.openCommentCount(); openCnt > 0 {
+		stats += "  " + lipgloss.NewStyle().
+			Foreground(m.theme.StatusMod).
+			Bold(true).
+			Render(fmt.Sprintf("• %d open", openCnt))
+	}
+
 	modeLabel := "unified"
 	if m.splitMode {
 		modeLabel = "split"
@@ -651,6 +1059,9 @@ func (m Model) renderBody() string {
 	}
 
 	sidebar := m.renderSidebar(h)
+	if m.treeSide == TreeRight {
+		return lipgloss.JoinHorizontal(lipgloss.Top, diffPane, sidebar)
+	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, sidebar, diffPane)
 }
 
@@ -684,8 +1095,13 @@ func (m Model) renderSidebar(h int) string {
 			display = f.Path
 		}
 
+		cmtSuffix := ""
+		if cnt := m.fileOpenCommentCount(f.Path); cnt > 0 {
+			cmtSuffix = fmt.Sprintf(" (%d)", cnt)
+		}
+
 		badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(f.Status)
-		text := ansi.Truncate(display, max(4, innerW-4), "…")
+		text := ansi.Truncate(display+cmtSuffix, max(4, innerW-4), "…")
 		row := " " + badge + " " + text
 
 		if i == m.selectedIdx {
@@ -727,7 +1143,11 @@ func (m Model) renderDiffPane(h int) string {
 	start := min(m.diffScroll, len(m.rows))
 	end := min(len(m.rows), start+h)
 	for i := start; i < end; i++ {
-		lines = append(lines, m.rows[i].text)
+		prefix := " "
+		if i == m.cursorRow {
+			prefix = lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("▸")
+		}
+		lines = append(lines, prefix+m.rows[i].text)
 	}
 	for len(lines) < h {
 		lines = append(lines, "")
@@ -742,13 +1162,39 @@ func (m Model) renderDiffPane(h int) string {
 }
 
 func (m Model) renderFooter() string {
+	if m.commentMode && m.commentTarget != nil {
+		lineNo := m.commentTarget.NewLine
+		if m.commentTarget.Kind == snapshot.LineDel {
+			lineNo = m.commentTarget.OldLine
+		}
+		prompt := lipgloss.NewStyle().
+			Foreground(m.theme.Accent).
+			Bold(true).
+			Render(fmt.Sprintf(" Comment :%d > ", lineNo))
+		input := lipgloss.NewStyle().
+			Foreground(m.theme.TextPrimary).
+			Render(m.commentInput + "█")
+		hint := lipgloss.NewStyle().
+			Foreground(m.theme.TextMuted).
+			Render("  [Enter save · Esc cancel]")
+		return ansi.Truncate(prompt+input+hint, m.width, "…")
+	}
+
+	if m.statusMsg != "" {
+		return ansi.Truncate(
+			lipgloss.NewStyle().Foreground(m.theme.StatusMod).Bold(true).Render(" "+m.statusMsg),
+			m.width,
+			"…",
+		)
+	}
+
 	fileInfo := ""
 	if len(m.summary.Files) > 0 && m.selectedIdx < len(m.summary.Files) {
 		f := m.summary.Files[m.selectedIdx]
 		fileInfo = fmt.Sprintf(" %s (%d/%d)  ", f.Path, m.selectedIdx+1, len(m.summary.Files))
 	}
 
-	keys := "j/k scroll · n/N hunk · [/] file · s split · b tree · 1/2/3 scope · r reload · q quit"
+	keys := "j/k move · n/N hunk · c comment · x/X revert · e $EDITOR · s split · b/B tree · 1/2/3 scope · q quit"
 	line := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(fileInfo) +
 		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(keys)
 	return ansi.Truncate(line, m.width, "…")
