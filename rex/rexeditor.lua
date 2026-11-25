@@ -3,15 +3,12 @@
 --
 -- Usage in ~/.config/rex/init.lua:
 --   require("plugins.rexeditor").setup({
---     default_mode = "float", -- "float" | "split"
---     tree_side = "left",     -- "left" | "right"
+--     default_mode = "split", -- "split" (right pane) | "float" (centered floating layer)
+--     tree_side = "right",    -- "right" | "left" (can also flip live inside TUI with Shift+B)
 --     float_width = 0.90,
 --     float_height = 0.90,
 --     split_width = 0.58,
---     keymaps = {
---       open = "cmd+shift+f",
---       split = "cmd+alt+f",
---     },
+--     keymap = "cmd+shift+f", -- set to false to disable default binding
 --   })
 
 local M = {}
@@ -20,15 +17,12 @@ local shell = "com.superlogical.terminal.shell"
 
 local defaults = {
   bin = "rexeditor",
-  default_mode = "float", -- "float" | "split"
-  tree_side = "left",     -- "left" | "right"
+  default_mode = "split", -- "split" | "float"
+  tree_side = "right",    -- "right" | "left"
   float_width = 0.90,
   float_height = 0.90,
   split_width = 0.58,
-  keymaps = {
-    open = "cmd+shift+f",
-    split = "cmd+alt+f",
-  },
+  keymap = "cmd+shift+f",
 }
 
 local function merge_tables(base, override)
@@ -61,30 +55,13 @@ end
 function M.setup(user_opts)
   local config = merge_tables(defaults, user_opts)
 
-  -- Track each terminal block's latest working directory so rexeditor opens
-  -- directly in the focused pane's Git repository.
-  local block_cwds = {}
-  if rex.on then
-    pcall(function()
-      rex.on("terminal.pwd_changed", function(ev)
-        if ev and ev.block_id and ev.pwd and ev.pwd ~= "" then
-          block_cwds[ev.block_id] = ev.pwd
-        end
-      end)
-    end)
-  end
-
-  local function rexeditor_block(ctx)
-    local opts = {
-      command = { config.bin, "ui", "--tree", config.tree_side },
-    }
-    if ctx and ctx.block_id and block_cwds[ctx.block_id] then
-      opts.cwd = block_cwds[ctx.block_id]
-    end
+  local function rexeditor_block()
     return rex.layout.block({
       flavor = shell,
       label = "rexeditor",
-      options = opts,
+      options = {
+        command = { config.bin, "ui", "--tree", config.tree_side },
+      },
     })
   end
 
@@ -93,7 +70,7 @@ function M.setup(user_opts)
       session_id = ctx.session_id,
       bounds = centered_bounds(config.float_width, config.float_height),
       focus = true,
-      layout = rexeditor_block(ctx),
+      layout = rexeditor_block(),
     })
   end
 
@@ -106,41 +83,37 @@ function M.setup(user_opts)
       side = "after",
       ratio = before_ratio,
       focus = true,
-      layout = rexeditor_block(ctx),
+      layout = rexeditor_block(),
     })
   end
 
+  -- Rex requires custom action names in init.lua to have NO dots.
   rex.action({
-    name = "rexeditor.float",
+    name = "rexeditor_float",
     title = "rexeditor: Open Floating Diff Pane",
     run = open_float,
   })
 
   rex.action({
-    name = "rexeditor.split",
+    name = "rexeditor_split",
     title = "rexeditor: Open Right Split Diff Pane",
     run = open_right_split,
   })
 
   rex.action({
-    name = "rexeditor.open",
-    title = "rexeditor: Open Diff (Default Mode)",
+    name = "rexeditor_open",
+    title = "rexeditor: Open Diff",
     run = function(ctx)
-      if config.default_mode == "split" then
-        open_right_split(ctx)
-      else
+      if config.default_mode == "float" then
         open_float(ctx)
+      else
+        open_right_split(ctx)
       end
     end,
   })
 
-  if config.keymaps then
-    if config.keymaps.open then
-      rex.bind(config.keymaps.open, "rexeditor.open")
-    end
-    if config.keymaps.split then
-      rex.bind(config.keymaps.split, "rexeditor.split")
-    end
+  if config.keymap then
+    rex.bind(config.keymap, "rexeditor_open")
   end
 end
 
