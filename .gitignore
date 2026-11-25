@@ -1,0 +1,33 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+
+# Test & coverage
+*.test
+*.out
+coverage.out
+coverage.html
+
+# Dependencies
+vendor/
+go.work.sum
+
+# Editor & OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Env & temp
+.env
+.env.local
+.env.*.local
+/tmp/
+tmp/
