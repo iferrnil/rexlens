@@ -105,6 +105,144 @@ func TestCaptureTreeAndLastTurnDoesNotTouchRealIndex(t *testing.T) {
 	if strings.TrimSpace(staged) != "" {
 		t.Fatalf("expected real git index to remain untouched, got staged files: %q", staged)
 	}
+
+	// Verify multi-turn history & Commit Tree diff.
+	if _, err := RecordTurnEnd(ctx, repo); err != nil {
+		t.Fatalf("RecordTurnEnd failed: %v", err)
+	}
+	if _, err := RecordTurnStart(ctx, repo); err != nil {
+		t.Fatalf("second RecordTurnStart failed: %v", err)
+	}
+	if err := os.WriteFile(fileB, []byte("package b\n\nconst x = 1\n"), 0o644); err != nil {
+		t.Fatalf("updating b.go: %v", err)
+	}
+	if _, err := RecordTurnEnd(ctx, repo); err != nil {
+		t.Fatalf("second RecordTurnEnd failed: %v", err)
+	}
+
+	hist, err := LoadTurnHistory(repo)
+	if err != nil || len(hist.Turns) != 2 {
+		t.Fatalf("expected 2 turns in history, got %+v (err=%v)", hist, err)
+	}
+
+	turn2Diff, err := ComputeTurnDiff(ctx, repo, 1)
+	if err != nil || turn2Diff.TotalFiles != 1 || turn2Diff.Files[0].Path != "b.go" {
+		t.Fatalf("expected turn 2 diff to contain only b.go, got %+v (err=%v)", turn2Diff, err)
+	}
+
+	commits, err := ListCommits(ctx, repo, 10)
+	if err != nil || len(commits) != 1 {
+		t.Fatalf("expected 1 commit, got %+v (err=%v)", commits, err)
+	}
+	commitDiff, err := ComputeCommitDiff(ctx, repo, commits[0].Hash)
+	if err != nil || commitDiff.TotalFiles != 1 || commitDiff.Files[0].Path != "a.go" {
+		t.Fatalf("expected commit diff to contain a.go, got %+v (err=%v)", commitDiff, err)
+	}
+}
+
+func TestWorktreeStateIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	base := t.TempDir()
+	mainRepo := filepath.Join(base, "main-repo")
+	wtRepo := filepath.Join(base, "wt-repo")
+
+	if err := os.MkdirAll(mainRepo, 0o755); err != nil {
+		t.Fatalf("mkdir mainRepo: %v", err)
+	}
+	mustGit(t, mainRepo, "init", "-b", "main")
+	mustGit(t, mainRepo, "config", "user.email", "test@example.com")
+	mustGit(t, mainRepo, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(mainRepo, "f.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write f.txt: %v", err)
+	}
+	mustGit(t, mainRepo, "add", "f.txt")
+	mustGit(t, mainRepo, "commit", "-m", "init")
+	mustGit(t, mainRepo, "worktree", "add", "-b", "feat-wt", wtRepo)
+
+	// Main repo and worktree must resolve to completely separate state directories.
+	mainState := StateDir(ctx, mainRepo)
+	wtState := StateDir(ctx, wtRepo)
+	if mainState == wtState {
+		t.Fatalf("expected isolated state dirs for main vs worktree, both got %q", mainState)
+	}
+
+	// Recording turns inside the worktree must succeed (where .git is a file, not a dir).
+	if _, err := RecordTurnStart(ctx, wtRepo, "agy"); err != nil {
+		t.Fatalf("RecordTurnStart in worktree failed: %v", err)
+	}
+	hist, err := LoadTurnHistory(wtRepo)
+	if err != nil || len(hist.Turns) != 1 || hist.Turns[0].Agent != "agy" {
+		t.Fatalf("unexpected worktree turn history: %+v (err=%v)", hist, err)
+	}
+	mainHist, err := LoadTurnHistory(mainRepo)
+	if err != nil || len(mainHist.Turns) != 0 {
+		t.Fatalf("expected main repo turn history untouched, got %+v", mainHist)
+	}
+
+	// Verify ComputeFingerprint detects subsequent edits to an already-modified file.
+	wtFile := filepath.Join(wtRepo, "f.txt")
+	if err := os.WriteFile(wtFile, []byte("edit 1\n"), 0o644); err != nil {
+		t.Fatalf("write edit 1: %v", err)
+	}
+	fp1 := ComputeFingerprint(ctx, wtRepo)
+	if err := os.WriteFile(wtFile, []byte("edit 2 with more bytes\n"), 0o644); err != nil {
+		t.Fatalf("write edit 2: %v", err)
+	}
+	fp2 := ComputeFingerprint(ctx, wtRepo)
+	if fp1 == fp2 {
+		t.Fatalf("expected ComputeFingerprint to change after second edit to already-modified file")
+	}
+}
+
+func TestComputeBranchDiffSetsBaseLabel(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	ctx := context.Background()
+
+	mustGit(t, repo, "init", "-b", "main")
+	mustGit(t, repo, "config", "user.email", "test@example.com")
+	mustGit(t, repo, "config", "user.name", "Test")
+
+	baseFile := filepath.Join(repo, "base.go")
+	if err := os.WriteFile(baseFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write base.go: %v", err)
+	}
+	mustGit(t, repo, "add", "base.go")
+	mustGit(t, repo, "commit", "-m", "base on main")
+
+	// While directly on main, ScopeBranch clearly communicates 0 branch commits.
+	onMainSummary, err := ComputeDiff(ctx, repo, ScopeBranch)
+	if err != nil {
+		t.Fatalf("ComputeDiff(ScopeBranch) on main failed: %v", err)
+	}
+	if !strings.Contains(onMainSummary.Label, "On main (0 branch commits") {
+		t.Fatalf("expected clear on-main notice, got %q", onMainSummary.Label)
+	}
+
+	mustGit(t, repo, "checkout", "-b", "feat/demo")
+	featFile := filepath.Join(repo, "feat.go")
+	if err := os.WriteFile(featFile, []byte("package feat\n\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatalf("write feat.go: %v", err)
+	}
+	mustGit(t, repo, "add", "feat.go")
+	mustGit(t, repo, "commit", "-m", "add feat")
+
+	summary, err := ComputeDiff(ctx, repo, ScopeBranch)
+	if err != nil {
+		t.Fatalf("ComputeDiff(ScopeBranch) failed: %v", err)
+	}
+	if summary.Scope != ScopeBranch {
+		t.Fatalf("expected ScopeBranch, got %s", summary.Scope)
+	}
+	if summary.Label != "feat/demo → main (1 commit)" {
+		t.Fatalf("expected Label 'feat/demo → main (1 commit)', got %q", summary.Label)
+	}
+	if summary.TotalFiles != 1 || summary.Files[0].Path != "feat.go" {
+		t.Fatalf("expected feat.go in branch diff, got %+v", summary.Files)
+	}
 }
 
 func mustGit(t *testing.T, dir string, args ...string) string {

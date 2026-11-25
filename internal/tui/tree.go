@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -20,14 +21,17 @@ type treeNode struct {
 	children   map[string]*treeNode
 }
 
-// treeRow is a single flattened visible row in the sidebar file tree.
+// treeRow is a single flattened visible row in the sidebar tree (file/dir, turn node, or commit node).
 type treeRow struct {
 	path       string
 	label      string
+	prefix     string // optional colored prefix (e.g. short commit hash)
 	depth      int
 	isDir      bool
 	expanded   bool
-	fileIdx    int // >= 0 for changed files, -1 for unchanged files or directories
+	groupKind  string // "", "turn", "commit"
+	groupIdx   int    // index into turns or commits when groupKind != ""
+	fileIdx    int    // >= 0 for changed files, -1 for unchanged files or group/dir nodes
 	status     string
 	hasChanges bool
 	additions  int
@@ -36,11 +40,12 @@ type treeRow struct {
 
 // buildTreeRows builds a path-first collapsible tree from either all repository files
 // (marking changed files and their ancestor directories, like rexmod/VS Code) or only changed files.
+// By default, all unchanged directories start collapsed and only directories containing changed files open.
 func buildTreeRows(
 	files []snapshot.FileChange,
 	allFiles []string,
 	showAll bool,
-	collapsed map[string]bool,
+	dirExpanded map[string]bool,
 	filterQuery string,
 ) []treeRow {
 	root := &treeNode{
@@ -110,7 +115,7 @@ func buildTreeRows(
 	rollupStats(root)
 
 	rows := []treeRow{}
-	flattenNode(root, 0, collapsed, query != "", &rows)
+	flattenNode(root, 0, dirExpanded, query != "", &rows)
 	return rows
 }
 
@@ -138,7 +143,7 @@ func rollupStats(n *treeNode) (int, int, bool) {
 func flattenNode(
 	parent *treeNode,
 	depth int,
-	collapsed map[string]bool,
+	dirExpanded map[string]bool,
 	forceExpand bool,
 	out *[]treeRow,
 ) {
@@ -184,7 +189,15 @@ func flattenNode(
 			cur = only
 		}
 
-		isExpanded := forceExpand || !collapsed[cur.fullPath]
+		var isExpanded bool
+		if forceExpand {
+			isExpanded = true
+		} else if override, ok := dirExpanded[cur.fullPath]; ok {
+			isExpanded = override
+		} else {
+			// Default: all directories collapsed except those containing changed files.
+			isExpanded = cur.hasChanges
+		}
 		*out = append(*out, treeRow{
 			path:       cur.fullPath,
 			label:      label,
@@ -198,7 +211,7 @@ func flattenNode(
 		})
 
 		if isExpanded {
-			flattenNode(cur, depth+1, collapsed, forceExpand, out)
+			flattenNode(cur, depth+1, dirExpanded, forceExpand, out)
 		}
 	}
 }
@@ -223,4 +236,145 @@ func fuzzyMatch(target, query string) bool {
 		}
 	}
 	return true
+}
+
+// buildTurnTreeRows builds a newest-first collapsible tree of agent turns and the active turn's changed files.
+func buildTurnTreeRows(
+	turns []snapshot.TurnRecord,
+	activeTurnIdx int,
+	activeFiles []snapshot.FileChange,
+	expandedTurns map[int]bool,
+	filterQuery string,
+) []treeRow {
+	rows := []treeRow{}
+	query := strings.ToLower(strings.TrimSpace(filterQuery))
+
+	if len(turns) == 0 {
+		for idx, f := range activeFiles {
+			if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) {
+				continue
+			}
+			rows = append(rows, treeRow{
+				path:       f.Path,
+				label:      f.Path,
+				depth:      0,
+				fileIdx:    idx,
+				status:     f.Status,
+				hasChanges: true,
+				additions:  f.Additions,
+				deletions:  f.Deletions,
+			})
+		}
+		return rows
+	}
+
+	for i := len(turns) - 1; i >= 0; i-- {
+		t := turns[i]
+		isActive := i == activeTurnIdx
+		isExpanded := false
+		if override, ok := expandedTurns[i]; ok {
+			isExpanded = override && isActive
+		} else {
+			isExpanded = isActive
+		}
+
+		agentTag := ""
+		if t.Agent != "" {
+			agentTag = " · " + t.Agent
+		}
+		label := fmt.Sprintf("Turn %d%s · %s", t.Index, agentTag, t.StartedAt.Local().Format("15:04"))
+
+		rows = append(rows, treeRow{
+			path:       fmt.Sprintf("turn:%d", i),
+			label:      label,
+			depth:      0,
+			isDir:      true,
+			expanded:   isExpanded,
+			groupKind:  "turn",
+			groupIdx:   i,
+			fileIdx:    -1,
+			hasChanges: isActive && len(activeFiles) > 0,
+		})
+
+		if isActive && isExpanded {
+			for idx, f := range activeFiles {
+				if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) {
+					continue
+				}
+				rows = append(rows, treeRow{
+					path:       f.Path,
+					label:      f.Path,
+					depth:      1,
+					fileIdx:    idx,
+					status:     f.Status,
+					hasChanges: true,
+					additions:  f.Additions,
+					deletions:  f.Deletions,
+				})
+			}
+		}
+	}
+
+	return rows
+}
+
+// buildCommitTreeRows builds a collapsible Git Commit Tree where expanding any commit
+// displays the files changed in that commit.
+func buildCommitTreeRows(
+	commits []snapshot.CommitInfo,
+	activeCommitIdx int,
+	activeFiles []snapshot.FileChange,
+	expandedCommits map[int]bool,
+	filterQuery string,
+) []treeRow {
+	rows := []treeRow{}
+	query := strings.ToLower(strings.TrimSpace(filterQuery))
+
+	for i, c := range commits {
+		isActive := i == activeCommitIdx
+		isExpanded := false
+		if override, ok := expandedCommits[i]; ok {
+			isExpanded = override && isActive
+		} else {
+			isExpanded = isActive
+		}
+
+		if query != "" && !isActive && !fuzzyMatch(strings.ToLower(c.ShortHash+" "+c.Subject), query) {
+			continue
+		}
+
+		rows = append(rows, treeRow{
+			path:       "commit:" + c.Hash,
+			prefix:     c.ShortHash,
+			label:      c.Subject,
+			depth:      0,
+			isDir:      true,
+			expanded:   isExpanded,
+			groupKind:  "commit",
+			groupIdx:   i,
+			fileIdx:    -1,
+			hasChanges: isActive && len(activeFiles) > 0,
+		})
+
+		if isActive && isExpanded {
+			for idx, f := range activeFiles {
+				if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) &&
+					!fuzzyMatch(strings.ToLower(c.ShortHash+" "+c.Subject), query) {
+					continue
+				}
+				rows = append(rows, treeRow{
+					path:       f.Path,
+					label:      f.Path,
+					depth:      1,
+					fileIdx:    idx,
+					status:     f.Status,
+					hasChanges: true,
+					additions:  f.Additions,
+					deletions:  f.Deletions,
+				})
+			}
+		}
+	}
+
+	return rows
 }

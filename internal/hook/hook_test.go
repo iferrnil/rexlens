@@ -7,13 +7,36 @@ import (
 	"testing"
 )
 
+func TestInstallDryRunWritesNothingAndNeverTouchesAgentsMD(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	res, err := Install(InstallOptions{
+		RepoDir:    repo,
+		Agent:      AgentAgy,
+		BinaryPath: "/usr/local/bin/rexeditor",
+		DryRun:     true,
+	})
+	if err != nil {
+		t.Fatalf("Install dry-run failed: %v", err)
+	}
+	if !res.DryRun || len(res.UpdatedFiles) != 1 {
+		t.Fatalf("expected dry-run with 1 planned file, got %+v", res)
+	}
+	if _, err := os.Stat(res.UpdatedFiles[0]); !os.IsNotExist(err) {
+		t.Fatalf("expected dry-run not to create %s", res.UpdatedFiles[0])
+	}
+}
+
 func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 	t.Parallel()
 
 	repo := t.TempDir()
 
-	// Seed an existing AGENTS.md and existing .claude/settings.local.json to verify non-destructive merge.
-	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("# Existing Rules\n"), 0o644); err != nil {
+	// Seed an existing AGENTS.md and existing .claude/settings.local.json.
+	// AGENTS.md must remain completely untouched; claude settings must merge non-destructively.
+	origAgents := "# Existing Rules\n"
+	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte(origAgents), 0o644); err != nil {
 		t.Fatalf("seed AGENTS.md: %v", err)
 	}
 	if err := os.MkdirAll(filepath.Join(repo, ".claude"), 0o755); err != nil {
@@ -27,12 +50,16 @@ func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 	for _, agent := range []Agent{AgentAgy, AgentClaude, AgentCodex} {
 		// Install twice to guarantee idempotency.
 		for range 2 {
-			res, err := Install(repo, agent, "/usr/local/bin/rexeditor")
+			res, err := Install(InstallOptions{
+				RepoDir:    repo,
+				Agent:      agent,
+				BinaryPath: "/usr/local/bin/rexeditor",
+			})
 			if err != nil {
 				t.Fatalf("Install(%s) failed: %v", agent, err)
 			}
-			if len(res.UpdatedFiles) < 2 {
-				t.Fatalf("Install(%s) expected >=2 updated files, got %v", agent, res.UpdatedFiles)
+			if len(res.UpdatedFiles) != 1 {
+				t.Fatalf("Install(%s) expected exactly 1 updated file, got %v", agent, res.UpdatedFiles)
 			}
 			if agent == AgentCodex && !strings.Contains(res.Notice, "/hooks") {
 				t.Fatalf("expected Codex trust notice mentioning /hooks, got %q", res.Notice)
@@ -53,12 +80,12 @@ func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 		t.Fatalf("expected exactly 1 rexeditor Stop hook, got %d:\n%s", got, claudeText)
 	}
 
-	// Verify AGENTS.md fenced block appears exactly once.
+	// Verify AGENTS.md was NOT modified at all (zero project-doc intrusion).
 	agentsData, err := os.ReadFile(filepath.Join(repo, "AGENTS.md"))
 	if err != nil {
 		t.Fatalf("read AGENTS.md: %v", err)
 	}
-	if got := strings.Count(string(agentsData), agentsFenceStart); got != 1 {
-		t.Fatalf("expected exactly 1 AGENTS.md fenced block, got %d", got)
+	if string(agentsData) != origAgents {
+		t.Fatalf("expected AGENTS.md untouched, got %q", string(agentsData))
 	}
 }

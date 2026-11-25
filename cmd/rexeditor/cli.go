@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/lang/rexeditor/internal/comments"
 	"github.com/lang/rexeditor/internal/hook"
@@ -28,6 +30,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	switch subcmd {
 	case "ui":
 		return runUI(ctx, rest, stderr)
+	case "review":
+		return runReview(ctx, rest, stderr)
 	case "version", "-v", "--version":
 		_, err := fmt.Fprintln(stdout, version)
 		return err
@@ -56,17 +60,73 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) error {
 	repoDir := fs.String("repo", ".", "path to git repository")
 	treeSide := fs.String("tree", string(tui.TreeRight), "file tree position: left|right")
 	treeMode := fs.String("tree-mode", "all", "file tree content: all|changed")
+	sourceSession := fs.String("source-session", os.Getenv("REXEDITOR_SOURCE_SESSION"), "Rex session ID of the invoking pane")
+	sourceBlock := fs.String("source-block", os.Getenv("REXEDITOR_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
+	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXEDITOR_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parsing ui flags: %w", err)
 	}
 
 	return tui.Run(ctx, tui.Options{
-		RepoDir:  *repoDir,
-		Scope:    snapshot.Scope(*scope),
-		TreeSide: tui.TreeSide(*treeSide),
-		TreeMode: *treeMode,
+		RepoDir:        *repoDir,
+		Scope:          snapshot.Scope(*scope),
+		TreeSide:       tui.TreeSide(*treeSide),
+		TreeMode:       *treeMode,
+		SourceSession:  *sourceSession,
+		SourceBlock:    *sourceBlock,
+		SourceTmuxPane: *sourceTmuxPane,
 	})
+}
+
+func runReview(ctx context.Context, args []string, stderr io.Writer) error {
+	fs := flag.NewFlagSet("review", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	sourceSession := fs.String("source-session", os.Getenv("REXEDITOR_SOURCE_SESSION"), "Rex session ID of the invoking pane")
+	sourceBlock := fs.String("source-block", os.Getenv("REXEDITOR_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
+	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXEDITOR_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
+
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parsing review flags: %w", err)
+	}
+	if fs.NArg() < 1 {
+		return errors.New("review requires a file path: rexeditor review <file>")
+	}
+
+	absFile, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		return fmt.Errorf("resolving file path: %w", err)
+	}
+	info, err := os.Stat(absFile)
+	if err != nil {
+		return fmt.Errorf("stat %q: %w", absFile, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory; pass a file path to review", absFile)
+	}
+
+	opts := tui.Options{
+		SourceSession:  *sourceSession,
+		SourceBlock:    *sourceBlock,
+		SourceTmuxPane: *sourceTmuxPane,
+	}
+	fileDir := filepath.Dir(absFile)
+	root := snapshot.ResolveRepoRoot(ctx, fileDir)
+	rel, relErr := filepath.Rel(root, absFile)
+	_, gitErr := os.Stat(filepath.Join(root, ".git"))
+
+	if gitErr == nil && relErr == nil && !strings.HasPrefix(rel, "..") {
+		opts.RepoDir = root
+		opts.ReviewFile = filepath.ToSlash(rel)
+		opts.MemoryComments = false
+	} else {
+		opts.RepoDir = fileDir
+		opts.ReviewFile = filepath.Base(absFile)
+		opts.MemoryComments = true
+	}
+
+	return tui.Run(ctx, opts)
 }
 
 func runDiff(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -152,6 +212,7 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 
 	agent := fs.String("agent", "all", "agent to configure: agy|claude|codex|all")
 	repoDir := fs.String("repo", ".", "path to git repository")
+	dryRun := fs.Bool("dry-run", false, "preview files to be modified without writing")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parsing install flags: %w", err)
@@ -171,7 +232,12 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 
 	results := make([]hook.InstallResult, 0, len(targets))
 	for _, a := range targets {
-		res, err := hook.Install(*repoDir, a, exePath)
+		res, err := hook.Install(hook.InstallOptions{
+			RepoDir:    *repoDir,
+			Agent:      a,
+			BinaryPath: exePath,
+			DryRun:     *dryRun,
+		})
 		if err != nil {
 			return fmt.Errorf("installing %s hooks: %w", a, err)
 		}
@@ -195,9 +261,10 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Usage:")
 	_, _ = fmt.Fprintln(w, "  rexeditor [ui]     [--scope last-turn|uncommitted|branch] [--tree left|right] [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexeditor review   <file> [--source-session ID] [--source-block ID]")
 	_, _ = fmt.Fprintln(w, "  rexeditor diff     [--scope last-turn|uncommitted|branch] [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor comments [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor hook     --agent agy|claude|codex --event turn-start|turn-end|after-edit [--repo PATH]")
-	_, _ = fmt.Fprintln(w, "  rexeditor install  --agent agy|claude|codex|all [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexeditor install  --agent agy|claude|codex|all [--dry-run] [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexeditor version")
 }

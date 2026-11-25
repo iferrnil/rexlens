@@ -6,7 +6,7 @@ import (
 	"github.com/lang/rexeditor/internal/snapshot"
 )
 
-func TestBuildTreeRowsCompressionCollapseAndFilter(t *testing.T) {
+func TestBuildTreeRowsDefaultExpansionAndOverrides(t *testing.T) {
 	t.Parallel()
 
 	files := []snapshot.FileChange{
@@ -14,40 +14,65 @@ func TestBuildTreeRowsCompressionCollapseAndFilter(t *testing.T) {
 		{Path: "internal/snapshot/revert.go", Status: "A", Additions: 20, Deletions: 0},
 	}
 	allFiles := []string{
+		"cmd/app/main.go",
 		"internal/snapshot/parser.go",
 		"internal/snapshot/revert.go",
 		"internal/snapshot/snapshot.go",
 		"README.md",
 	}
 
-	// Full tree mode includes unchanged files and marks changed dirs/files.
+	// Default full-tree mode: unchanged dirs start collapsed, changed dirs auto-expand.
 	rows := buildTreeRows(files, allFiles, true, map[string]bool{}, "")
-	if len(rows) != 5 {
-		t.Fatalf("expected 5 rows in full tree (1 dir + 3 files + README.md), got %d: %+v", len(rows), rows)
+	if len(rows) != 6 {
+		t.Fatalf("expected 6 rows (collapsed cmd/app + expanded internal/snapshot + 3 files + README.md), got %d: %+v", len(rows), rows)
 	}
-	if !rows[0].isDir || rows[0].label != "internal/snapshot" || !rows[0].hasChanges || rows[0].additions != 30 {
-		t.Fatalf("expected compressed dir 'internal/snapshot' with hasChanges & +30, got %+v", rows[0])
+	if !rows[0].isDir || rows[0].label != "cmd/app" || rows[0].expanded || rows[0].hasChanges {
+		t.Fatalf("expected unchanged dir 'cmd/app' collapsed by default, got %+v", rows[0])
 	}
-	if rows[4].label != "README.md" || rows[4].hasChanges {
-		t.Fatalf("expected unchanged README.md, got %+v", rows[4])
-	}
-
-	// Changed-only mode hides unchanged files.
-	rows = buildTreeRows(files, allFiles, false, map[string]bool{}, "")
-	if len(rows) != 3 {
-		t.Fatalf("expected 3 rows in changed-only mode, got %d: %+v", len(rows), rows)
+	if !rows[1].isDir || rows[1].label != "internal/snapshot" || !rows[1].expanded || !rows[1].hasChanges {
+		t.Fatalf("expected changed dir 'internal/snapshot' expanded by default, got %+v", rows[1])
 	}
 
-	// Collapsing "internal/snapshot" hides its children.
-	collapsed := map[string]bool{"internal/snapshot": true}
-	rows = buildTreeRows(files, allFiles, true, collapsed, "")
-	if len(rows) != 2 {
-		t.Fatalf("expected 2 rows when collapsed, got %d: %+v", len(rows), rows)
+	// Explicit user overrides can expand unchanged dirs and collapse changed dirs.
+	overrides := map[string]bool{
+		"cmd/app":           true,
+		"internal/snapshot": false,
+	}
+	rows = buildTreeRows(files, allFiles, true, overrides, "")
+	if len(rows) != 4 {
+		t.Fatalf("expected 4 rows with explicit overrides, got %d: %+v", len(rows), rows)
 	}
 
-	// Filter query forces expansion of matching ancestors and filters non-matches.
-	rows = buildTreeRows(files, allFiles, true, collapsed, "rev")
+	// Filter query forces expansion of matching ancestors regardless of collapsed state.
+	rows = buildTreeRows(files, allFiles, true, overrides, "rev")
 	if len(rows) != 2 || rows[1].label != "revert.go" {
 		t.Fatalf("expected filtered dir + revert.go, got %+v", rows)
+	}
+}
+
+func TestBuildTurnAndCommitTreeRows(t *testing.T) {
+	t.Parallel()
+
+	files := []snapshot.FileChange{
+		{Path: "internal/tui/model.go", Status: "M", Additions: 5, Deletions: 2},
+	}
+
+	turns := []snapshot.TurnRecord{
+		{Index: 1, Agent: "agy"},
+		{Index: 2, Agent: "codex"},
+	}
+	turnRows := buildTurnTreeRows(turns, 1, files, map[int]bool{}, "")
+	// Newest first: Turn 2 (expanded) + model.go + Turn 1 (collapsed) = 3 rows.
+	if len(turnRows) != 3 || turnRows[0].groupKind != "turn" || !turnRows[0].expanded || turnRows[1].path != "internal/tui/model.go" {
+		t.Fatalf("unexpected turn tree rows: %+v", turnRows)
+	}
+
+	commits := []snapshot.CommitInfo{
+		{Hash: "aaaa111", ShortHash: "aaaa111", Subject: "feat: latest"},
+		{Hash: "bbbb222", ShortHash: "bbbb222", Subject: "chore: older"},
+	}
+	commitRows := buildCommitTreeRows(commits, 0, files, map[int]bool{}, "")
+	if len(commitRows) != 3 || commitRows[0].groupKind != "commit" || commitRows[0].prefix != "aaaa111" || commitRows[1].path != "internal/tui/model.go" {
+		t.Fatalf("unexpected commit tree rows: %+v", commitRows)
 	}
 }

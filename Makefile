@@ -5,7 +5,7 @@ GO := go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
-.PHONY: all build install clean test vet lint fmt help
+.PHONY: all build install uninstall clean test vet lint fmt help
 
 all: fmt vet test build
 
@@ -17,9 +17,13 @@ build:
 ## install: Build and install rexeditor binary and Rex Lua plugin
 install: build
 	@mkdir -p $(INSTALL_DIR) $(REX_PLUGIN_DIR)
-	cp bin/$(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
-	chmod 755 $(INSTALL_DIR)/$(BINARY_NAME)
+	rm -f $(INSTALL_DIR)/$(BINARY_NAME)
+	install -m 755 bin/$(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
 	cp rex/rexeditor.lua $(REX_PLUGIN_DIR)/rexeditor.lua
+
+## uninstall: Remove installed rexeditor binary and Rex Lua plugin
+uninstall:
+	rm -f $(INSTALL_DIR)/$(BINARY_NAME) $(REX_PLUGIN_DIR)/rexeditor.lua
 
 ## clean: Remove build and coverage artifacts
 clean:

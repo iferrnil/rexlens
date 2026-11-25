@@ -31,3 +31,13 @@ func TestRunUnknownCommand(t *testing.T) {
 		t.Fatalf("expected errUnknownCommand, got %v", err)
 	}
 }
+
+func TestRunReviewMissingFileArgReturnsError(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	err := run(context.Background(), []string{"review"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "requires a file path") {
+		t.Fatalf("expected missing file path error, got %v", err)
+	}
+}

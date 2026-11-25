@@ -11,60 +11,67 @@ import (
 	"github.com/lang/rexeditor/internal/fsatomic"
 )
 
-const (
-	agentsFenceStart = "<!-- rexeditor:comments:start -->"
-	agentsFenceEnd   = "<!-- rexeditor:comments:end -->"
-)
+// InstallOptions configures opt-in lifecycle hook installation for a coding agent.
+type InstallOptions struct {
+	RepoDir    string
+	Agent      Agent
+	BinaryPath string
+	DryRun     bool
+}
 
-// InstallResult describes what the idempotent hook installer wrote and any user action required.
+// InstallResult describes what the idempotent hook installer wrote (or would write under DryRun).
 type InstallResult struct {
 	Agent        Agent    `json:"agent"`
+	DryRun       bool     `json:"dryRun,omitempty"`
 	UpdatedFiles []string `json:"updatedFiles"`
 	Notice       string   `json:"notice,omitempty"`
 }
 
-// Install configures hooks for the requested agent (agy, claude, or codex) and
-// idempotently writes the fenced review-comment instructions into AGENTS.md.
-func Install(repoDir string, agent Agent, binaryPath string) (InstallResult, error) {
+// Install configures opt-in lifecycle hooks for the requested agent (agy, claude, or codex).
+// It never modifies project source files or AGENTS.md; under DryRun it only reports planned paths.
+func Install(opts InstallOptions) (InstallResult, error) {
+	binaryPath := opts.BinaryPath
 	if binaryPath == "" {
 		binaryPath = "rexeditor"
 	}
 
 	res := InstallResult{
-		Agent:        agent,
+		Agent:        opts.Agent,
+		DryRun:       opts.DryRun,
 		UpdatedFiles: []string{},
 	}
 
-	switch agent {
+	switch opts.Agent {
 	case AgentClaude:
-		cfgPath := filepath.Join(repoDir, ".claude", "settings.local.json")
-		if err := mergeClaudeStyleHooks(cfgPath, agent, binaryPath, false); err != nil {
-			return InstallResult{}, err
-		}
+		cfgPath := filepath.Join(opts.RepoDir, ".claude", "settings.local.json")
 		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
+		if !opts.DryRun {
+			if err := mergeClaudeStyleHooks(cfgPath, opts.Agent, binaryPath, false); err != nil {
+				return InstallResult{}, err
+			}
+		}
+		res.Notice = "Opt-in Turn hooks for Claude Code (AGENTS.md is never modified)."
 	case AgentCodex:
-		cfgPath := filepath.Join(repoDir, ".codex", "hooks.json")
-		if err := mergeClaudeStyleHooks(cfgPath, agent, binaryPath, true); err != nil {
-			return InstallResult{}, err
-		}
+		cfgPath := filepath.Join(opts.RepoDir, ".codex", "hooks.json")
 		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
-		res.Notice = "Codex verifies local hook hashes: run /hooks inside Codex once to trust .codex/hooks.json."
+		if !opts.DryRun {
+			if err := mergeClaudeStyleHooks(cfgPath, opts.Agent, binaryPath, true); err != nil {
+				return InstallResult{}, err
+			}
+		}
+		res.Notice = "Codex verifies local hook hashes: run /hooks inside Codex once to trust .codex/hooks.json (AGENTS.md is never modified)."
 	case AgentAgy:
-		cfgPath := filepath.Join(repoDir, ".agents", "hooks.json")
-		if err := mergeAgyHooks(cfgPath, binaryPath); err != nil {
-			return InstallResult{}, err
-		}
+		cfgPath := filepath.Join(opts.RepoDir, ".agents", "hooks.json")
 		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
-		res.Notice = "Installed native agy PreInvocation/Stop hooks into .agents/hooks.json."
+		if !opts.DryRun {
+			if err := mergeAgyHooks(cfgPath, binaryPath); err != nil {
+				return InstallResult{}, err
+			}
+		}
+		res.Notice = "Opt-in agy PreInvocation/Stop hooks for Per Turn snapshots (AGENTS.md is never modified)."
 	default:
-		return InstallResult{}, fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", agent)
+		return InstallResult{}, fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", opts.Agent)
 	}
-
-	agentsPath := filepath.Join(repoDir, "AGENTS.md")
-	if err := upsertAgentsInstructions(agentsPath); err != nil {
-		return InstallResult{}, err
-	}
-	res.UpdatedFiles = append(res.UpdatedFiles, agentsPath)
 
 	return res, nil
 }
@@ -177,49 +184,6 @@ func mergeAgyHooks(cfgPath, binaryPath string) error {
 	}
 
 	return writeJSONAtomic(cfgPath, root)
-}
-
-func upsertAgentsInstructions(agentsPath string) error {
-	snippet := strings.Join([]string{
-		agentsFenceStart,
-		"## rexeditor 审查评论处理约定",
-		"",
-		"每轮开始或用户要求处理审查意见时，检查 `.git/rexeditor/comments.json` 中 `status` 为 `\"open\"` 的条目：",
-		"1. 结合 `path`、`startLine`–`endLine`、`snippet` 与 `body` 逐条修改对应代码；",
-		"2. 修改完成后，将该条目的 `status` 更新为 `\"resolved\"` 并保留其余条目；",
-		"3. 若锚点代码片段已不存在，不要删除该条目，将其 `status` 标为 `\"stale\"` 并在回复中说明。",
-		agentsFenceEnd,
-	}, "\n")
-
-	existing, err := os.ReadFile(agentsPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("reading %q: %w", agentsPath, err)
-	}
-
-	content := string(existing)
-	startIdx := strings.Index(content, agentsFenceStart)
-	endIdx := strings.Index(content, agentsFenceEnd)
-
-	var updated string
-	switch {
-	case startIdx >= 0 && endIdx > startIdx:
-		updated = content[:startIdx] + snippet + content[endIdx+len(agentsFenceEnd):]
-	case strings.TrimSpace(content) == "":
-		updated = snippet + "\n"
-	default:
-		updated = strings.TrimRight(content, "\n") + "\n\n" + snippet + "\n"
-	}
-
-	_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-		Path:    agentsPath,
-		Content: []byte(updated),
-		Actor:   "install",
-	})
-	if err != nil {
-		return fmt.Errorf("writing %q: %w", agentsPath, err)
-	}
-
-	return nil
 }
 
 func writeJSONAtomic(path string, v any) error {

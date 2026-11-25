@@ -55,19 +55,19 @@ func Handle(ctx context.Context, req Request) (Result, error) {
 	var res Result
 	switch req.Event {
 	case EventTurnStart:
-		if _, err := snapshot.RecordTurnStart(ctx, req.RepoDir); err != nil {
+		if _, err := snapshot.RecordTurnStart(ctx, req.RepoDir, string(req.Agent)); err != nil {
 			return Result{}, fmt.Errorf("recording turn start: %w", err)
 		}
 		res.Reminder = buildOpenCommentReminder(req.RepoDir)
 	case EventTurnEnd, EventAfterEdit:
-		if _, err := snapshot.RecordTurnEnd(ctx, req.RepoDir); err != nil {
+		if _, err := snapshot.RecordTurnEnd(ctx, req.RepoDir, string(req.Agent)); err != nil {
 			return Result{}, fmt.Errorf("recording turn end: %w", err)
 		}
 	default:
 		return Result{}, fmt.Errorf("unsupported hook event %q", req.Event)
 	}
 
-	stateDir := filepath.Join(req.RepoDir, ".git", "rexeditor")
+	stateDir := snapshot.StateDir(ctx, req.RepoDir)
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return res, fmt.Errorf("creating hook state dir: %w", err)
 	}

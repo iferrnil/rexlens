@@ -1,0 +1,40 @@
+version: 2
+
+project_name: rexeditor
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: rexeditor
+    main: ./cmd/rexeditor
+    binary: rexeditor
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    files:
+      - README.md
+      - rex/rexeditor.lua
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"

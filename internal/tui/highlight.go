@@ -14,9 +14,10 @@ import (
 )
 
 type syntaxHighlighter struct {
-	lexerCache map[string]chroma.Lexer
-	darkStyle  *chroma.Style
-	lightStyle *chroma.Style
+	lexerCache  map[string]chroma.Lexer
+	darkStyle   *chroma.Style
+	lightStyle  *chroma.Style
+	searchQuery string
 }
 
 func newSyntaxHighlighter() *syntaxHighlighter {
@@ -64,19 +65,40 @@ func (h *syntaxHighlighter) renderCodeLine(
 	wordBg color.Color,
 ) string {
 	// If word-level spans exist on add/del lines, render each span with syntax fg + appropriate bg.
+	// Keep pure whitespace and leading/trailing indentation on lineBg so re-indented lines stay visually uniform.
 	if len(line.Spans) > 0 && (line.Kind == snapshot.LineAdd || line.Kind == snapshot.LineDel) {
 		var sb strings.Builder
 		for _, sp := range line.Spans {
-			bg := lineBg
-			if sp.Changed && wordBg != nil {
-				bg = wordBg
+			if !sp.Changed || wordBg == nil {
+				sb.WriteString(h.renderSegment(path, sp.Text, theme, lineBg))
+				continue
 			}
-			sb.WriteString(h.renderSegment(path, sp.Text, theme, bg))
+			lead, core, trail := splitEdgeWhitespace(sp.Text)
+			if lead != "" {
+				sb.WriteString(h.renderSegment(path, lead, theme, lineBg))
+			}
+			if core != "" {
+				sb.WriteString(h.renderSegment(path, core, theme, wordBg))
+			}
+			if trail != "" {
+				sb.WriteString(h.renderSegment(path, trail, theme, lineBg))
+			}
 		}
 		return sb.String()
 	}
 
 	return h.renderSegment(path, line.Text, theme, lineBg)
+}
+
+func splitEdgeWhitespace(s string) (lead, core, trail string) {
+	trimmedLeft := strings.TrimLeft(s, " \t")
+	if trimmedLeft == "" {
+		return s, "", ""
+	}
+	lead = s[:len(s)-len(trimmedLeft)]
+	core = strings.TrimRight(trimmedLeft, " \t")
+	trail = trimmedLeft[len(core):]
+	return lead, core, trail
 }
 
 func (h *syntaxHighlighter) renderSegment(
@@ -91,6 +113,50 @@ func (h *syntaxHighlighter) renderSegment(
 
 	// Expand tabs to 4 spaces for deterministic column widths in TUI.
 	text = strings.ReplaceAll(text, "\t", "    ")
+
+	// If an active in-file search query matches inside this segment, highlight each hit.
+	if q := strings.TrimSpace(h.searchQuery); q != "" {
+		lowerText := strings.ToLower(text)
+		lowerQ := strings.ToLower(q)
+		if strings.Contains(lowerText, lowerQ) {
+			matchStyle := lipgloss.NewStyle().
+				Background(theme.StatusMod).
+				Foreground(lipgloss.Color("#111111")).
+				Bold(true)
+			var out strings.Builder
+			pos := 0
+			for pos < len(text) {
+				idx := strings.Index(lowerText[pos:], lowerQ)
+				if idx < 0 {
+					out.WriteString(h.renderChromaText(path, text[pos:], theme, bg))
+					break
+				}
+				if idx > 0 {
+					out.WriteString(h.renderChromaText(path, text[pos:pos+idx], theme, bg))
+				}
+				end := pos + idx + len(q)
+				if end > len(text) {
+					end = len(text)
+				}
+				out.WriteString(matchStyle.Render(text[pos+idx : end]))
+				pos = end
+			}
+			return out.String()
+		}
+	}
+
+	return h.renderChromaText(path, text, theme, bg)
+}
+
+func (h *syntaxHighlighter) renderChromaText(
+	path string,
+	text string,
+	theme Theme,
+	bg color.Color,
+) string {
+	if text == "" {
+		return ""
+	}
 
 	lex := h.lexerFor(path)
 	st := h.darkStyle
