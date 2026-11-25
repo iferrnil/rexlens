@@ -55,6 +55,7 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) error {
 	scope := fs.String("scope", string(snapshot.ScopeUncommitted), "diff scope: last-turn|uncommitted|branch")
 	repoDir := fs.String("repo", ".", "path to git repository")
 	treeSide := fs.String("tree", string(tui.TreeRight), "file tree position: left|right")
+	treeMode := fs.String("tree-mode", "all", "file tree content: all|changed")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parsing ui flags: %w", err)
@@ -64,6 +65,7 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) error {
 		RepoDir:  *repoDir,
 		Scope:    snapshot.Scope(*scope),
 		TreeSide: tui.TreeSide(*treeSide),
+		TreeMode: *treeMode,
 	})
 }
 

@@ -3,8 +3,9 @@
 --
 -- Usage in ~/.config/rex/init.lua:
 --   require("plugins.rexeditor").setup({
---     default_mode = "split", -- "split" (right pane) | "float" (centered floating layer)
+--     default_mode = "float", -- "float" (centered floating layer) | "split" (right pane)
 --     tree_side = "right",    -- "right" | "left" (can also flip live inside TUI with Shift+B)
+--     tree_mode = "all",      -- "all" (full repo tree) | "changed" (changed files only; toggle live with 'a')
 --     float_width = 0.90,
 --     float_height = 0.90,
 --     split_width = 0.58,
@@ -17,8 +18,9 @@ local shell = "com.superlogical.terminal.shell"
 
 local defaults = {
   bin = "rexeditor",
-  default_mode = "split", -- "split" | "float"
+  default_mode = "float", -- "float" | "split"
   tree_side = "right",    -- "right" | "left"
+  tree_mode = "all",      -- "all" | "changed"
   float_width = 0.90,
   float_height = 0.90,
   split_width = 0.58,
@@ -101,7 +103,7 @@ function M.setup(user_opts)
   local config = merge_tables(defaults, user_opts)
 
   local function rexeditor_block(ctx)
-    local cmd = { config.bin, "ui", "--tree", config.tree_side }
+    local cmd = { config.bin, "ui", "--tree", config.tree_side, "--tree-mode", config.tree_mode }
     local opts = { command = cmd }
 
     local cwd = resolve_focused_cwd(ctx)

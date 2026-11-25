@@ -66,6 +66,7 @@ type Options struct {
 	RepoDir  string
 	Scope    snapshot.Scope
 	TreeSide TreeSide
+	TreeMode string // "all" | "changed"
 }
 
 // Model holds the state of the Bubble Tea v2 diff viewer.
@@ -132,6 +133,7 @@ func newModel(opts Options) Model {
 	if side != TreeRight {
 		side = TreeLeft
 	}
+	showAll := opts.TreeMode != "changed"
 	return Model{
 		repoDir:       opts.RepoDir,
 		scope:         opts.Scope,
@@ -143,7 +145,7 @@ func newModel(opts Options) Model {
 		focused:       true,
 		activePane:    focusDiff,
 		showSidebar:   true,
-		showAllFiles:  true,
+		showAllFiles:  showAll,
 		splitMode:     false,
 		selectedIdx:   -1,
 		rows:          []renderedRow{},
@@ -1457,7 +1459,7 @@ func (m Model) renderSidebar(h int) string {
 			dot := ""
 			if r.hasChanges {
 				dirColor = m.theme.TextPrimary
-				dot = " " + lipgloss.NewStyle().Foreground(m.theme.StatusMod).Render("•")
+				dot = " " + lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("•")
 			}
 			dirStyle := lipgloss.NewStyle().Foreground(dirColor).Bold(true)
 			row = " " + indent + dirStyle.Render(arrow+" "+ansi.Truncate(r.label+"/", max(4, innerW-len(indent)-6), "…")) + dot
@@ -1467,17 +1469,9 @@ func (m Model) renderSidebar(h int) string {
 				cmtSuffix = fmt.Sprintf(" (%d)", cnt)
 			}
 			if r.hasChanges {
-				badgeColor := m.theme.StatusMod
-				switch r.status {
-				case "A":
-					badgeColor = m.theme.StatusAdd
-				case "D":
-					badgeColor = m.theme.StatusDel
-				case "R":
-					badgeColor = m.theme.StatusRename
-				}
-				badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(r.status)
-				text := lipgloss.NewStyle().Foreground(badgeColor).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
+				changedColor := m.theme.StatusDel
+				badge := lipgloss.NewStyle().Foreground(changedColor).Bold(true).Render(r.status)
+				text := lipgloss.NewStyle().Foreground(changedColor).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
 				row = " " + indent + badge + " " + text
 			} else {
 				text := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
