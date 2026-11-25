@@ -99,7 +99,8 @@ type Model struct {
 	theme         Theme
 	hl            *syntaxHighlighter
 
-	// Inline filter & comment input state.
+	// Inline filter, help & comment input state.
+	showHelp      bool
 	filterMode    bool
 	filterQuery   string
 	commentMode   bool
@@ -427,6 +428,18 @@ func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	if m.showHelp {
+		switch key {
+		case "h", "?", "esc", "q":
+			m.showHelp = false
+			return m, nil
+		case "ctrl+c":
+			return m, tea.Quit
+		default:
+			return m, nil
+		}
+	}
+
 	if m.quitConfirm {
 		if key == "q" || key == "ctrl+c" {
 			return m, tea.Quit
@@ -541,7 +554,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.moveCursor(-1)
 		}
 		return m, nil
-	case "h", "left":
+	case "h", "?":
+		m.showHelp = true
+		return m, nil
+	case "left":
 		if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor < len(m.treeRows) {
 			row := m.treeRows[m.treeCursor]
 			if row.isDir && row.expanded {
@@ -1422,6 +1438,10 @@ func (m Model) renderBody() string {
 			Render("  Working tree clean — no changes in scope " + string(m.scope))
 	}
 
+	if m.showHelp {
+		return m.renderHelpOverlay(h)
+	}
+
 	diffPane := m.renderDiffPane(h)
 	if !m.sidebarVisible() {
 		return diffPane
@@ -1537,6 +1557,61 @@ func (m Model) renderDiffPane(h int) string {
 		Render(strings.Join(lines, "\n"))
 }
 
+func (m Model) renderHelpOverlay(h int) string {
+	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("Shortcuts  (press h or Esc to close)")
+	keyStyle := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Width(14)
+	descStyle := lipgloss.NewStyle().Foreground(m.theme.TextPrimary)
+	secStyle := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Bold(true)
+
+	row := func(k, d string) string {
+		return "  " + keyStyle.Render(k) + descStyle.Render(d)
+	}
+
+	lines := []string{
+		" " + title,
+		"",
+		" " + secStyle.Render("Navigation"),
+		row("j / k, ↑ / ↓", "Move cursor / scroll"),
+		row("d / u", "Half-page down / up"),
+		row("g / G", "Jump to top / bottom"),
+		row("n / N", "Next / previous hunk"),
+		row("[ / ]", "Previous / next changed file"),
+		row("Tab", "Switch focus (diff ↔ file tree)"),
+		row("/", "Fuzzy filter file tree"),
+		row("← / → / Enter", "Collapse / expand directory or open file"),
+		"",
+		" " + secStyle.Render("View & Layout"),
+		row("1 / 2 / 3", "Scope: Last Turn / Uncommitted / Branch"),
+		row("s", "Toggle unified / split diff"),
+		row("a", "Toggle full repo tree / changed files only"),
+		row("b / B", "Toggle tree visibility / flip left ↔ right"),
+		row("r", "Reload diff"),
+		"",
+		" " + secStyle.Render("Review & Actions"),
+		row("c", "Add inline comment on cursor line"),
+		row("C", "Jump to next comment"),
+		row("t / D", "Toggle comment open↔resolved / delete comment"),
+		row("x / X", "Revert current hunk / revert entire file"),
+		row("e", "Open file at cursor line in $EDITOR"),
+		row("h / ?", "Toggle this help"),
+		row("q", "Quit"),
+	}
+
+	if len(lines) > h {
+		lines = lines[:h]
+	}
+	for len(lines) < h {
+		lines = append(lines, "")
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(m.theme.BorderActive).
+		Width(max(20, m.width-2)).
+		Height(h).
+		Render(strings.Join(lines, "\n"))
+}
+
 func (m Model) renderFooter() string {
 	if m.filterMode {
 		prompt := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(" Filter / ")
@@ -1580,7 +1655,7 @@ func (m Model) renderFooter() string {
 	if !m.showAllFiles {
 		treeMode = "changed"
 	}
-	keys := fmt.Sprintf("j/k · / filter · a %s · c/t/D comment · x/X revert · e $EDITOR · s split · b/B tree · 1/2/3 · q", treeMode)
+	keys := fmt.Sprintf("j/k move · c comment · s split · a %s · h help · q quit", treeMode)
 	line := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(fileInfo) +
 		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(keys)
 	return ansi.Truncate(line, m.width, "…")
