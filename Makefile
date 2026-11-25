@@ -1,5 +1,6 @@
 BINARY_NAME := rexeditor
 INSTALL_DIR := $(HOME)/.local/bin
+REX_PLUGIN_DIR := $(HOME)/.config/rex/plugins
 GO := go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
@@ -13,11 +14,12 @@ build:
 	@mkdir -p bin
 	$(GO) build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rexeditor
 
-## install: Build and install rexeditor into ~/.local/bin
+## install: Build and install rexeditor binary and Rex Lua plugin
 install: build
-	@mkdir -p $(INSTALL_DIR)
+	@mkdir -p $(INSTALL_DIR) $(REX_PLUGIN_DIR)
 	cp bin/$(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
 	chmod 755 $(INSTALL_DIR)/$(BINARY_NAME)
+	cp rex/rexeditor.lua $(REX_PLUGIN_DIR)/rexeditor.lua
 
 ## clean: Remove build and coverage artifacts
 clean:
