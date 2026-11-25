@@ -8,9 +8,10 @@
 
 ## 0. 核心技术选型（纯 Go 单静态二进制）
 
-- **唯一实现语言**：**Go**（零外部运行时，单二进制 ~10MB，毫秒级启动，直接遵循 `samber/cc-skills-golang` 规范）。
-- **TUI 展示层**：**Bubble Tea + Lip Gloss + Bubbles**（纯 Go，零跨进程通信）+ **Chroma**（纯 Go 多语言语法高亮，开箱覆盖 200+ 语言，无需 WASM Tree-sitter）。
-- **宿主编排层**：**Rex `init.lua`**（`rex.layout`、`rex.bind`、`rex.ui`，不 patch Rex 二进制）。
+- **唯一实现语言**：**Go**（零外部运行时，单二进制 ~10MB，<10ms 弹窗冷启动，直接遵循 `samber/cc-skills-golang` 规范）。
+- **TUI 展示层**：**Bubble Tea v2（`Ultraviolet` 细胞级增量渲染引擎）+ Lip Gloss v2 + Chroma**（纯 Go 200+ 语言语法高亮，零 WASM 依赖）。
+- **Rex 半透明弹窗适配**：根画布**严禁填充实心背景色（保持终端默认透明 SGR 49）**，100% 透出 Rex 面板与 `rex.session.new_layer` 浮动弹窗的原生半透明毛玻璃效果；通过 OSC 11 感知深浅背景自适应低饱和配色，仅在增删行、词级差异块和选中项处点缀柔和背景。
+- **宿主编排层**：**Rex `init.lua`**（支持 `rex.session.new_layer` 居中毛玻璃弹窗 与 `rex.layout` 侧边常驻分屏双模式，不 patch Rex 二进制）。
 - **前期 Agent 适配范围**：仅聚焦 **`agy`（主力一等适配）+ `Claude Code` + `Codex`** 三家，附带断轮自愈兜底。
 
 ---

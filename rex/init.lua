@@ -1,9 +1,20 @@
--- Rex host orchestration starter for rexeditor.
+-- Rex host orchestration for rexeditor.
 -- Include or merge into ~/.config/rex/init.lua.
 
 local shell = "com.superlogical.terminal.shell"
 
--- Launch a side-by-side review workspace: left 60% rexeditor diff sidebar, right 40% agy agent.
+-- Mode 1: Centered floating translucent popup (inherits Rex pane translucency & theme).
+local function open_diff_popup()
+  rex.session.new_layer({
+    bounds = { 0.08, 0.08, 0.84, 0.84 },
+    layout = rex.layout.block({
+      flavor = shell,
+      options = { command = { "rexeditor" } },
+    }),
+  })
+end
+
+-- Mode 2: Side-by-side persistent review workspace (left 60% rexeditor, right 40% agy).
 local function open_diff_workspace()
   rex.session.new_window({
     layout = rex.layout.horizontal(
@@ -20,5 +31,6 @@ local function open_diff_workspace()
   })
 end
 
--- Example keybinding (adjust to avoid conflicts with your existing Rex config):
--- rex.bind("cmd+shift+d", open_diff_workspace)
+-- Example keybindings (uncomment and adjust to avoid conflicts with your Rex config):
+-- rex.bind("cmd+shift+d", open_diff_popup)
+-- rex.bind("cmd+alt+d", open_diff_workspace)

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/lang/rexeditor/internal/snapshot"
 )
 
 // Agent identifies a supported coding agent CLI.
@@ -36,10 +38,8 @@ type Request struct {
 	RepoDir string
 }
 
-// Handle processes a single hook event.
-// Phase 1 scaffold: validates inputs and records the event timestamp under .git/rexeditor/;
-// background temp-index snapshotting and TUI refresh signaling will plug in here.
-func Handle(_ context.Context, req Request) error {
+// Handle processes a single hook event and updates the temporary worktree snapshot.
+func Handle(ctx context.Context, req Request) error {
 	switch req.Agent {
 	case AgentAgy, AgentClaude, AgentCodex:
 	default:
@@ -47,7 +47,14 @@ func Handle(_ context.Context, req Request) error {
 	}
 
 	switch req.Event {
-	case EventTurnStart, EventTurnEnd, EventAfterEdit:
+	case EventTurnStart:
+		if _, err := snapshot.RecordTurnStart(ctx, req.RepoDir); err != nil {
+			return fmt.Errorf("recording turn start: %w", err)
+		}
+	case EventTurnEnd, EventAfterEdit:
+		if _, err := snapshot.RecordTurnEnd(ctx, req.RepoDir); err != nil {
+			return fmt.Errorf("recording turn end: %w", err)
+		}
 	default:
 		return fmt.Errorf("unsupported hook event %q", req.Event)
 	}
