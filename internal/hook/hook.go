@@ -38,7 +38,7 @@ type Request struct {
 
 // Handle processes a single hook event.
 // Phase 1 scaffold: validates inputs and records the event timestamp under .git/rexeditor/;
-// background temp-index snapshotting and Fresh status notification will plug in here.
+// background temp-index snapshotting and TUI refresh signaling will plug in here.
 func Handle(_ context.Context, req Request) error {
 	switch req.Agent {
 	case AgentAgy, AgentClaude, AgentCodex:
