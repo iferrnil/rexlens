@@ -39,7 +39,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "comments":
 		return runComments(rest, stdout, stderr)
 	case "hook":
-		return runHook(ctx, rest, stderr)
+		return runHook(ctx, rest, stdout, stderr)
 	case "install":
 		return runInstall(rest, stdout, stderr)
 	default:
@@ -105,7 +105,7 @@ func runComments(args []string, stdout, stderr io.Writer) error {
 	return writeJSON(stdout, list)
 }
 
-func runHook(ctx context.Context, args []string, stderr io.Writer) error {
+func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -124,8 +124,13 @@ func runHook(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 
 	// Hook discipline: never block the agent harness; diagnostics go to stderr.
-	if err := hook.Handle(ctx, req); err != nil {
+	res, err := hook.Handle(ctx, req)
+	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "rexeditor hook warning: %v\n", err)
+		return nil
+	}
+	if res.Reminder != "" {
+		_, _ = fmt.Fprintln(stdout, res.Reminder)
 	}
 
 	return nil

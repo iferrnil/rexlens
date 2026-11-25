@@ -1,9 +1,10 @@
 BINARY_NAME := rexeditor
+INSTALL_DIR := $(HOME)/.local/bin
 GO := go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
-.PHONY: all build clean test vet lint fmt help
+.PHONY: all build install clean test vet lint fmt help
 
 all: fmt vet test build
 
@@ -11,6 +12,12 @@ all: fmt vet test build
 build:
 	@mkdir -p bin
 	$(GO) build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rexeditor
+
+## install: Build and install rexeditor into ~/.local/bin
+install: build
+	@mkdir -p $(INSTALL_DIR)
+	cp bin/$(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
+	chmod 755 $(INSTALL_DIR)/$(BINARY_NAME)
 
 ## clean: Remove build and coverage artifacts
 clean:

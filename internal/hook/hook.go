@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/lang/rexeditor/internal/comments"
 	"github.com/lang/rexeditor/internal/snapshot"
 )
 
@@ -38,37 +39,62 @@ type Request struct {
 	RepoDir string
 }
 
+// Result carries any lightweight reminder text to emit on turn-start.
+type Result struct {
+	Reminder string
+}
+
 // Handle processes a single hook event and updates the temporary worktree snapshot.
-func Handle(ctx context.Context, req Request) error {
+func Handle(ctx context.Context, req Request) (Result, error) {
 	switch req.Agent {
 	case AgentAgy, AgentClaude, AgentCodex:
 	default:
-		return fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", req.Agent)
+		return Result{}, fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", req.Agent)
 	}
 
+	var res Result
 	switch req.Event {
 	case EventTurnStart:
 		if _, err := snapshot.RecordTurnStart(ctx, req.RepoDir); err != nil {
-			return fmt.Errorf("recording turn start: %w", err)
+			return Result{}, fmt.Errorf("recording turn start: %w", err)
 		}
+		res.Reminder = buildOpenCommentReminder(req.RepoDir)
 	case EventTurnEnd, EventAfterEdit:
 		if _, err := snapshot.RecordTurnEnd(ctx, req.RepoDir); err != nil {
-			return fmt.Errorf("recording turn end: %w", err)
+			return Result{}, fmt.Errorf("recording turn end: %w", err)
 		}
 	default:
-		return fmt.Errorf("unsupported hook event %q", req.Event)
+		return Result{}, fmt.Errorf("unsupported hook event %q", req.Event)
 	}
 
 	stateDir := filepath.Join(req.RepoDir, ".git", "rexeditor")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return fmt.Errorf("creating hook state dir: %w", err)
+		return res, fmt.Errorf("creating hook state dir: %w", err)
 	}
 
 	marker := filepath.Join(stateDir, "last-event")
 	line := fmt.Sprintf("%s %s %s\n", time.Now().UTC().Format(time.RFC3339), req.Agent, req.Event)
 	if err := os.WriteFile(marker, []byte(line), 0o644); err != nil {
-		return fmt.Errorf("writing hook marker: %w", err)
+		return res, fmt.Errorf("writing hook marker: %w", err)
 	}
 
-	return nil
+	return res, nil
+}
+
+func buildOpenCommentReminder(repoDir string) string {
+	store := comments.NewStore(repoDir)
+	list, err := store.Load()
+	if err != nil {
+		return ""
+	}
+	openCount := 0
+	for _, c := range list {
+		if c.Status == comments.StatusOpen {
+			openCount++
+		}
+	}
+	if openCount == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[rexeditor] There are %d open review comment(s) in .git/rexeditor/comments.json.", openCount)
 }

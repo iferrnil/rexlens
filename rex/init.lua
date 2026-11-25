@@ -11,7 +11,8 @@ local shell = "com.superlogical.terminal.shell"
 
 -- User-tunable settings (adjust freely and reload Rex config):
 local config = {
-  bin = "/Users/lang/workspace/rexeditor/bin/rexeditor",
+  -- Installed via `make install` into ~/.local/bin/rexeditor (in PATH).
+  bin = "rexeditor",
 
   -- Default open mode for Cmd+Shift+F: "float" | "split"
   default_mode = "float",
@@ -20,15 +21,26 @@ local config = {
   tree_side = "left",
 
   -- Floating pane size as fractions of window size (auto-centered).
-  -- 0.90 x 0.90 leaves breathing room around the edges while fitting sidebar tree + split diff.
   float_width = 0.90,
   float_height = 0.90,
 
   -- Right split pane width share for rexeditor (0.35 ~ 0.75).
-  -- 0.58 gives rexeditor enough room for file tree (24-34 cols) + readable diff,
-  -- while keeping the agent pane on the left at 42%. Resize anytime with Alt+Left/Right.
+  -- Resize anytime with Alt+Left/Right.
   split_width = 0.58,
 }
+
+-- Track each terminal block's latest working directory so Cmd+Shift+F opens
+-- rexeditor directly in the focused pane's Git repository.
+local block_cwds = {}
+if rex.on then
+  pcall(function()
+    rex.on("terminal.pwd_changed", function(ev)
+      if ev and ev.block_id and ev.pwd and ev.pwd ~= "" then
+        block_cwds[ev.block_id] = ev.pwd
+      end
+    end)
+  end)
+end
 
 local function centered_bounds(w, h)
   local x = math.max(0.0, (1.0 - w) / 2.0)
@@ -36,13 +48,25 @@ local function centered_bounds(w, h)
   return { x, y, w, h }
 end
 
-local function rexeditor_block()
+local function resolve_cwd(ctx)
+  if ctx and ctx.block_id and block_cwds[ctx.block_id] then
+    return block_cwds[ctx.block_id]
+  end
+  return nil
+end
+
+local function rexeditor_block(ctx)
+  local opts = {
+    command = { config.bin, "ui", "--tree", config.tree_side },
+  }
+  local cwd = resolve_cwd(ctx)
+  if cwd then
+    opts.cwd = cwd
+  end
   return rex.layout.block({
     flavor = shell,
     label = "rexeditor",
-    options = {
-      command = { config.bin, "ui", "--tree", config.tree_side },
-    },
+    options = opts,
   })
 end
 
@@ -51,7 +75,7 @@ local function open_float(ctx)
     session_id = ctx.session_id,
     bounds = centered_bounds(config.float_width, config.float_height),
     focus = true,
-    layout = rexeditor_block(),
+    layout = rexeditor_block(ctx),
   })
 end
 
@@ -64,7 +88,7 @@ local function open_right_split(ctx)
     side = "after",
     ratio = before_ratio,
     focus = true,
-    layout = rexeditor_block(),
+    layout = rexeditor_block(ctx),
   })
 end
 
@@ -94,6 +118,6 @@ rex.action({
 
 -- Shortcuts (no conflict with existing Kitty-style bindings):
 -- Cmd+Shift+F : open rexeditor in default_mode ("float" or "split")
--- Cmd+Alt+F   : open rexeditor in the alternate mode (right split when default is float, and vice versa)
+-- Cmd+Alt+F   : open rexeditor in right split mode
 rex.bind("cmd+shift+f", "rexeditor.open")
 rex.bind("cmd+alt+f", "rexeditor.split")

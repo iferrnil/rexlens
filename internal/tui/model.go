@@ -19,6 +19,8 @@ import (
 	"github.com/lang/rexeditor/internal/snapshot"
 )
 
+const watchInterval = 2 * time.Second
+
 // TreeSide controls whether the changed-files sidebar renders on the left or right.
 type TreeSide string
 
@@ -39,7 +41,10 @@ type diffLoadedMsg struct {
 	summary  snapshot.DiffSummary
 	comments []comments.Comment
 	err      error
+	silent   bool
 }
+
+type watchTickMsg struct{}
 
 type actionDoneMsg struct {
 	status string
@@ -51,6 +56,7 @@ type renderedRow struct {
 	text      string
 	isHunk    bool
 	isComment bool
+	commentID string
 	hunkIdx   int
 	line      *snapshot.DiffLine
 }
@@ -64,29 +70,36 @@ type Options struct {
 
 // Model holds the state of the Bubble Tea v2 diff viewer.
 type Model struct {
-	repoDir     string
-	scope       snapshot.Scope
-	treeSide    TreeSide
-	summary     snapshot.DiffSummary
-	comments    []comments.Comment
-	loadErr     error
-	loading     bool
-	statusMsg   string
-	width       int
-	height      int
-	focused     bool
-	activePane  focusArea
-	showSidebar bool
-	splitMode   bool
-	selectedIdx int
-	fileScroll  int
-	diffScroll  int
-	cursorRow   int
-	rows        []renderedRow
-	theme       Theme
-	hl          *syntaxHighlighter
+	repoDir       string
+	scope         snapshot.Scope
+	treeSide      TreeSide
+	summary       snapshot.DiffSummary
+	comments      []comments.Comment
+	loadErr       error
+	loading       bool
+	pendingUpdate bool
+	statusMsg     string
+	width         int
+	height        int
+	focused       bool
+	activePane    focusArea
+	showSidebar   bool
+	splitMode     bool
+	selectedIdx   int
+	selectedPath  string
+	collapsedDirs map[string]bool
+	treeRows      []treeRow
+	treeCursor    int
+	fileScroll    int
+	diffScroll    int
+	cursorRow     int
+	rows          []renderedRow
+	theme         Theme
+	hl            *syntaxHighlighter
 
-	// Inline comment input state.
+	// Inline filter & comment input state.
+	filterMode    bool
+	filterQuery   string
 	commentMode   bool
 	commentInput  string
 	commentTarget *snapshot.DiffLine
@@ -119,45 +132,54 @@ func newModel(opts Options) Model {
 		side = TreeLeft
 	}
 	return Model{
-		repoDir:     opts.RepoDir,
-		scope:       opts.Scope,
-		treeSide:    side,
-		comments:    []comments.Comment{},
-		loading:     true,
-		focused:     true,
-		activePane:  focusDiff,
-		showSidebar: true,
-		splitMode:   false,
-		rows:        []renderedRow{},
-		theme:       newTheme(true),
-		hl:          newSyntaxHighlighter(),
+		repoDir:       opts.RepoDir,
+		scope:         opts.Scope,
+		treeSide:      side,
+		comments:      []comments.Comment{},
+		collapsedDirs: map[string]bool{},
+		treeRows:      []treeRow{},
+		loading:       true,
+		focused:       true,
+		activePane:    focusDiff,
+		showSidebar:   true,
+		splitMode:     false,
+		rows:          []renderedRow{},
+		theme:         newTheme(true),
+		hl:            newSyntaxHighlighter(),
 	}
 }
 
-// Init queries the Rex terminal background color (OSC 11) and loads the initial diff + comments.
+// Init queries the Rex terminal background color (OSC 11), loads initial diff, and arms silent watch.
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(
 		tea.RequestBackgroundColor,
-		loadDiffCmd(m.repoDir, m.scope),
+		loadDiffCmd(m.repoDir, m.scope, false),
+		watchTickCmd(),
 	)
 }
 
-func loadDiffCmd(repoDir string, scope snapshot.Scope) tea.Cmd {
+func watchTickCmd() tea.Cmd {
+	return tea.Tick(watchInterval, func(time.Time) tea.Msg {
+		return watchTickMsg{}
+	})
+}
+
+func loadDiffCmd(repoDir string, scope snapshot.Scope, silent bool) tea.Cmd {
 	return func() tea.Msg {
 		summary, err := snapshot.ComputeDiff(context.Background(), repoDir, scope)
 		if err != nil {
-			return diffLoadedMsg{err: err}
+			return diffLoadedMsg{err: err, silent: silent}
 		}
 		store := comments.NewStore(repoDir)
 		cmts, cErr := store.Load()
 		if cErr != nil {
 			cmts = []comments.Comment{}
 		}
-		return diffLoadedMsg{summary: summary, comments: cmts}
+		return diffLoadedMsg{summary: summary, comments: cmts, silent: silent}
 	}
 }
 
-// Update handles keyboard, mouse, resize, focus, and async diff/review messages.
+// Update handles keyboard, mouse, resize, focus, silent watch, and async review messages.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -173,24 +195,56 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.FocusMsg:
 		m.focused = true
+		if m.pendingUpdate {
+			m.pendingUpdate = false
+			return m, loadDiffCmd(m.repoDir, m.scope, true)
+		}
 		return m, nil
 
 	case tea.BlurMsg:
 		m.focused = false
 		return m, nil
 
+	case watchTickMsg:
+		if m.loading || m.commentMode || m.filterMode {
+			return m, watchTickCmd()
+		}
+		return m, tea.Batch(loadDiffCmd(m.repoDir, m.scope, true), watchTickCmd())
+
 	case diffLoadedMsg:
 		m.loading = false
-		m.loadErr = msg.err
-		if msg.err == nil {
-			m.summary = msg.summary
-			m.comments = msg.comments
-			if m.selectedIdx >= len(m.summary.Files) {
-				m.selectedIdx = max(0, len(m.summary.Files)-1)
+		if msg.err != nil {
+			if !msg.silent {
+				m.loadErr = msg.err
 			}
-			m.rebuildDiffRows()
-			m.clampCursor()
+			return m, nil
 		}
+		m.loadErr = nil
+
+		changed := msg.summary.HeadRef != m.summary.HeadRef ||
+			msg.summary.BaseRef != m.summary.BaseRef ||
+			len(msg.comments) != len(m.comments) ||
+			len(msg.summary.Files) != len(m.summary.Files)
+
+		// Rex unfocused etiquette: do not disturb layout/scroll while user is in agent pane.
+		if msg.silent && !m.focused {
+			if changed {
+				m.pendingUpdate = true
+			}
+			return m, nil
+		}
+
+		if msg.silent && !changed {
+			return m, nil
+		}
+
+		m.pendingUpdate = false
+		m.summary = msg.summary
+		m.comments = msg.comments
+		m.reconcileSelection()
+		m.rebuildTree()
+		m.rebuildDiffRows()
+		m.clampCursor()
 		return m, nil
 
 	case actionDoneMsg:
@@ -201,7 +255,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusMsg = msg.status
 		if msg.reload {
 			m.loading = true
-			return m, loadDiffCmd(m.repoDir, m.scope)
+			return m, loadDiffCmd(m.repoDir, m.scope, false)
 		}
 		return m, nil
 
@@ -211,7 +265,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			delta = -3
 		}
 		if m.isPointInSidebar(msg.X) {
-			m.moveFileSelection(delta / 3)
+			m.moveTreeCursor(delta / 3)
 		} else {
 			m.moveCursor(delta)
 		}
@@ -220,11 +274,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft && m.isPointInSidebar(msg.X) {
 			row := msg.Y - 3 + m.fileScroll
-			if row >= 0 && row < len(m.summary.Files) && row != m.selectedIdx {
-				m.selectedIdx = row
-				m.diffScroll = 0
-				m.cursorRow = 0
-				m.rebuildDiffRows()
+			if row >= 0 && row < len(m.treeRows) {
+				m.treeCursor = row
+				m.activateTreeRow(row)
 			}
 		}
 		return m, nil
@@ -233,10 +285,97 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.commentMode {
 			return m.handleCommentKey(msg)
 		}
+		if m.filterMode {
+			return m.handleFilterKey(msg)
+		}
 		return m.handleKey(msg)
 	}
 
 	return m, nil
+}
+
+func (m *Model) reconcileSelection() {
+	if len(m.summary.Files) == 0 {
+		m.selectedIdx = 0
+		m.selectedPath = ""
+		return
+	}
+	if m.selectedPath != "" {
+		for i, f := range m.summary.Files {
+			if f.Path == m.selectedPath || (f.OldPath != "" && f.OldPath == m.selectedPath) {
+				m.selectedIdx = i
+				m.selectedPath = f.Path
+				return
+			}
+		}
+	}
+	if m.selectedIdx >= len(m.summary.Files) {
+		m.selectedIdx = len(m.summary.Files) - 1
+	}
+	if m.selectedIdx < 0 {
+		m.selectedIdx = 0
+	}
+	m.selectedPath = m.summary.Files[m.selectedIdx].Path
+}
+
+func (m *Model) rebuildTree() {
+	m.treeRows = buildTreeRows(m.summary.Files, m.collapsedDirs, m.filterQuery)
+	if m.treeCursor >= len(m.treeRows) {
+		m.treeCursor = max(0, len(m.treeRows)-1)
+	}
+	// Sync treeCursor to selected file if present.
+	for i, r := range m.treeRows {
+		if !r.isDir && r.fileIdx == m.selectedIdx {
+			m.treeCursor = i
+			break
+		}
+	}
+	m.ensureTreeVisible()
+}
+
+func (m *Model) activateTreeRow(idx int) {
+	if idx < 0 || idx >= len(m.treeRows) {
+		return
+	}
+	row := m.treeRows[idx]
+	if row.isDir {
+		m.collapsedDirs[row.path] = !m.collapsedDirs[row.path]
+		m.rebuildTree()
+		return
+	}
+	if row.fileIdx >= 0 && row.fileIdx < len(m.summary.Files) && row.fileIdx != m.selectedIdx {
+		m.selectedIdx = row.fileIdx
+		m.selectedPath = m.summary.Files[row.fileIdx].Path
+		m.diffScroll = 0
+		m.cursorRow = 0
+		m.rebuildDiffRows()
+	}
+}
+
+func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.filterMode = false
+		m.filterQuery = ""
+		m.rebuildTree()
+		return m, nil
+	case "enter":
+		m.filterMode = false
+		return m, nil
+	case "backspace":
+		runes := []rune(m.filterQuery)
+		if len(runes) > 0 {
+			m.filterQuery = string(runes[:len(runes)-1])
+			m.rebuildTree()
+		}
+		return m, nil
+	default:
+		if msg.Text != "" {
+			m.filterQuery += msg.Text
+			m.rebuildTree()
+		}
+		return m, nil
+	}
 }
 
 func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -295,6 +434,19 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, tea.Quit
+	case "esc":
+		if m.filterQuery != "" {
+			m.filterQuery = ""
+			m.rebuildTree()
+			return m, nil
+		}
+		m.statusMsg = ""
+		return m, nil
+	case "/":
+		m.filterMode = true
+		m.showSidebar = true
+		m.activePane = focusFiles
+		return m, nil
 	case "tab":
 		if m.sidebarVisible() {
 			if m.activePane == focusFiles {
@@ -332,8 +484,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.switchScope(snapshot.ScopeBranch)
 	case "r":
 		m.loading = true
+		m.pendingUpdate = false
 		m.statusMsg = "Reloading..."
-		return m, loadDiffCmd(m.repoDir, m.scope)
+		return m, loadDiffCmd(m.repoDir, m.scope, false)
 	case "[":
 		m.moveFileSelection(-1)
 		return m, nil
@@ -346,18 +499,39 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "N":
 		m.jumpHunk(-1)
 		return m, nil
+	case "C":
+		m.jumpNextComment()
+		return m, nil
 	case "j", "down":
 		if m.activePane == focusFiles && m.sidebarVisible() {
-			m.moveFileSelection(1)
+			m.moveTreeCursor(1)
 		} else {
 			m.moveCursor(1)
 		}
 		return m, nil
 	case "k", "up":
 		if m.activePane == focusFiles && m.sidebarVisible() {
-			m.moveFileSelection(-1)
+			m.moveTreeCursor(-1)
 		} else {
 			m.moveCursor(-1)
+		}
+		return m, nil
+	case "h", "left":
+		if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor < len(m.treeRows) {
+			row := m.treeRows[m.treeCursor]
+			if row.isDir && row.expanded {
+				m.collapsedDirs[row.path] = true
+				m.rebuildTree()
+			}
+		}
+		return m, nil
+	case "l", "right":
+		if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor < len(m.treeRows) {
+			row := m.treeRows[m.treeCursor]
+			if row.isDir && !row.expanded {
+				m.collapsedDirs[row.path] = false
+				m.rebuildTree()
+			}
 		}
 		return m, nil
 	case "d", "ctrl+d", "pgdown":
@@ -374,13 +548,23 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cursorRow = max(0, len(m.rows)-1)
 		m.diffScroll = m.maxDiffScroll()
 		return m, nil
-	case "enter":
-		if m.activePane == focusFiles {
-			m.activePane = focusDiff
+	case "enter", " ":
+		if m.activePane == focusFiles && m.sidebarVisible() {
+			if m.treeCursor < len(m.treeRows) {
+				wasFile := !m.treeRows[m.treeCursor].isDir
+				m.activateTreeRow(m.treeCursor)
+				if wasFile && key == "enter" {
+					m.activePane = focusDiff
+				}
+			}
 		}
 		return m, nil
 	case "c":
 		return m.startComment()
+	case "t":
+		return m.toggleCurrentCommentStatus()
+	case "D":
+		return m.deleteCurrentComment()
 	case "x":
 		return m.revertCurrentHunk()
 	case "X":
@@ -451,6 +635,73 @@ func (m Model) saveCommentCmd(target *snapshot.DiffLine, body string) tea.Cmd {
 
 		return actionDoneMsg{
 			status: fmt.Sprintf("Saved comment on %s:%d", filepath.Base(filePath), lineNo),
+			reload: true,
+		}
+	}
+}
+
+func (m Model) toggleCurrentCommentStatus() (tea.Model, tea.Cmd) {
+	if m.cursorRow < 0 || m.cursorRow >= len(m.rows) || !m.rows[m.cursorRow].isComment {
+		m.statusMsg = "Move cursor onto a comment row to toggle open/resolved"
+		return m, nil
+	}
+	id := m.rows[m.cursorRow].commentID
+	repoDir := m.repoDir
+
+	return m, func() tea.Msg {
+		store := comments.NewStore(repoDir)
+		list, err := store.Load()
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		var newStatus comments.Status
+		for i := range list {
+			if list[i].ID == id {
+				if list[i].Status == comments.StatusResolved {
+					list[i].Status = comments.StatusOpen
+				} else {
+					list[i].Status = comments.StatusResolved
+				}
+				list[i].UpdatedAt = time.Now().UTC()
+				newStatus = list[i].Status
+				break
+			}
+		}
+		if err := store.Save(list); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			status: fmt.Sprintf("Comment marked %s", newStatus),
+			reload: true,
+		}
+	}
+}
+
+func (m Model) deleteCurrentComment() (tea.Model, tea.Cmd) {
+	if m.cursorRow < 0 || m.cursorRow >= len(m.rows) || !m.rows[m.cursorRow].isComment {
+		m.statusMsg = "Move cursor onto a comment row to delete it"
+		return m, nil
+	}
+	id := m.rows[m.cursorRow].commentID
+	repoDir := m.repoDir
+
+	return m, func() tea.Msg {
+		store := comments.NewStore(repoDir)
+		list, err := store.Load()
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		filtered := make([]comments.Comment, 0, len(list))
+		for _, c := range list {
+			if c.ID != id {
+				filtered = append(filtered, c)
+			}
+		}
+		if err := store.Save(filtered); err != nil {
+			return actionDoneMsg{err: err}
+		}
+		return actionDoneMsg{
+			status: "Deleted comment",
 			reload: true,
 		}
 	}
@@ -553,7 +804,31 @@ func (m Model) switchScope(scope snapshot.Scope) (tea.Model, tea.Cmd) {
 	}
 	m.scope = scope
 	m.loading = true
-	return m, loadDiffCmd(m.repoDir, m.scope)
+	return m, loadDiffCmd(m.repoDir, m.scope, false)
+}
+
+func (m *Model) moveTreeCursor(delta int) {
+	if len(m.treeRows) == 0 {
+		return
+	}
+	next := m.treeCursor + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(m.treeRows) {
+		next = len(m.treeRows) - 1
+	}
+	m.treeCursor = next
+	m.ensureTreeVisible()
+
+	row := m.treeRows[m.treeCursor]
+	if !row.isDir && row.fileIdx >= 0 && row.fileIdx != m.selectedIdx {
+		m.selectedIdx = row.fileIdx
+		m.selectedPath = m.summary.Files[row.fileIdx].Path
+		m.diffScroll = 0
+		m.cursorRow = 0
+		m.rebuildDiffRows()
+	}
 }
 
 func (m *Model) moveFileSelection(delta int) {
@@ -571,22 +846,23 @@ func (m *Model) moveFileSelection(delta int) {
 		return
 	}
 	m.selectedIdx = next
+	m.selectedPath = m.summary.Files[next].Path
 	m.diffScroll = 0
 	m.cursorRow = 0
-	m.ensureFileVisible()
+	m.rebuildTree()
 	m.rebuildDiffRows()
 }
 
-func (m *Model) ensureFileVisible() {
+func (m *Model) ensureTreeVisible() {
 	h := m.contentHeight()
 	if h <= 0 {
 		return
 	}
-	if m.selectedIdx < m.fileScroll {
-		m.fileScroll = m.selectedIdx
+	if m.treeCursor < m.fileScroll {
+		m.fileScroll = m.treeCursor
 	}
-	if m.selectedIdx >= m.fileScroll+h {
-		m.fileScroll = m.selectedIdx - h + 1
+	if m.treeCursor >= m.fileScroll+h {
+		m.fileScroll = m.treeCursor - h + 1
 	}
 }
 
@@ -643,6 +919,21 @@ func (m *Model) jumpHunk(dir int) {
 			return
 		}
 	}
+}
+
+func (m *Model) jumpNextComment() {
+	if len(m.rows) == 0 {
+		return
+	}
+	for offset := 1; offset <= len(m.rows); offset++ {
+		idx := (m.cursorRow + offset) % len(m.rows)
+		if m.rows[idx].isComment {
+			m.cursorRow = idx
+			m.clampCursor()
+			return
+		}
+	}
+	m.statusMsg = "No comments in this file"
 }
 
 func (m Model) maxDiffScroll() int {
@@ -739,7 +1030,7 @@ func (m *Model) rebuildDiffRows() {
 	}
 
 	file := m.summary.Files[m.selectedIdx]
-	innerWidth := max(16, m.diffWidth()-5) // leave 1 col for cursor marker
+	innerWidth := max(16, m.diffWidth()-5)
 
 	if file.Binary {
 		msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file changed (preview skipped)")
@@ -838,6 +1129,7 @@ func (m *Model) appendUnifiedHunk(path string, hunkIdx int, hunk snapshot.Hunk, 
 			m.rows = append(m.rows, renderedRow{
 				text:      m.renderInlineComment(c, width),
 				isComment: true,
+				commentID: c.ID,
 				hunkIdx:   hunkIdx,
 			})
 		}
@@ -1021,6 +1313,12 @@ func (m Model) renderHeader() string {
 			Bold(true).
 			Render(fmt.Sprintf("• %d open", openCnt))
 	}
+	if m.pendingUpdate {
+		stats += "  " + lipgloss.NewStyle().
+			Foreground(m.theme.Accent).
+			Bold(true).
+			Render("• updated (r)")
+	}
 
 	modeLabel := "unified"
 	if m.splitMode {
@@ -1075,36 +1373,40 @@ func (m Model) renderSidebar(h int) string {
 	}
 
 	lines := make([]string, 0, h)
-	end := min(len(m.summary.Files), m.fileScroll+h)
+	end := min(len(m.treeRows), m.fileScroll+h)
 	for i := m.fileScroll; i < end; i++ {
-		f := m.summary.Files[i]
-		badgeColor := m.theme.StatusMod
-		switch f.Status {
-		case "A":
-			badgeColor = m.theme.StatusAdd
-		case "D":
-			badgeColor = m.theme.StatusDel
-		case "R":
-			badgeColor = m.theme.StatusRename
+		r := m.treeRows[i]
+		indent := strings.Repeat("  ", r.depth)
+		var row string
+
+		if r.isDir {
+			arrow := "▾"
+			if !r.expanded {
+				arrow = "▸"
+			}
+			dirStyle := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Bold(true)
+			row = " " + indent + dirStyle.Render(arrow+" "+ansi.Truncate(r.label+"/", max(4, innerW-len(indent)-4), "…"))
+		} else {
+			badgeColor := m.theme.StatusMod
+			switch r.status {
+			case "A":
+				badgeColor = m.theme.StatusAdd
+			case "D":
+				badgeColor = m.theme.StatusDel
+			case "R":
+				badgeColor = m.theme.StatusRename
+			}
+			cmtSuffix := ""
+			if cnt := m.fileOpenCommentCount(r.path); cnt > 0 {
+				cmtSuffix = fmt.Sprintf(" (%d)", cnt)
+			}
+			badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(r.status)
+			text := ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…")
+			row = " " + indent + badge + " " + text
 		}
 
-		name := filepath.Base(f.Path)
-		dir := filepath.Dir(f.Path)
-		display := name
-		if dir != "." && innerW >= 24 {
-			display = f.Path
-		}
-
-		cmtSuffix := ""
-		if cnt := m.fileOpenCommentCount(f.Path); cnt > 0 {
-			cmtSuffix = fmt.Sprintf(" (%d)", cnt)
-		}
-
-		badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render(f.Status)
-		text := ansi.Truncate(display+cmtSuffix, max(4, innerW-4), "…")
-		row := " " + badge + " " + text
-
-		if i == m.selectedIdx {
+		isSelected := (!r.isDir && r.fileIdx == m.selectedIdx) || (m.activePane == focusFiles && i == m.treeCursor)
+		if isSelected {
 			vis := ansi.StringWidth(row)
 			if vis < innerW {
 				row += strings.Repeat(" ", innerW-vis)
@@ -1162,6 +1464,13 @@ func (m Model) renderDiffPane(h int) string {
 }
 
 func (m Model) renderFooter() string {
+	if m.filterMode {
+		prompt := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(" Filter / ")
+		input := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(m.filterQuery + "█")
+		hint := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  [Enter apply · Esc clear]")
+		return ansi.Truncate(prompt+input+hint, m.width, "…")
+	}
+
 	if m.commentMode && m.commentTarget != nil {
 		lineNo := m.commentTarget.NewLine
 		if m.commentTarget.Kind == snapshot.LineDel {
@@ -1194,7 +1503,7 @@ func (m Model) renderFooter() string {
 		fileInfo = fmt.Sprintf(" %s (%d/%d)  ", f.Path, m.selectedIdx+1, len(m.summary.Files))
 	}
 
-	keys := "j/k move · n/N hunk · c comment · x/X revert · e $EDITOR · s split · b/B tree · 1/2/3 scope · q quit"
+	keys := "j/k move · / filter · c/t/D comment · x/X revert · e $EDITOR · s split · b/B tree · 1/2/3 scope · q quit"
 	line := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(fileInfo) +
 		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(keys)
 	return ansi.Truncate(line, m.width, "…")
