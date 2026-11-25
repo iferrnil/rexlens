@@ -127,6 +127,14 @@ func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	res, err := hook.Handle(ctx, req)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "rexeditor hook warning: %v\n", err)
+		if req.Agent == hook.AgentAgy {
+			_, _ = fmt.Fprintln(stdout, "{}")
+		}
+		return nil
+	}
+	if req.Agent == hook.AgentAgy {
+		// agy expects valid JSON on stdout from lifecycle hooks.
+		_, _ = fmt.Fprintln(stdout, "{}")
 		return nil
 	}
 	if res.Reminder != "" {

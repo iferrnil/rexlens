@@ -50,12 +50,12 @@ func Install(repoDir string, agent Agent, binaryPath string) (InstallResult, err
 		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
 		res.Notice = "Codex verifies local hook hashes: run /hooks inside Codex once to trust .codex/hooks.json."
 	case AgentAgy:
-		cfgPath := filepath.Join(repoDir, ".agy", "rexeditor-hooks.json")
-		if err := writeAgyHookManifest(cfgPath, binaryPath); err != nil {
+		cfgPath := filepath.Join(repoDir, ".agents", "hooks.json")
+		if err := mergeAgyHooks(cfgPath, binaryPath); err != nil {
 			return InstallResult{}, err
 		}
 		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
-		res.Notice = "agy plugin hook manifest written; ensure your agy plugin configuration enables PreInvocation/Stop hooks."
+		res.Notice = "Installed native agy PreInvocation/Stop hooks into .agents/hooks.json."
 	default:
 		return InstallResult{}, fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", agent)
 	}
@@ -143,30 +143,40 @@ func entryContainsRexeditor(entry any) bool {
 	return false
 }
 
-func writeAgyHookManifest(cfgPath, binaryPath string) error {
+func mergeAgyHooks(cfgPath, binaryPath string) error {
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-		return fmt.Errorf("creating agy hook dir: %w", err)
+		return fmt.Errorf("creating agy hooks dir: %w", err)
 	}
 
-	manifest := map[string]any{
-		"managedBy": "rexeditor",
-		"hooks": map[string]any{
-			"PreInvocation": []any{
-				map[string]any{
-					"type":    "command",
-					"command": fmt.Sprintf("%s hook --agent agy --event turn-start", binaryPath),
-				},
+	root := map[string]any{}
+	if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &root); err != nil {
+			return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading %q: %w", cfgPath, err)
+	}
+
+	// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
+	// so --repo .. targets the repository root directly.
+	root["rexeditor"] = map[string]any{
+		"PreInvocation": []any{
+			map[string]any{
+				"type":    "command",
+				"command": fmt.Sprintf("%s hook --agent agy --event turn-start --repo ..", binaryPath),
+				"timeout": 10,
 			},
-			"Stop": []any{
-				map[string]any{
-					"type":    "command",
-					"command": fmt.Sprintf("%s hook --agent agy --event turn-end", binaryPath),
-				},
+		},
+		"Stop": []any{
+			map[string]any{
+				"type":    "command",
+				"command": fmt.Sprintf("%s hook --agent agy --event turn-end --repo ..", binaryPath),
+				"timeout": 10,
 			},
 		},
 	}
 
-	return writeJSONAtomic(cfgPath, manifest)
+	return writeJSONAtomic(cfgPath, root)
 }
 
 func upsertAgentsInstructions(agentsPath string) error {
