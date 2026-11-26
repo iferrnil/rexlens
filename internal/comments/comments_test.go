@@ -170,12 +170,16 @@ func TestCommentKindCycleAndQuestionMarkdownGuidance(t *testing.T) {
 	}
 }
 
-func TestGeneralCommentAndCompactMarkdownExport(t *testing.T) {
+func TestGeneralCommentMemoryStoreAndSnippetTruncation(t *testing.T) {
 	t.Parallel()
 
 	repo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n\n\n\nreturn nil\n"), 0o644); err != nil {
 		t.Fatalf("write app.go: %v", err)
+	}
+	var longLines []string
+	for i := 1; i <= 15; i++ {
+		longLines = append(longLines, "line content")
 	}
 	items := []Comment{
 		{
@@ -192,29 +196,54 @@ func TestGeneralCommentAndCompactMarkdownExport(t *testing.T) {
 			StartLine:   5,
 			EndLine:     5,
 			Kind:        KindIssue,
-			Snippet:     "return nil",
-			ContextHash: HashContext("return nil"),
+			Snippet:     strings.Join(longLines, "\n"),
+			ContextHash: HashContext(strings.Join(longLines, "\n")),
 			Body:        "return wrapped error instead",
 			Status:      StatusOpen,
 		},
 	}
 
-	reconciled, changed := ReconcileStale(repo, items)
+	reconciled, changed := ReconcileStale(repo, []Comment{items[0]})
 	if reconciled[0].Status != StatusOpen {
 		t.Fatalf("expected general comment to stay open (never marked stale), got %s", reconciled[0].Status)
 	}
 	_ = changed
 
-	full := FormatMarkdownWithOptions(items, FormatOptions{Compact: false})
-	if !strings.Contains(full, "[suggestion] (general): extract shared helper") || !strings.Contains(full, "return nil") {
-		t.Fatalf("unexpected full export:\n%s", full)
+	// Memory store never creates files on disk.
+	mem := NewMemoryStore(reconciled[0])
+	if !mem.IsMemory() {
+		t.Fatalf("expected IsMemory() to be true")
+	}
+	if err := mem.Update(func(cur []Comment) ([]Comment, bool, error) {
+		return append(cur, items[1]), true, nil
+	}); err != nil {
+		t.Fatalf("memory store Update failed: %v", err)
+	}
+	loaded, err := mem.Load()
+	if err != nil || len(loaded) != 2 {
+		t.Fatalf("expected 2 in-memory comments, got %+v (err=%v)", loaded, err)
 	}
 
-	compact := FormatMarkdownWithOptions(items, FormatOptions{Compact: true})
-	if !strings.Contains(compact, "[suggestion] (general): extract shared helper") || !strings.Contains(compact, "[issue] `app.go:5`: return wrapped error instead") {
-		t.Fatalf("expected comment headers in compact export:\n%s", compact)
+	md := FormatMarkdown(loaded)
+	if !strings.Contains(md, "[suggestion] (general): extract shared helper") || !strings.Contains(md, "[issue] `app.go:5`: return wrapped error instead") {
+		t.Fatalf("unexpected markdown export:\n%s", md)
 	}
-	if strings.Contains(compact, "```") || strings.Contains(compact, "return nil") {
-		t.Fatalf("expected snippets omitted in compact export:\n%s", compact)
+	if !strings.Contains(md, "... (+3 more lines)") {
+		t.Fatalf("expected snippets >12 lines to auto-truncate, got:\n%s", md)
+	}
+
+	// FormatSelectedMarkdown formats explicit items regardless of status while FormatMarkdown stays open-only.
+	subset := []Comment{
+		{ID: "s1", Path: "a.go", StartLine: 4, EndLine: 4, Kind: KindIssue, Body: "re-sent item", Status: StatusSent},
+		{ID: "s2", Path: "b.go", StartLine: 8, EndLine: 8, Kind: KindQuestion, Body: "resolved item", Status: StatusResolved},
+	}
+	if gotOpen := FormatMarkdown(subset); gotOpen != "" {
+		t.Fatalf("expected FormatMarkdown to ignore sent/resolved items, got %q", gotOpen)
+	}
+	selMD := FormatSelectedMarkdown(subset)
+	if !strings.Contains(selMD, "1. [issue] `a.go:4`: re-sent item") ||
+		!strings.Contains(selMD, "2. [question] `b.go:8`: resolved item") ||
+		!strings.Contains(selMD, "without modifying code unless requested") {
+		t.Fatalf("unexpected FormatSelectedMarkdown output:\n%s", selMD)
 	}
 }

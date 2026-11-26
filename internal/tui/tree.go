@@ -220,11 +220,13 @@ func fuzzyMatch(target, query string) bool {
 	if strings.Contains(target, query) {
 		return true
 	}
+	targetRunes := []rune(target)
+	queryRunes := []rune(query)
 	ti := 0
-	for qi := 0; qi < len(query); qi++ {
+	for _, qr := range queryRunes {
 		found := false
-		for ti < len(target) {
-			if target[ti] == query[qi] {
+		for ti < len(targetRunes) {
+			if targetRunes[ti] == qr {
 				ti++
 				found = true
 				break

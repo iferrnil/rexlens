@@ -41,8 +41,11 @@ func WriteFile(req WriteRequest) (WriteResult, error) {
 	}
 
 	perm := os.FileMode(0o644)
-	info, statErr := os.Stat(req.Path)
+	info, statErr := os.Lstat(req.Path)
 	if statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return WriteResult{}, fmt.Errorf("refusing to overwrite symlink %q", req.Path)
+		}
 		perm = info.Mode().Perm()
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return WriteResult{}, fmt.Errorf("stat %q: %w", req.Path, statErr)
@@ -72,11 +75,6 @@ func WriteFile(req WriteRequest) (WriteResult, error) {
 		}
 	}()
 
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return WriteResult{}, fmt.Errorf("setting permissions on temp file: %w", err)
-	}
-
 	if _, err := tmp.Write(req.Content); err != nil {
 		_ = tmp.Close()
 		return WriteResult{}, fmt.Errorf("writing temp file: %w", err)
@@ -85,6 +83,11 @@ func WriteFile(req WriteRequest) (WriteResult, error) {
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return WriteResult{}, fmt.Errorf("syncing temp file: %w", err)
+	}
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return WriteResult{}, fmt.Errorf("setting permissions on temp file: %w", err)
 	}
 
 	if err := tmp.Close(); err != nil {

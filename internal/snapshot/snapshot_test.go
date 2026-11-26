@@ -254,3 +254,100 @@ func mustGit(t *testing.T, dir string, args ...string) string {
 	}
 	return string(out)
 }
+
+func TestWorktreeDiffZeroLooseObjectsAndUntrackedFiles(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	ctx := context.Background()
+
+	mustGit(t, repo, "init", "-b", "main")
+	mustGit(t, repo, "config", "user.email", "test@example.com")
+	mustGit(t, repo, "config", "user.name", "Test")
+
+	if err := os.WriteFile(filepath.Join(repo, "keep.go"), []byte("package main\n\nconst a = 1\n"), 0o644); err != nil {
+		t.Fatalf("write keep.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "gone.txt"), []byte("bye\n"), 0o644); err != nil {
+		t.Fatalf("write gone.txt: %v", err)
+	}
+	mustGit(t, repo, "add", "keep.go", "gone.txt")
+	mustGit(t, repo, "commit", "-m", "init")
+
+	countLooseObjects := func() int {
+		n := 0
+		_ = filepath.WalkDir(filepath.Join(repo, ".git", "objects"), func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			rel, _ := filepath.Rel(filepath.Join(repo, ".git", "objects"), p)
+			rel = filepath.ToSlash(rel)
+			if strings.HasPrefix(rel, "pack/") || strings.HasPrefix(rel, "info/") {
+				return nil
+			}
+			n++
+			return nil
+		})
+		return n
+	}
+
+	// Modify tracked file, delete tracked file, stage a new file, and add untracked text/binary/empty files.
+	if err := os.WriteFile(filepath.Join(repo, "keep.go"), []byte("package main\n\nconst a = 2\n"), 0o644); err != nil {
+		t.Fatalf("modify keep.go: %v", err)
+	}
+	if err := os.Remove(filepath.Join(repo, "gone.txt")); err != nil {
+		t.Fatalf("remove gone.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "staged.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write staged.go: %v", err)
+	}
+	mustGit(t, repo, "add", "staged.go")
+
+	if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatalf("write new.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "empty.txt"), []byte{}, 0o644); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "bin.dat"), []byte{0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatalf("write bin.dat: %v", err)
+	}
+
+	objectsBefore := countLooseObjects()
+
+	summary, err := ComputeDiff(ctx, repo, ScopeUncommitted)
+	if err != nil {
+		t.Fatalf("ComputeDiff(ScopeUncommitted) failed: %v", err)
+	}
+
+	objectsAfter := countLooseObjects()
+	if objectsAfter != objectsBefore {
+		t.Fatalf("expected ScopeUncommitted to create 0 loose git objects, before=%d after=%d", objectsBefore, objectsAfter)
+	}
+
+	// Staging area should still only contain staged.go (not keep.go, gone.txt, or untracked files).
+	staged := strings.TrimSpace(mustGit(t, repo, "diff", "--cached", "--name-only"))
+	if staged != "staged.go" {
+		t.Fatalf("expected staging area untouched (only staged.go), got %q", staged)
+	}
+
+	byPath := make(map[string]FileChange, len(summary.Files))
+	for _, f := range summary.Files {
+		byPath[f.Path] = f
+	}
+	if len(byPath) != 6 {
+		t.Fatalf("expected 6 changed files, got %d: %+v", len(byPath), summary.Files)
+	}
+	if byPath["keep.go"].Status != "M" || byPath["gone.txt"].Status != "D" || byPath["staged.go"].Status != "A" {
+		t.Fatalf("unexpected tracked file statuses: keep=%+v gone=%+v staged=%+v", byPath["keep.go"], byPath["gone.txt"], byPath["staged.go"])
+	}
+	if nf := byPath["new.txt"]; nf.Status != "A" || nf.Additions != 2 || len(nf.Hunks) != 1 || len(nf.Hunks[0].Lines) != 2 {
+		t.Fatalf("unexpected untracked text file: %+v", nf)
+	}
+	if ef := byPath["empty.txt"]; ef.Status != "A" || ef.Additions != 0 || len(ef.Hunks) != 0 {
+		t.Fatalf("unexpected empty untracked file: %+v", ef)
+	}
+	if bf := byPath["bin.dat"]; bf.Status != "A" || !bf.Binary {
+		t.Fatalf("unexpected binary untracked file: %+v", bf)
+	}
+}

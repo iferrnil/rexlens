@@ -23,14 +23,20 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 		return fmt.Errorf("hunk index %d out of range", hunkIdx)
 	}
 
-	targetPath := filepath.Join(repoDir, file.Path)
+	targetPath, err := ResolveSafeRepoPath(repoDir, file.Path, true)
+	if err != nil {
+		return fmt.Errorf("resolving %q for hunk revert: %w", file.Path, err)
+	}
 	original, err := os.ReadFile(targetPath)
 	if err != nil {
 		return fmt.Errorf("reading %q before hunk revert: %w", file.Path, err)
 	}
 	expectedHash := fsatomic.HashBytes(original)
 
-	patch := buildSingleHunkPatch(file, file.Hunks[hunkIdx])
+	patch, err := buildSingleHunkPatch(file, file.Hunks[hunkIdx])
+	if err != nil {
+		return fmt.Errorf("building reverse patch for %q: %w", file.Path, err)
+	}
 
 	patched, err := applyReversePatchInTemp(ctx, file.Path, original, patch)
 	if err != nil {
@@ -53,7 +59,11 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 // RevertFile restores a file to its BaseRef state via fsatomic.WriteFile,
 // or removes it if it was newly added relative to BaseRef.
 func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) error {
-	targetPath := filepath.Join(repoDir, file.Path)
+	followLeaf := file.Status != "A" && file.Kind != KindSymlink
+	targetPath, err := ResolveSafeRepoPath(repoDir, file.Path, followLeaf)
+	if err != nil {
+		return fmt.Errorf("resolving %q for file revert: %w", file.Path, err)
+	}
 
 	if file.Status == "A" {
 		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -65,50 +75,89 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 	if baseRef == "" {
 		baseRef = resolveHeadOrEmpty(ctx, repoDir)
 	}
-
-	srcPath := file.Path
-	if file.OldPath != "" {
-		srcPath = file.OldPath
+	if err := validateGitRef(baseRef); err != nil {
+		return err
 	}
 
-	content, err := runGitBytes(ctx, repoDir, nil, "show", baseRef+":"+srcPath)
+	srcPath := file.Path
+	restorePath := targetPath
+	if file.Status == "R" && file.OldPath != "" {
+		srcPath = file.OldPath
+		oldTarget, oldErr := ResolveSafeRepoPath(repoDir, file.OldPath, file.Kind != KindSymlink)
+		if oldErr != nil {
+			return fmt.Errorf("resolving %q for rename revert: %w", file.OldPath, oldErr)
+		}
+		restorePath = oldTarget
+	}
+	if _, err := ValidateRelPath(srcPath); err != nil {
+		return err
+	}
+
+	content, err := runGitBytes(ctx, repoDir, nil, "cat-file", "blob", "--end-of-options", baseRef+":"+filepath.ToSlash(srcPath))
 	if err != nil {
 		return fmt.Errorf("reading base content of %q at %s: %w", srcPath, baseRef, err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return fmt.Errorf("creating parent directory for %q: %w", file.Path, err)
+	if err := os.MkdirAll(filepath.Dir(restorePath), 0o755); err != nil {
+		return fmt.Errorf("creating parent directory for %q: %w", srcPath, err)
 	}
 
-	_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-		Path:    targetPath,
-		Content: content,
-		Actor:   "revert",
-	})
-	if err != nil {
-		return fmt.Errorf("restoring %q: %w", file.Path, err)
+	if file.Kind == KindSymlink {
+		if err := os.Remove(restorePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing existing symlink %q: %w", srcPath, err)
+		}
+		if err := os.Symlink(string(content), restorePath); err != nil {
+			return fmt.Errorf("restoring symlink %q: %w", srcPath, err)
+		}
+	} else {
+		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
+			Path:    restorePath,
+			Content: content,
+			Actor:   "revert",
+		})
+		if err != nil {
+			return fmt.Errorf("restoring %q: %w", srcPath, err)
+		}
+		if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", filepath.ToSlash(srcPath)); modeErr == nil {
+			if strings.HasPrefix(string(modeOut), "100755 ") {
+				if chmodErr := os.Chmod(restorePath, 0o755); chmodErr != nil {
+					return fmt.Errorf("restoring executable permission on %q: %w", srcPath, chmodErr)
+				}
+			}
+		}
+	}
+
+	if file.Status == "R" && file.OldPath != "" && restorePath != targetPath {
+		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing renamed destination %q: %w", file.Path, err)
+		}
 	}
 
 	return nil
 }
 
-func buildSingleHunkPatch(file FileChange, hunk Hunk) string {
-	oldPath := file.Path
-	if file.OldPath != "" {
-		oldPath = file.OldPath
+func buildSingleHunkPatch(file FileChange, hunk Hunk) (string, error) {
+	if _, err := ValidateRelPath(file.Path); err != nil {
+		return "", err
 	}
+	if file.OldPath != "" {
+		if _, err := ValidateRelPath(file.OldPath); err != nil {
+			return "", err
+		}
+	}
+	patchPath := filepath.ToSlash(file.Path)
 
 	var sb strings.Builder
-	sb.WriteString("diff --git a/")
-	sb.WriteString(oldPath)
-	sb.WriteString(" b/")
-	sb.WriteString(file.Path)
+	sb.WriteString("diff --git ")
+	sb.WriteString(formatPatchSidePath("a/", patchPath))
+	sb.WriteByte(' ')
+	sb.WriteString(formatPatchSidePath("b/", patchPath))
 	sb.WriteByte('\n')
-	sb.WriteString("--- a/")
-	sb.WriteString(oldPath)
+	sb.WriteString("--- ")
+	sb.WriteString(formatPatchSidePath("a/", patchPath))
 	sb.WriteByte('\n')
-	sb.WriteString("+++ b/")
-	sb.WriteString(file.Path)
+	sb.WriteString("+++ ")
+	sb.WriteString(formatPatchSidePath("b/", patchPath))
 	sb.WriteByte('\n')
 	sb.WriteString(hunk.Header)
 	sb.WriteByte('\n')
@@ -124,21 +173,37 @@ func buildSingleHunkPatch(file FileChange, hunk Hunk) string {
 		}
 		sb.WriteString(l.Text)
 		sb.WriteByte('\n')
+		if l.NoNewline {
+			sb.WriteString(`\ No newline at end of file`)
+			sb.WriteByte('\n')
+		}
 	}
 
-	return sb.String()
+	return sb.String(), nil
+}
+
+func formatPatchSidePath(prefix, rel string) string {
+	full := prefix + rel
+	if strings.ContainsAny(full, " \t\"\\") {
+		return fmt.Sprintf("%q", full)
+	}
+	return full
 }
 
 // applyReversePatchInTemp applies a reverse unified patch inside an isolated temp directory
 // so the user's real workspace is only modified via fsatomic.WriteFile after verification.
 func applyReversePatchInTemp(ctx context.Context, relPath string, content []byte, patch string) ([]byte, error) {
+	local, err := ValidateRelPath(relPath)
+	if err != nil {
+		return nil, err
+	}
 	tmpDir, err := os.MkdirTemp("", "rexeditor-revert-*")
 	if err != nil {
 		return nil, fmt.Errorf("creating temp revert dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	tmpTarget := filepath.Join(tmpDir, relPath)
+	tmpTarget := filepath.Join(tmpDir, local)
 	if err := os.MkdirAll(filepath.Dir(tmpTarget), 0o755); err != nil {
 		return nil, fmt.Errorf("creating temp subdirs: %w", err)
 	}
@@ -169,6 +234,7 @@ func runGitApply(ctx context.Context, dir, patch string, fuzzy bool) error {
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = isolatedGitApplyEnv(dir)
 	cmd.Stdin = strings.NewReader(patch)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -179,15 +245,30 @@ func runGitApply(ctx context.Context, dir, patch string, fuzzy bool) error {
 	return nil
 }
 
+func isolatedGitApplyEnv(tmpDir string) []string {
+	sysEnv := os.Environ()
+	out := make([]string, 0, len(sysEnv)+2)
+	for _, entry := range sysEnv {
+		if strings.HasPrefix(entry, "GIT_DIR=") ||
+			strings.HasPrefix(entry, "GIT_WORK_TREE=") ||
+			strings.HasPrefix(entry, "GIT_INDEX_FILE=") ||
+			strings.HasPrefix(entry, "GIT_COMMON_DIR=") ||
+			strings.HasPrefix(entry, "GIT_CEILING_DIRECTORIES=") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out, "GIT_OPTIONAL_LOCKS=0", "GIT_CEILING_DIRECTORIES="+filepath.Dir(tmpDir))
+	return out
+}
+
 func runGitBytes(ctx context.Context, repoDir string, env []string, args ...string) ([]byte, error) {
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-C", repoDir)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	if env != nil {
-		cmd.Env = env
-	}
+	cmd.Env = gitCommandEnv(env)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -1,9 +1,13 @@
 package snapshot
 
 import (
+	"bufio"
+	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -30,11 +34,12 @@ type WordSpan struct {
 
 // DiffLine is a single line inside a diff hunk with optional word-level spans.
 type DiffLine struct {
-	Kind    LineKind   `json:"kind"`
-	OldLine int        `json:"oldLine,omitempty"`
-	NewLine int        `json:"newLine,omitempty"`
-	Text    string     `json:"text"`
-	Spans   []WordSpan `json:"spans,omitempty"`
+	Kind      LineKind   `json:"kind"`
+	OldLine   int        `json:"oldLine,omitempty"`
+	NewLine   int        `json:"newLine,omitempty"`
+	Text      string     `json:"text"`
+	NoNewline bool       `json:"noNewline,omitempty"`
+	Spans     []WordSpan `json:"spans,omitempty"`
 }
 
 // Hunk represents a single @@ ... @@ diff hunk.
@@ -50,12 +55,19 @@ type Hunk struct {
 // ParseUnifiedDiff parses `git diff --no-color` output into structured FileChanges
 // with hunks and intra-line word-level diff spans.
 func ParseUnifiedDiff(raw string) []FileChange {
-	files := []FileChange{}
 	if strings.TrimSpace(raw) == "" {
-		return files
+		return []FileChange{}
 	}
+	files, _ := ParseUnifiedDiffReader(strings.NewReader(raw))
+	return files
+}
 
-	lines := strings.Split(raw, "\n")
+// ParseUnifiedDiffReader streams `git diff --no-color` output from r into structured FileChanges
+// without buffering the entire raw diff in memory.
+func ParseUnifiedDiffReader(r io.Reader) ([]FileChange, error) {
+	files := []FileChange{}
+	br := bufio.NewReaderSize(r, 64*1024)
+
 	var current *FileChange
 	var currentHunk *Hunk
 	oldLine := 0
@@ -79,7 +91,7 @@ func ParseUnifiedDiff(raw string) []FileChange {
 		current = nil
 	}
 
-	for _, line := range lines {
+	processLine := func(line string) {
 		if strings.HasPrefix(line, "diff --git ") {
 			flushFile()
 			oldPath, newPath := parseDiffGitHeader(line)
@@ -94,25 +106,51 @@ func ParseUnifiedDiff(raw string) []FileChange {
 			}
 			fileBytes = 0
 			fileLines = 0
-			continue
+			return
 		}
 
 		if current == nil {
-			continue
+			return
+		}
+
+		if current.Truncated {
+			return
 		}
 
 		if currentHunk == nil {
 			switch {
 			case strings.HasPrefix(line, "new file mode "):
 				current.Status = "A"
+				applyModeKind(current, strings.TrimPrefix(line, "new file mode "))
 			case strings.HasPrefix(line, "deleted file mode "):
 				current.Status = "D"
+				applyModeKind(current, strings.TrimPrefix(line, "deleted file mode "))
+			case strings.HasPrefix(line, "old mode "):
+				applyModeKind(current, strings.TrimPrefix(line, "old mode "))
+			case strings.HasPrefix(line, "new mode "):
+				applyModeKind(current, strings.TrimPrefix(line, "new mode "))
 			case strings.HasPrefix(line, "rename from "):
-				current.OldPath = strings.TrimPrefix(line, "rename from ")
+				current.OldPath = unquoteGitPath(strings.TrimPrefix(line, "rename from "))
 				current.Status = "R"
 			case strings.HasPrefix(line, "rename to "):
-				current.Path = strings.TrimPrefix(line, "rename to ")
+				current.Path = unquoteGitPath(strings.TrimPrefix(line, "rename to "))
 				current.Status = "R"
+			case strings.HasPrefix(line, "--- "):
+				rawOld := strings.TrimPrefix(line, "--- ")
+				if rawOld != "/dev/null" {
+					p := strings.TrimPrefix(unquoteGitPath(rawOld), "a/")
+					if p != "" && current.Status == "R" && current.OldPath == "" {
+						current.OldPath = p
+					}
+				}
+			case strings.HasPrefix(line, "+++ "):
+				rawNew := strings.TrimPrefix(line, "+++ ")
+				if rawNew != "/dev/null" {
+					p := strings.TrimPrefix(unquoteGitPath(rawNew), "b/")
+					if p != "" {
+						current.Path = p
+					}
+				}
 			case strings.HasPrefix(line, "Binary files "), strings.HasPrefix(line, "GIT binary patch"):
 				current.Binary = true
 			case strings.HasPrefix(line, "@@ "):
@@ -123,7 +161,7 @@ func ParseUnifiedDiff(raw string) []FileChange {
 					newLine = h.NewStart
 				}
 			}
-			continue
+			return
 		}
 
 		if strings.HasPrefix(line, "@@ ") {
@@ -137,15 +175,14 @@ func ParseUnifiedDiff(raw string) []FileChange {
 			} else {
 				currentHunk = nil
 			}
-			continue
+			return
 		}
 
 		if strings.HasPrefix(line, `\ No newline at end of file`) {
-			continue
-		}
-
-		if current.Truncated {
-			continue
+			if len(currentHunk.Lines) > 0 {
+				currentHunk.Lines[len(currentHunk.Lines)-1].NoNewline = true
+			}
+			return
 		}
 
 		fileBytes += len(line)
@@ -154,11 +191,11 @@ func ParseUnifiedDiff(raw string) []FileChange {
 			current.Truncated = true
 			current.Hunks = []Hunk{}
 			currentHunk = nil
-			continue
+			return
 		}
 
 		if len(line) == 0 {
-			continue
+			return
 		}
 
 		switch line[0] {
@@ -190,19 +227,92 @@ func ParseUnifiedDiff(raw string) []FileChange {
 		}
 	}
 
+	for {
+		line, err := br.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
+		if line != "" || err == nil {
+			processLine(line)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+
 	flushFile()
-	return files
+	return files, nil
+}
+
+func applyModeKind(fc *FileChange, modeStr string) {
+	mode := strings.TrimSpace(modeStr)
+	switch mode {
+	case "120000":
+		fc.Kind = KindSymlink
+	case "160000":
+		fc.Kind = KindSubmodule
+	}
 }
 
 func parseDiffGitHeader(line string) (string, string) {
-	trimmed := strings.TrimPrefix(line, "diff --git ")
+	trimmed := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
+	if trimmed == "" {
+		return "", ""
+	}
+
+	first, rest, ok := nextGitHeaderToken(trimmed)
+	if ok {
+		second, _, ok2 := nextGitHeaderToken(strings.TrimSpace(rest))
+		if ok2 {
+			oldPath := strings.TrimPrefix(unquoteGitPath(first), "a/")
+			newPath := strings.TrimPrefix(unquoteGitPath(second), "b/")
+			if oldPath != "" && newPath != "" {
+				return oldPath, newPath
+			}
+		}
+	}
+
 	parts := strings.SplitN(trimmed, " b/", 2)
 	if len(parts) != 2 {
-		return "", trimmed
+		return "", unquoteGitPath(trimmed)
 	}
 	oldPath := strings.TrimPrefix(parts[0], "a/")
 	newPath := parts[1]
 	return unquoteGitPath(oldPath), unquoteGitPath(newPath)
+}
+
+func nextGitHeaderToken(s string) (token string, rest string, ok bool) {
+	if s == "" {
+		return "", "", false
+	}
+	if s[0] == '"' {
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				return s[:i+1], s[i+1:], true
+			}
+		}
+		return "", "", false
+	}
+	idx := strings.IndexByte(s, ' ')
+	if idx < 0 {
+		return s, "", true
+	}
+	// If unquoted paths themselves contain spaces, look for the exact " b/" separator instead.
+	if sep := strings.Index(s, " b/"); sep >= 0 && strings.HasPrefix(s, "a/") {
+		return s[:sep], s[sep+1:], true
+	}
+	return s[:idx], s[idx+1:], true
 }
 
 func unquoteGitPath(p string) string {
@@ -291,7 +401,8 @@ func attachWordDiffs(h *Hunk) {
 	}
 }
 
-// computeWordDiff calculates changed word spans between two paired lines using token LCS.
+// computeWordDiff calculates changed word spans between two paired lines using token LCS
+// with prefix/suffix trimming and a single flat uint16 DP buffer.
 func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 	oldTokens := tokenizeWords(oldText)
 	newTokens := tokenizeWords(newText)
@@ -299,85 +410,150 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 	if len(oldTokens) == 0 && len(newTokens) == 0 {
 		return nil, nil
 	}
-	if len(oldTokens) > maxWordDiff || len(newTokens) > maxWordDiff {
-		return []WordSpan{{Text: oldText, Changed: true}}, []WordSpan{{Text: newText, Changed: true}}
+
+	prefixLen := 0
+	minLen := min(len(oldTokens), len(newTokens))
+	for prefixLen < minLen && oldTokens[prefixLen] == newTokens[prefixLen] {
+		prefixLen++
+	}
+	oldRem := oldTokens[prefixLen:]
+	newRem := newTokens[prefixLen:]
+
+	suffixLen := 0
+	remMin := min(len(oldRem), len(newRem))
+	for suffixLen < remMin && oldRem[len(oldRem)-1-suffixLen] == newRem[len(newRem)-1-suffixLen] {
+		suffixLen++
+	}
+	oldMid := oldRem[:len(oldRem)-suffixLen]
+	newMid := newRem[:len(newRem)-suffixLen]
+	oldSuffix := oldRem[len(oldRem)-suffixLen:]
+	newSuffix := newRem[len(newRem)-suffixLen:]
+
+	var oldAcc, newAcc spanAccumulator
+	for i := range prefixLen {
+		oldAcc.add(oldTokens[i], false)
+		newAcc.add(newTokens[i], false)
 	}
 
-	m, n := len(oldTokens), len(newTokens)
-	dp := make([][]int, m+1)
-	for i := range dp {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if oldTokens[i] == newTokens[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
+	m, n := len(oldMid), len(newMid)
+	if m > maxWordDiff || n > maxWordDiff {
+		for _, tok := range oldMid {
+			oldAcc.add(tok, true)
+		}
+		for _, tok := range newMid {
+			newAcc.add(tok, true)
+		}
+	} else if m > 0 || n > 0 {
+		stride := n + 1
+		dp := make([]uint16, (m+1)*stride)
+		for i := m - 1; i >= 0; i-- {
+			row := i * stride
+			nextRow := (i + 1) * stride
+			for j := n - 1; j >= 0; j-- {
+				if oldMid[i] == newMid[j] {
+					dp[row+j] = dp[nextRow+j+1] + 1
+				} else if dp[nextRow+j] >= dp[row+j+1] {
+					dp[row+j] = dp[nextRow+j]
+				} else {
+					dp[row+j] = dp[row+j+1]
+				}
 			}
 		}
-	}
 
-	oldSpans := []WordSpan{}
-	newSpans := []WordSpan{}
-	i, j := 0, 0
-	for i < m && j < n {
-		switch {
-		case oldTokens[i] == newTokens[j]:
-			oldSpans = appendSpan(oldSpans, oldTokens[i], false)
-			newSpans = appendSpan(newSpans, newTokens[j], false)
+		i, j := 0, 0
+		for i < m && j < n {
+			row := i * stride
+			nextRow := (i + 1) * stride
+			switch {
+			case oldMid[i] == newMid[j]:
+				oldAcc.add(oldMid[i], false)
+				newAcc.add(newMid[j], false)
+				i++
+				j++
+			case dp[nextRow+j] >= dp[row+j+1]:
+				oldAcc.add(oldMid[i], true)
+				i++
+			default:
+				newAcc.add(newMid[j], true)
+				j++
+			}
+		}
+		for i < m {
+			oldAcc.add(oldMid[i], true)
 			i++
-			j++
-		case dp[i+1][j] >= dp[i][j+1]:
-			oldSpans = appendSpan(oldSpans, oldTokens[i], true)
-			i++
-		default:
-			newSpans = appendSpan(newSpans, newTokens[j], true)
+		}
+		for j < n {
+			newAcc.add(newMid[j], true)
 			j++
 		}
 	}
-	for i < m {
-		oldSpans = appendSpan(oldSpans, oldTokens[i], true)
-		i++
+
+	for _, tok := range oldSuffix {
+		oldAcc.add(tok, false)
 	}
-	for j < n {
-		newSpans = appendSpan(newSpans, newTokens[j], true)
-		j++
+	for _, tok := range newSuffix {
+		newAcc.add(tok, false)
 	}
 
-	return oldSpans, newSpans
+	return oldAcc.finish(), newAcc.finish()
 }
 
-func appendSpan(spans []WordSpan, text string, changed bool) []WordSpan {
-	if len(spans) > 0 && spans[len(spans)-1].Changed == changed {
-		spans[len(spans)-1].Text += text
-		return spans
+type spanAccumulator struct {
+	spans   []WordSpan
+	hasOpen bool
+	changed bool
+	buf     strings.Builder
+}
+
+func (a *spanAccumulator) add(text string, changed bool) {
+	if text == "" {
+		return
 	}
-	return append(spans, WordSpan{Text: text, Changed: changed})
+	if !a.hasOpen {
+		a.hasOpen = true
+		a.changed = changed
+		a.buf.WriteString(text)
+		return
+	}
+	if a.changed == changed {
+		a.buf.WriteString(text)
+		return
+	}
+	a.spans = append(a.spans, WordSpan{Text: a.buf.String(), Changed: a.changed})
+	a.buf.Reset()
+	a.changed = changed
+	a.buf.WriteString(text)
+}
+
+func (a *spanAccumulator) finish() []WordSpan {
+	if a.hasOpen {
+		a.spans = append(a.spans, WordSpan{Text: a.buf.String(), Changed: a.changed})
+	}
+	return a.spans
 }
 
 func tokenizeWords(s string) []string {
-	tokens := []string{}
 	if s == "" {
-		return tokens
+		return []string{}
 	}
-
-	runes := []rune(s)
+	tokens := make([]string, 0, min(len(s), 64))
+	r0, size := utf8.DecodeRuneInString(s)
 	start := 0
-	kind := runeKind(runes[0])
+	kind := runeKind(r0)
+	pos := size
 
-	for i := 1; i < len(runes); i++ {
-		k := runeKind(runes[i])
+	for pos < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		k := runeKind(r)
 		// Keep punctuation as individual tokens so syntax symbols diff cleanly.
 		if k != kind || k == 2 {
-			tokens = append(tokens, string(runes[start:i]))
-			start = i
+			tokens = append(tokens, s[start:pos])
+			start = pos
 			kind = k
 		}
+		pos += sz
 	}
-	tokens = append(tokens, string(runes[start:]))
+	tokens = append(tokens, s[start:])
 	return tokens
 }
 

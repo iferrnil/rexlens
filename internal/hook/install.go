@@ -77,40 +77,47 @@ func Install(opts InstallOptions) (InstallResult, error) {
 }
 
 func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, includeMatcher bool) error {
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-		return fmt.Errorf("creating hook config dir: %w", err)
-	}
-
-	root := map[string]any{}
-	if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
-		if err := json.Unmarshal(data, &root); err != nil {
-			return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
+	return fsatomic.WithLock(cfgPath+".lock", func() error {
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			return fmt.Errorf("creating hook config dir: %w", err)
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("reading %q: %w", cfgPath, err)
-	}
 
-	hooksMap, ok := root["hooks"].(map[string]any)
-	if !ok || hooksMap == nil {
-		hooksMap = map[string]any{}
-	}
+		root := map[string]any{}
+		if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
+			if err := json.Unmarshal(data, &root); err != nil {
+				return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
+			}
+			if root == nil {
+				root = map[string]any{}
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("reading %q: %w", cfgPath, err)
+		}
 
-	startCmd := fmt.Sprintf("%s hook --agent %s --event turn-start", binaryPath, agent)
-	endCmd := fmt.Sprintf("%s hook --agent %s --event turn-end", binaryPath, agent)
+		hooksMap, ok := root["hooks"].(map[string]any)
+		if !ok || hooksMap == nil {
+			hooksMap = map[string]any{}
+		}
 
-	hooksMap["UserPromptSubmit"] = upsertHookCommand(hooksMap["UserPromptSubmit"], startCmd, includeMatcher)
-	hooksMap["Stop"] = upsertHookCommand(hooksMap["Stop"], endCmd, includeMatcher)
-	root["hooks"] = hooksMap
+		quotedBin := shellQuote(binaryPath)
+		startCmd := fmt.Sprintf("%s hook --agent %s --event turn-start", quotedBin, agent)
+		endCmd := fmt.Sprintf("%s hook --agent %s --event turn-end", quotedBin, agent)
 
-	return writeJSONAtomic(cfgPath, root)
+		hooksMap["UserPromptSubmit"] = upsertHookCommand(hooksMap["UserPromptSubmit"], startCmd, includeMatcher)
+		hooksMap["Stop"] = upsertHookCommand(hooksMap["Stop"], endCmd, includeMatcher)
+		root["hooks"] = hooksMap
+
+		return writeJSONAtomic(cfgPath, root)
+	})
 }
 
 func upsertHookCommand(existing any, command string, includeMatcher bool) []any {
 	entries := []any{}
 	if list, ok := existing.([]any); ok {
 		for _, item := range list {
-			if !entryContainsRexeditor(item) {
-				entries = append(entries, item)
+			kept, ok := filterWrapperEntry(item)
+			if ok {
+				entries = append(entries, kept)
 			}
 		}
 	}
@@ -118,6 +125,7 @@ func upsertHookCommand(existing any, command string, includeMatcher bool) []any 
 	hookObj := map[string]any{
 		"type":    "command",
 		"command": command,
+		"timeout": 10,
 	}
 	wrapper := map[string]any{
 		"hooks": []any{hookObj},
@@ -129,61 +137,112 @@ func upsertHookCommand(existing any, command string, includeMatcher bool) []any 
 	return append(entries, wrapper)
 }
 
-func entryContainsRexeditor(entry any) bool {
+func filterWrapperEntry(entry any) (any, bool) {
 	m, ok := entry.(map[string]any)
 	if !ok {
-		return false
+		return entry, true
 	}
-	rawHooks, ok := m["hooks"].([]any)
+	rawHooks, hasHooks := m["hooks"].([]any)
+	if !hasHooks {
+		return entry, true
+	}
+	keptHooks := make([]any, 0, len(rawHooks))
+	for _, h := range rawHooks {
+		if !hookIsRexeditor(h) {
+			keptHooks = append(keptHooks, h)
+		}
+	}
+	if len(keptHooks) == 0 {
+		return nil, false
+	}
+	if len(keptHooks) == len(rawHooks) {
+		return entry, true
+	}
+	cloned := make(map[string]any, len(m))
+	for k, v := range m {
+		cloned[k] = v
+	}
+	cloned["hooks"] = keptHooks
+	return cloned, true
+}
+
+func hookIsRexeditor(h any) bool {
+	hm, ok := h.(map[string]any)
 	if !ok {
 		return false
 	}
-	for _, h := range rawHooks {
-		hm, ok := h.(map[string]any)
-		if !ok {
+	cmd, ok := hm["command"].(string)
+	if !ok {
+		return false
+	}
+	if strings.Contains(cmd, "rexeditor") && strings.Contains(cmd, " hook ") {
+		return true
+	}
+	return strings.Contains(cmd, " hook --agent ") && strings.Contains(cmd, "--event turn-")
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '/' || c == '@' || c == ':' || c == '-' {
 			continue
 		}
-		if cmd, ok := hm["command"].(string); ok && strings.Contains(cmd, "rexeditor hook") {
-			return true
-		}
+		safe = false
+		break
 	}
-	return false
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func mergeAgyHooks(cfgPath, binaryPath string) error {
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-		return fmt.Errorf("creating agy hooks dir: %w", err)
-	}
-
-	root := map[string]any{}
-	if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
-		if err := json.Unmarshal(data, &root); err != nil {
-			return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
+	return fsatomic.WithLock(cfgPath+".lock", func() error {
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			return fmt.Errorf("creating agy hooks dir: %w", err)
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("reading %q: %w", cfgPath, err)
-	}
 
-	// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
-	// so --repo .. targets the repository root directly.
-	root["rexeditor"] = map[string]any{
-		"PreInvocation": []any{
-			map[string]any{
-				"type":    "command",
-				"command": fmt.Sprintf("%s hook --agent agy --event turn-start --repo ..", binaryPath),
-				"timeout": 10,
-			},
-		},
-		"Stop": []any{
-			map[string]any{
-				"type":    "command",
-				"command": fmt.Sprintf("%s hook --agent agy --event turn-end --repo ..", binaryPath),
-				"timeout": 10,
-			},
-		},
-	}
+		root := map[string]any{}
+		if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
+			if err := json.Unmarshal(data, &root); err != nil {
+				return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
+			}
+			if root == nil {
+				root = map[string]any{}
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("reading %q: %w", cfgPath, err)
+		}
 
-	return writeJSONAtomic(cfgPath, root)
+		quotedBin := shellQuote(binaryPath)
+		// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
+		// so --repo .. targets the repository root directly.
+		root["rexeditor"] = map[string]any{
+			"PreInvocation": []any{
+				map[string]any{
+					"type":    "command",
+					"command": fmt.Sprintf("%s hook --agent agy --event turn-start --repo ..", quotedBin),
+					"timeout": 10,
+				},
+			},
+			"Stop": []any{
+				map[string]any{
+					"type":    "command",
+					"command": fmt.Sprintf("%s hook --agent agy --event turn-end --repo ..", quotedBin),
+					"timeout": 10,
+				},
+			},
+		}
+
+		return writeJSONAtomic(cfgPath, root)
+	})
 }
 
 func writeJSONAtomic(path string, v any) error {

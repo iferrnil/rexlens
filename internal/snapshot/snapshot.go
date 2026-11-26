@@ -3,14 +3,17 @@
 package snapshot
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -95,29 +98,63 @@ type CommitInfo struct {
 	RelTime   string `json:"relTime"`
 }
 
+type repoContext struct {
+	root     string
+	gitDir   string
+	stateDir string
+}
+
+func resolveRepoContext(ctx context.Context, dir string) repoContext {
+	if dir == "" {
+		dir = "."
+	}
+	root := dir
+	gitDir := ""
+	out, err := runGit(ctx, dir, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir")
+	if err == nil {
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) >= 1 && strings.TrimSpace(lines[0]) != "" {
+			root = strings.TrimSpace(lines[0])
+		}
+		if len(lines) >= 2 && strings.TrimSpace(lines[1]) != "" {
+			gitDir = strings.TrimSpace(lines[1])
+		}
+	}
+	if gitDir == "" {
+		gitDir = filepath.Join(root, ".git")
+	}
+	return repoContext{
+		root:     root,
+		gitDir:   gitDir,
+		stateDir: filepath.Join(gitDir, "rexeditor"),
+	}
+}
+
 // ResolveRepoRoot returns the top-level directory of the Git repository containing dir.
 // If git resolution fails, it returns dir unchanged.
 func ResolveRepoRoot(ctx context.Context, dir string) string {
-	out, err := runGit(ctx, dir, nil, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return dir
-	}
-	if root := strings.TrimSpace(out); root != "" {
-		return root
-	}
-	return dir
+	return resolveRepoContext(ctx, dir).root
+}
+
+// GitDir returns the absolute Git directory path for repoDir, supporting worktrees
+// and subdirectories. Falls back to <repoDir>/.git if git resolution fails.
+func GitDir(ctx context.Context, repoDir string) string {
+	return resolveRepoContext(ctx, repoDir).gitDir
 }
 
 // StateDir returns <git-dir>/rexeditor for repoDir, properly isolating Git worktrees
 // (where .git is a file pointing to .git/worktrees/<name>) and nested subdirectories.
 func StateDir(ctx context.Context, repoDir string) string {
-	out, err := runGit(ctx, repoDir, nil, "rev-parse", "--absolute-git-dir")
-	if err == nil {
-		if gitDir := strings.TrimSpace(out); gitDir != "" {
-			return filepath.Join(gitDir, "rexeditor")
-		}
+	return resolveRepoContext(ctx, repoDir).stateDir
+}
+
+// HeadHash returns the resolved commit hash for HEAD, or "" on an unborn branch.
+func HeadHash(ctx context.Context, repoDir string) string {
+	out, err := runGit(ctx, repoDir, nil, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return ""
 	}
-	return filepath.Join(repoDir, ".git", "rexeditor")
+	return strings.TrimSpace(out)
 }
 
 // ComputeFingerprint returns a fast, lightweight digest of HEAD + working-tree status +
@@ -127,64 +164,101 @@ func ComputeFingerprint(ctx context.Context, repoDir string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	root := ResolveRepoRoot(ctx, repoDir)
-	stateDir := StateDir(ctx, root)
-
-	head, _ := runGit(ctx, root, nil, "rev-parse", "--verify", "HEAD")
-	status, _ := runGit(ctx, root, nil, "status", "--porcelain=v1", "-unormal")
+	rc := resolveRepoContext(ctx, repoDir)
+	head, _ := runGit(ctx, rc.root, nil, "rev-parse", "--verify", "HEAD")
+	statusBytes, stErr := runGitStatusBytes(ctx, rc.root, "status", "--porcelain=v1", "-z", "-uall")
+	if stErr != nil || ctx.Err() != nil {
+		return ""
+	}
 
 	var meta strings.Builder
 	meta.WriteString(strings.TrimSpace(head))
 	meta.WriteByte('|')
-	meta.WriteString(status)
+	meta.Write(statusBytes)
 
 	// Stat every dirty/untracked path so subsequent edits to an already-modified file change the fingerprint.
-	for _, line := range strings.Split(status, "\n") {
-		if len(line) < 4 {
+	entries := bytes.Split(statusBytes, []byte{0})
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) < 4 {
 			continue
 		}
-		rel := strings.TrimSpace(line[3:])
-		if idx := strings.Index(rel, " -> "); idx >= 0 {
-			rel = rel[idx+4:]
+		x := entry[0]
+		y := entry[1]
+		rel := string(entry[3:])
+		// Under -z, renames and copies emit "XY new\0old\0"; skip the secondary old path entry.
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
 		}
-		rel = unquoteGitPath(rel)
-		if info, err := os.Stat(filepath.Join(root, rel)); err == nil {
+		local := filepath.FromSlash(rel)
+		if !filepath.IsLocal(local) {
+			continue
+		}
+		if info, err := os.Lstat(filepath.Join(rc.root, local)); err == nil {
 			fmt.Fprintf(&meta, "|%s:%d:%d", rel, info.Size(), info.ModTime().UnixNano())
 		}
 	}
 
 	for _, name := range []string{"turns.json", "comments.json"} {
-		if info, err := os.Stat(filepath.Join(stateDir, name)); err == nil {
+		if info, err := os.Stat(filepath.Join(rc.stateDir, name)); err == nil {
 			fmt.Fprintf(&meta, "|%s:%d:%d", name, info.Size(), info.ModTime().UnixNano())
 		}
 	}
 	return fsatomic.HashBytes([]byte(meta.String()))
 }
 
+func runGitStatusBytes(ctx context.Context, root string, args ...string) ([]byte, error) {
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", root)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = gitCommandEnv(nil)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), err)
+	}
+	return stdout.Bytes(), nil
+}
+
 // CaptureTree snapshots the entire working tree (tracked + untracked, honoring .gitignore)
 // into a Git tree object using a temporary GIT_INDEX_FILE, never modifying the real index.
 func CaptureTree(ctx context.Context, repoDir string) (string, error) {
-	root := ResolveRepoRoot(ctx, repoDir)
+	return captureTree(ctx, resolveRepoContext(ctx, repoDir))
+}
 
-	tmpFile, err := os.CreateTemp("", "rexeditor-index-*")
+func captureTree(ctx context.Context, rc repoContext) (string, error) {
+	tmpDir, err := os.MkdirTemp("", "rexeditor-index-*")
 	if err != nil {
-		return "", fmt.Errorf("creating temp git index: %w", err)
+		return "", fmt.Errorf("creating temp git index dir: %w", err)
 	}
-	tmpIndex := tmpFile.Name()
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpIndex)
-		return "", fmt.Errorf("closing temp git index: %w", err)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpIndex := filepath.Join(tmpDir, "index")
+
+	// Seed the temp index from the real .git/index stat cache (read-only) so git add -A
+	// skips re-hashing unchanged files; fall back to an empty temp index if unavailable.
+	realIndex := filepath.Join(rc.gitDir, "index")
+	if src, openErr := os.Open(realIndex); openErr == nil {
+		dst, dstErr := os.OpenFile(tmpIndex, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if dstErr == nil {
+			if _, cpErr := io.Copy(dst, src); cpErr != nil {
+				_ = dst.Close()
+				_ = os.Remove(tmpIndex)
+			} else if closeErr := dst.Close(); closeErr != nil {
+				_ = os.Remove(tmpIndex)
+			}
+		}
+		_ = src.Close()
 	}
-	_ = os.Remove(tmpIndex)
-	defer func() { _ = os.Remove(tmpIndex) }()
 
 	env := append(os.Environ(), "GIT_INDEX_FILE="+tmpIndex)
 
-	if _, err := runGit(ctx, root, env, "add", "-A"); err != nil {
+	if _, err := runGit(ctx, rc.root, env, "add", "-A"); err != nil {
 		return "", fmt.Errorf("staging worktree into temp index: %w", err)
 	}
 
-	tree, err := runGit(ctx, root, env, "write-tree")
+	tree, err := runGit(ctx, rc.root, env, "write-tree")
 	if err != nil {
 		return "", fmt.Errorf("writing temp git tree: %w", err)
 	}
@@ -194,22 +268,20 @@ func CaptureTree(ctx context.Context, repoDir string) (string, error) {
 
 // RecordTurnStart appends a new turn baseline snapshot to <git-dir>/rexeditor/turns.json under a file lock.
 func RecordTurnStart(ctx context.Context, repoDir string, agent ...string) (TurnRecord, error) {
-	root := ResolveRepoRoot(ctx, repoDir)
-	stateDir := StateDir(ctx, root)
-	tree, err := CaptureTree(ctx, root)
-	if err != nil {
-		return TurnRecord{}, err
-	}
-
+	rc := resolveRepoContext(ctx, repoDir)
 	agentName := ""
 	if len(agent) > 0 {
 		agentName = agent[0]
 	}
 
 	var rec TurnRecord
-	lockPath := filepath.Join(stateDir, "turns.json.lock")
-	err = fsatomic.WithLock(lockPath, func() error {
-		hist, loadErr := loadTurnHistoryFrom(stateDir)
+	lockPath := filepath.Join(rc.stateDir, "turns.json.lock")
+	err := fsatomic.WithLock(lockPath, func() error {
+		tree, err := captureTree(ctx, rc)
+		if err != nil {
+			return err
+		}
+		hist, loadErr := loadTurnHistoryFrom(rc.stateDir)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -236,7 +308,7 @@ func RecordTurnStart(ctx context.Context, repoDir string, agent ...string) (Turn
 			hist.Turns = hist.Turns[len(hist.Turns)-maxTurnHistory:]
 		}
 
-		return saveTurnHistoryTo(stateDir, hist)
+		return saveTurnHistoryTo(rc.stateDir, hist)
 	})
 	if err != nil {
 		return TurnRecord{}, err
@@ -246,22 +318,20 @@ func RecordTurnStart(ctx context.Context, repoDir string, agent ...string) (Turn
 
 // RecordTurnEnd closes the latest turn snapshot under a file lock, self-healing if turn-start was missed.
 func RecordTurnEnd(ctx context.Context, repoDir string, agent ...string) (TurnRecord, error) {
-	root := ResolveRepoRoot(ctx, repoDir)
-	stateDir := StateDir(ctx, root)
-	endTree, err := CaptureTree(ctx, root)
-	if err != nil {
-		return TurnRecord{}, err
-	}
-
+	rc := resolveRepoContext(ctx, repoDir)
 	agentName := ""
 	if len(agent) > 0 {
 		agentName = agent[0]
 	}
 
 	var rec TurnRecord
-	lockPath := filepath.Join(stateDir, "turns.json.lock")
-	err = fsatomic.WithLock(lockPath, func() error {
-		hist, loadErr := loadTurnHistoryFrom(stateDir)
+	lockPath := filepath.Join(rc.stateDir, "turns.json.lock")
+	err := fsatomic.WithLock(lockPath, func() error {
+		endTree, err := captureTree(ctx, rc)
+		if err != nil {
+			return err
+		}
+		hist, loadErr := loadTurnHistoryFrom(rc.stateDir)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -274,10 +344,10 @@ func RecordTurnEnd(ctx context.Context, repoDir string, agent ...string) (TurnRe
 				hist.Turns[n-1].Agent = agentName
 			}
 			rec = hist.Turns[n-1]
-			return saveTurnHistoryTo(stateDir, hist)
+			return saveTurnHistoryTo(rc.stateDir, hist)
 		}
 
-		startTree := resolveHeadOrEmpty(ctx, root)
+		startTree := resolveHeadOrEmpty(ctx, rc.root)
 		nextIdx := 1
 		if n := len(hist.Turns); n > 0 {
 			if hist.Turns[n-1].EndTree != "" {
@@ -299,7 +369,7 @@ func RecordTurnEnd(ctx context.Context, repoDir string, agent ...string) (TurnRe
 			hist.Turns = hist.Turns[len(hist.Turns)-maxTurnHistory:]
 		}
 
-		return saveTurnHistoryTo(stateDir, hist)
+		return saveTurnHistoryTo(rc.stateDir, hist)
 	})
 	if err != nil {
 		return TurnRecord{}, err
@@ -347,19 +417,11 @@ func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary,
 		// Fallback to uncommitted when no turn snapshot exists yet.
 		return ComputeDiff(ctx, root, ScopeUncommitted)
 	case ScopeUncommitted:
-		workTree, err := CaptureTree(ctx, root)
-		if err != nil {
-			return DiffSummary{}, fmt.Errorf("capturing worktree snapshot: %w", err)
-		}
 		baseRef := resolveHeadOrEmpty(ctx, root)
-		return diffTrees(ctx, root, ScopeUncommitted, baseRef, workTree, "")
+		return diffWorktreeAgainstBase(ctx, root, ScopeUncommitted, baseRef, "")
 	case ScopeBranch:
-		workTree, err := CaptureTree(ctx, root)
-		if err != nil {
-			return DiffSummary{}, fmt.Errorf("capturing worktree snapshot: %w", err)
-		}
 		baseRef, label := resolveBranchBase(ctx, root)
-		return diffTrees(ctx, root, ScopeBranch, baseRef, workTree, label)
+		return diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
 	default:
 		return DiffSummary{}, fmt.Errorf("unsupported diff scope %q", scope)
 	}
@@ -383,23 +445,17 @@ func ComputeTurnDiff(ctx context.Context, repoDir string, turnPos int) (DiffSumm
 	}
 
 	turn := hist.Turns[turnPos]
-	headTree := turn.EndTree
-	if headTree == "" || turnPos == len(hist.Turns)-1 {
-		// For the latest active turn, compare against live worktree so in-progress edits appear immediately.
-		if live, err := CaptureTree(ctx, root); err == nil {
-			headTree = live
-		}
-	}
-	if headTree == "" {
-		headTree = turn.StartTree
-	}
-
 	agentTag := ""
 	if turn.Agent != "" {
 		agentTag = " · " + turn.Agent
 	}
 	label := fmt.Sprintf("Turn %d/%d%s · %s", turnPos+1, len(hist.Turns), agentTag, turn.StartedAt.Local().Format("15:04"))
-	return diffTrees(ctx, root, ScopeLastTurn, turn.StartTree, headTree, label)
+
+	if turn.EndTree == "" || turnPos == len(hist.Turns)-1 {
+		// Compare directly against the live worktree without staging temp loose objects.
+		return diffWorktreeAgainstBase(ctx, root, ScopeLastTurn, turn.StartTree, label)
+	}
+	return diffTrees(ctx, root, ScopeLastTurn, turn.StartTree, turn.EndTree, label)
 }
 
 // ListCommits returns up to limit recent commits from the repository's Git history.
@@ -447,9 +503,12 @@ func ComputeCommitDiff(ctx context.Context, repoDir string, commitHash string) (
 	if commitHash == "" {
 		return DiffSummary{Scope: ScopeCommit, Files: []FileChange{}, AllFiles: listRepoFiles(ctx, root)}, nil
 	}
+	if err := validateGitRef(commitHash); err != nil {
+		return DiffSummary{}, err
+	}
 
 	parentRef := emptyTreeHash
-	if out, err := runGit(ctx, root, nil, "rev-parse", "--verify", commitHash+"^"); err == nil {
+	if out, err := runGit(ctx, root, nil, "rev-parse", "--verify", "--end-of-options", commitHash+"^"); err == nil {
 		if p := strings.TrimSpace(out); p != "" {
 			parentRef = p
 		}
@@ -462,23 +521,296 @@ func ComputeCommitDiff(ctx context.Context, repoDir string, commitHash string) (
 	return diffTrees(ctx, root, ScopeCommit, parentRef, commitHash, short)
 }
 
-func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, label string) (DiffSummary, error) {
-	rawDiff, err := runGit(
+func diffWorktreeAgainstBase(ctx context.Context, root string, scope Scope, baseRef, label string) (DiffSummary, error) {
+	if err := validateGitRef(baseRef); err != nil {
+		return DiffSummary{}, err
+	}
+	files, err := streamGitDiff(
 		ctx,
 		root,
-		nil,
+		"-c", "core.quotepath=false",
 		"diff",
 		"--unified=3",
 		"--no-color",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
 		"--find-renames",
+		"--end-of-options",
+		baseRef,
+		"--",
+	)
+	if err != nil {
+		return DiffSummary{}, fmt.Errorf("running git diff: %w", err)
+	}
+	allFiles, untracked := listRepoFilesAndUntracked(ctx, root)
+	untrackedSet := make(map[string]bool, len(untracked))
+	for _, u := range untracked {
+		untrackedSet[u] = true
+	}
+
+	reconciled := make([]FileChange, 0, len(files))
+	seen := make(map[string]bool, len(files))
+	for _, f := range files {
+		// When diffing a tree snapshot against the live worktree, git diff reports a file that
+		// existed in baseRef but is untracked in the real index as Status "D" even though it still
+		// exists on disk. Reconcile those paths against baseRef blob vs live file content.
+		if f.Status == "D" && untrackedSet[f.Path] {
+			if merged, changed := diffBaseBlobVsWorktreeFile(ctx, root, baseRef, f.Path); changed {
+				reconciled = append(reconciled, merged)
+			}
+			seen[f.Path] = true
+			continue
+		}
+		reconciled = append(reconciled, f)
+		seen[f.Path] = true
+	}
+	files = reconciled
+
+	for _, relPath := range untracked {
+		if seen[relPath] {
+			continue
+		}
+		if fc, ok := buildUntrackedFileChange(root, relPath); ok {
+			files = append(files, fc)
+			seen[relPath] = true
+		}
+	}
+
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].Path < files[j].Path
+	})
+
+	totalAdd := 0
+	totalDel := 0
+	for _, f := range files {
+		totalAdd += f.Additions
+		totalDel += f.Deletions
+	}
+
+	return DiffSummary{
+		Scope:          scope,
+		BaseRef:        baseRef,
+		HeadRef:        "WORKTREE",
+		Label:          label,
+		TotalFiles:     len(files),
+		TotalAdditions: totalAdd,
+		TotalDeletions: totalDel,
+		Files:          files,
+		AllFiles:       allFiles,
+	}, nil
+}
+
+func diffBaseBlobVsWorktreeFile(ctx context.Context, root, baseRef, relPath string) (FileChange, bool) {
+	baseData, baseErr := runGitBytes(ctx, root, nil, "cat-file", "blob", "--end-of-options", baseRef+":"+filepath.ToSlash(relPath))
+	if baseErr != nil {
+		return buildUntrackedFileChange(root, relPath)
+	}
+	liveData, truncated, liveErr := ReadRepoFileLimited(root, relPath, maxFileBytes)
+	if liveErr != nil {
+		return FileChange{}, false
+	}
+	if truncated {
+		return FileChange{
+			Path:      relPath,
+			Status:    "M",
+			Kind:      KindFile,
+			Truncated: true,
+			Hunks:     []Hunk{},
+		}, true
+	}
+	if bytes.Equal(baseData, liveData) {
+		return FileChange{}, false
+	}
+	if isBinaryBytes(baseData) || isBinaryBytes(liveData) {
+		return FileChange{
+			Path:   relPath,
+			Status: "M",
+			Kind:   KindFile,
+			Binary: true,
+			Hunks:  []Hunk{},
+		}, true
+	}
+
+	tmpDir, err := os.MkdirTemp("", "rexeditor-nodiff-*")
+	if err != nil {
+		return buildUntrackedFileChange(root, relPath)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	oldPath := filepath.Join(tmpDir, "old")
+	newPath := filepath.Join(tmpDir, "new")
+	if err := os.WriteFile(oldPath, baseData, 0o600); err != nil {
+		return buildUntrackedFileChange(root, relPath)
+	}
+	if err := os.WriteFile(newPath, liveData, 0o600); err != nil {
+		return buildUntrackedFileChange(root, relPath)
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "diff", "--no-index", "--unified=3", "--no-color", "--no-ext-diff", "--no-textconv", "--", oldPath, newPath)
+	cmd.Env = gitCommandEnv(nil)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	// git diff --no-index exits 1 when differences exist, 0 when equal.
+	_ = cmd.Run()
+
+	parsed := ParseUnifiedDiff(stdout.String())
+	if len(parsed) == 0 {
+		return FileChange{}, false
+	}
+	fc := parsed[0]
+	fc.Path = relPath
+	fc.OldPath = ""
+	fc.Status = "M"
+	fc.Kind = KindFile
+	return fc, true
+}
+
+func buildUntrackedFileChange(root, relPath string) (FileChange, bool) {
+	fullPath := filepath.Join(root, filepath.FromSlash(relPath))
+	info, err := os.Lstat(fullPath)
+	if err != nil {
+		return FileChange{}, false
+	}
+
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, linkErr := os.Readlink(fullPath)
+		if linkErr != nil {
+			return FileChange{}, false
+		}
+		return FileChange{
+			Path:      relPath,
+			Status:    "A",
+			Kind:      KindSymlink,
+			Additions: 1,
+			Hunks: []Hunk{{
+				Header:   "@@ -0,0 +1,1 @@",
+				OldStart: 0,
+				OldCount: 0,
+				NewStart: 1,
+				NewCount: 1,
+				Lines: []DiffLine{{
+					Kind:    LineAdd,
+					NewLine: 1,
+					Text:    target,
+				}},
+			}},
+		}, true
+	}
+
+	if info.IsDir() {
+		if _, gitErr := os.Stat(filepath.Join(fullPath, ".git")); gitErr == nil {
+			return FileChange{
+				Path:   relPath,
+				Status: "A",
+				Kind:   KindSubmodule,
+				Hunks:  []Hunk{},
+			}, true
+		}
+		return FileChange{}, false
+	}
+
+	if !info.Mode().IsRegular() {
+		return FileChange{}, false
+	}
+	data, truncated, err := ReadRepoFileLimited(root, relPath, maxFileBytes)
+	if err != nil {
+		return FileChange{}, false
+	}
+	if truncated {
+		return FileChange{
+			Path:      relPath,
+			Status:    "A",
+			Kind:      KindFile,
+			Truncated: true,
+			Hunks:     []Hunk{},
+		}, true
+	}
+	if isBinaryBytes(data) {
+		return FileChange{
+			Path:   relPath,
+			Status: "A",
+			Kind:   KindFile,
+			Binary: true,
+			Hunks:  []Hunk{},
+		}, true
+	}
+	if len(data) == 0 {
+		return FileChange{
+			Path:   relPath,
+			Status: "A",
+			Kind:   KindFile,
+			Hunks:  []Hunk{},
+		}, true
+	}
+
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
+	rawLines := strings.Split(text, "\n")
+	if len(rawLines) > maxFileLines {
+		return FileChange{
+			Path:      relPath,
+			Status:    "A",
+			Kind:      KindFile,
+			Truncated: true,
+			Hunks:     []Hunk{},
+		}, true
+	}
+
+	diffLines := make([]DiffLine, len(rawLines))
+	for i, line := range rawLines {
+		diffLines[i] = DiffLine{
+			Kind:    LineAdd,
+			NewLine: i + 1,
+			Text:    line,
+		}
+	}
+
+	return FileChange{
+		Path:      relPath,
+		Status:    "A",
+		Kind:      KindFile,
+		Additions: len(diffLines),
+		Hunks: []Hunk{{
+			Header:   fmt.Sprintf("@@ -0,0 +1,%d @@", len(diffLines)),
+			OldStart: 0,
+			OldCount: 0,
+			NewStart: 1,
+			NewCount: len(diffLines),
+			Lines:    diffLines,
+		}},
+	}, true
+}
+
+func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, label string) (DiffSummary, error) {
+	if err := validateGitRef(baseRef); err != nil {
+		return DiffSummary{}, err
+	}
+	if err := validateGitRef(headRef); err != nil {
+		return DiffSummary{}, err
+	}
+	files, err := streamGitDiff(
+		ctx,
+		root,
+		"-c", "core.quotepath=false",
+		"diff",
+		"--unified=3",
+		"--no-color",
+		"--no-ext-diff",
+		"--no-textconv",
+		"--src-prefix=a/",
+		"--dst-prefix=b/",
+		"--find-renames",
+		"--end-of-options",
 		baseRef,
 		headRef,
+		"--",
 	)
 	if err != nil {
 		return DiffSummary{}, fmt.Errorf("running git diff: %w", err)
 	}
 
-	files := ParseUnifiedDiff(rawDiff)
 	totalAdd := 0
 	totalDel := 0
 	for _, f := range files {
@@ -499,44 +831,101 @@ func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, 
 	}, nil
 }
 
-// listRepoFiles returns tracked and non-ignored untracked repository paths (capped at 10,000).
-func listRepoFiles(ctx context.Context, repoDir string) []string {
-	out, err := runGitBytes(ctx, repoDir, nil, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	if err != nil || len(out) == 0 {
-		return []string{}
+func streamGitDiff(ctx context.Context, root string, args ...string) ([]FileChange, error) {
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", root)
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = gitCommandEnv(nil)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	files, parseErr := ParseUnifiedDiffReader(stdout)
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), waitErr)
+	}
+	return files, nil
+}
+
+// listRepoFilesAndUntracked returns tracked+untracked repository paths (capped at 10,000)
+// and all untracked non-ignored paths in a single `git ls-files -z -t` invocation.
+func listRepoFilesAndUntracked(ctx context.Context, repoDir string) ([]string, []string) {
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard")
+	cmd.Env = gitCommandEnv(nil)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return []string{}, nil
+	}
+	if err := cmd.Start(); err != nil {
+		return []string{}, nil
 	}
 
 	const maxAllFiles = 10000
-	parts := bytes.Split(out, []byte{0})
-	result := make([]string, 0, min(len(parts), maxAllFiles))
-	for _, p := range parts {
-		if len(p) == 0 {
-			continue
+	result := make([]string, 0, 256)
+	untracked := make([]string, 0, 32)
+	reader := bufio.NewReaderSize(stdout, 32*1024)
+	for {
+		entry, readErr := reader.ReadBytes(0)
+		entry = bytes.TrimSuffix(entry, []byte{0})
+		if len(entry) >= 3 && entry[1] == ' ' {
+			tag := entry[0]
+			rel := filepath.ToSlash(string(entry[2:]))
+			if len(result) < maxAllFiles {
+				result = append(result, rel)
+			}
+			if tag == '?' {
+				untracked = append(untracked, rel)
+			}
 		}
-		result = append(result, string(p))
-		if len(result) >= maxAllFiles {
+		if readErr != nil {
 			break
 		}
 	}
-	return result
+	_ = stdout.Close()
+	if waitErr := cmd.Wait(); waitErr != nil {
+		return []string{}, nil
+	}
+	return result, untracked
+}
+
+// listRepoFiles returns tracked and non-ignored untracked repository paths (capped at 10,000).
+func listRepoFiles(ctx context.Context, repoDir string) []string {
+	all, _ := listRepoFilesAndUntracked(ctx, repoDir)
+	return all
 }
 
 // ReadFilePreview reads a working-tree file for syntax-highlighted preview in the TUI.
 func ReadFilePreview(repoDir, relPath string) ([]string, bool, bool, error) {
-	fullPath := filepath.Join(repoDir, relPath)
-	info, err := os.Stat(fullPath)
+	data, truncated, err := ReadRepoFileLimited(repoDir, relPath, maxFileBytes)
 	if err != nil {
-		return nil, false, false, fmt.Errorf("stat %q: %w", relPath, err)
+		return nil, false, false, err
 	}
-	if info.Size() > maxFileBytes {
+	if truncated {
 		return nil, false, true, nil
 	}
-
-	data, err := os.ReadFile(fullPath)
-	if err != nil {
-		return nil, false, false, fmt.Errorf("reading %q: %w", relPath, err)
+	if isBinaryBytes(data) {
+		return nil, true, false, nil
 	}
-	return decodePreviewBytes(data), isBinaryBytes(data), isTruncatedLines(data), nil
+	if isTruncatedLines(data) {
+		return nil, false, true, nil
+	}
+	return decodePreviewText(data), false, false, nil
 }
 
 // ReadCommitFilePreview reads a file's exact content at a given Git commit/tree ref
@@ -545,21 +934,50 @@ func ReadCommitFilePreview(ctx context.Context, repoDir, ref, relPath string) ([
 	if ref == "" || relPath == "" {
 		return nil, false, false, errors.New("missing commit ref or path")
 	}
-	data, err := runGitBytes(ctx, repoDir, nil, "show", ref+":"+relPath)
-	if err != nil {
-		return nil, false, false, fmt.Errorf("reading %q at %s: %w", relPath, ref, err)
+	if err := validateGitRef(ref); err != nil {
+		return nil, false, false, err
 	}
+	if _, err := ValidateRelPath(relPath); err != nil {
+		return nil, false, false, err
+	}
+
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	spec := ref + ":" + filepath.ToSlash(relPath)
+	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "cat-file", "blob", "--end-of-options", spec)
+	cmd.Env = gitCommandEnv(nil)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, false, fmt.Errorf("opening pipe for %q at %s: %w", relPath, ref, err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, false, false, fmt.Errorf("starting git cat-file for %q: %w", relPath, err)
+	}
+
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxFileBytes+1))
+	_ = stdout.Close()
 	if int64(len(data)) > maxFileBytes {
+		cancel()
+		_ = cmd.Wait()
 		return nil, false, true, nil
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, false, false, fmt.Errorf("reading %q at %s: %w", relPath, ref, readErr)
+	}
+	if waitErr != nil {
+		return nil, false, false, fmt.Errorf("reading %q at %s (%s): %w", relPath, ref, strings.TrimSpace(stderr.String()), waitErr)
 	}
 	if isBinaryBytes(data) {
 		return nil, true, false, nil
 	}
-	lines := decodePreviewBytes(data)
-	if len(lines) > maxFileLines {
+	if isTruncatedLines(data) {
 		return nil, false, true, nil
 	}
-	return lines, false, false, nil
+	return decodePreviewText(data), false, false, nil
 }
 
 func isBinaryBytes(data []byte) bool {
@@ -571,14 +989,20 @@ func isBinaryBytes(data []byte) bool {
 }
 
 func isTruncatedLines(data []byte) bool {
-	return bytes.Count(data, []byte{'\n'})+1 > maxFileLines
+	if len(data) == 0 {
+		return false
+	}
+	trimmed := bytes.TrimSuffix(data, []byte{'\n'})
+	return bytes.Count(trimmed, []byte{'\n'})+1 > maxFileLines
 }
 
-func decodePreviewBytes(data []byte) []string {
-	if isBinaryBytes(data) || isTruncatedLines(data) {
-		return nil
+func decodePreviewText(data []byte) []string {
+	if len(data) == 0 {
+		return []string{}
 	}
-	return strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	s := strings.ReplaceAll(string(data), "\r\n", "\n")
+	s = strings.TrimSuffix(s, "\n")
+	return strings.Split(s, "\n")
 }
 
 func resolveHeadOrEmpty(ctx context.Context, repoDir string) string {
@@ -613,7 +1037,10 @@ func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
 	baseRef := ""
 	baseName := ""
 	for _, candidate := range candidates {
-		out, err := runGit(ctx, repoDir, nil, "merge-base", "HEAD", candidate)
+		if err := validateGitRef(candidate); err != nil {
+			continue
+		}
+		out, err := runGit(ctx, repoDir, nil, "merge-base", "--end-of-options", "HEAD", candidate)
 		if err == nil {
 			if base := strings.TrimSpace(out); base != "" {
 				baseRef = base
@@ -673,15 +1100,26 @@ func saveTurnHistoryTo(stateDir string, hist TurnHistory) error {
 	return nil
 }
 
+func gitCommandEnv(env []string) []string {
+	var base []string
+	if env != nil {
+		base = make([]string, len(env), len(env)+1)
+		copy(base, env)
+	} else {
+		sysEnv := os.Environ()
+		base = make([]string, len(sysEnv), len(sysEnv)+1)
+		copy(base, sysEnv)
+	}
+	return append(base, "GIT_OPTIONAL_LOCKS=0")
+}
+
 func runGit(ctx context.Context, repoDir string, env []string, args ...string) (string, error) {
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-C", repoDir)
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	if env != nil {
-		cmd.Env = env
-	}
+	cmd.Env = gitCommandEnv(env)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -3,9 +3,17 @@
 --
 -- Usage in ~/.config/rex/init.lua:
 --   require("plugins.rexeditor").setup({
---     default_mode = "float", -- "float" (centered floating layer) | "split" (right pane)
---     tree_side = "right",    -- "right" | "left" (can also flip live inside TUI with Shift+B)
---     tree_mode = "all",      -- "all" (full repo tree) | "changed" (changed files only; toggle live with 'a')
+--     default_mode = "float",   -- "float" (centered floating layer) | "split" (right pane)
+--     tree_side = "right",      -- "right" | "left" (can also flip live inside TUI with Shift+B)
+--     tree_mode = "all",        -- "all" (full repo tree; toggle live with 'a') | "changed" (changed files only)
+--     diff_theme = "github",    -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
+--     -- live_watch = true,     -- real-time ~200ms pane updates even while unfocused (default true)
+--     -- watch_debounce_ms = 200,
+--     colors = {                -- optional hex overrides (or "none" for transparent line bg)
+--       -- add_line = "#12261e", add_word = "#1f5c41", add_gutter = "#18372a", add_sign = "#3fb950",
+--       -- del_line = "#2c161b", del_word = "#6e2736", del_gutter = "#3f1d25", del_sign = "#f85149",
+--       -- visual_bg = "#263554",
+--     },
 --     float_width = 0.90,
 --     float_height = 0.90,
 --     split_width = 0.58,
@@ -22,6 +30,10 @@ local defaults = {
   default_mode = "float", -- "float" | "split"
   tree_side = "right",    -- "right" | "left"
   tree_mode = "all",      -- "all" | "changed"
+  diff_theme = "github",  -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
+  live_watch = nil,       -- nil = use config.json / default (true); set false to disable live watching
+  watch_debounce_ms = nil,-- nil = use config.json / default (200)
+  colors = {},            -- optional overrides: add_line, add_word, add_gutter, add_sign, del_line, del_word, del_gutter, del_sign
   auto_bounds = true,     -- adapt float size to Rex window dimensions (88% / 95% / 100%)
   float_width = 0.88,
   float_height = 0.88,
@@ -73,45 +85,85 @@ local function parse_file_url(url)
   if type(url) ~= "string" then
     return nil
   end
-  local path = url:match("^file://[^/]*(/.*)$")
-  if not path then
+  local authority, path = url:match("^file://([^/]*)(/.*)$")
+  if not authority or not path then
     return nil
   end
+  if authority ~= "" and authority ~= "localhost" then
+    local host = os.getenv("HOSTNAME")
+    if not host or authority ~= host then
+      return nil
+    end
+  end
+  path = path:gsub("[?#].*$", "")
+  local has_bad_char = false
   path = path:gsub("%%(%x%x)", function(hex)
-    return string.char(tonumber(hex, 16))
+    local b = tonumber(hex, 16)
+    if b == 0 or b < 0x20 or b == 0x7f then
+      has_bad_char = true
+      return ""
+    end
+    return string.char(b)
   end)
+  if has_bad_char or path:find("[%z\1-\31\127]") then
+    return nil
+  end
   return path
 end
 
--- Resolve the Git repository root for cwd so nested subdirectories of the same repo
--- share one rexeditor pane instead of spawning duplicates.
-local function resolve_git_root(cwd)
-  if type(cwd) ~= "string" or cwd == "" then
-    return cwd
-  end
+local function exec_run(argv)
   if type(rex.exec) == "table" and type(rex.exec.run) == "function" then
-    local ok, res = pcall(rex.exec.run, { "git", "-C", cwd, "rev-parse", "--show-toplevel" })
-    if ok and type(res) == "table" and type(res.stdout) == "string" then
-      local root = res.stdout:gsub("%s+$", "")
-      if root ~= "" then
-        return root
-      end
+    local ok, res = pcall(rex.exec.run, argv)
+    if ok then
+      return res
     end
+    return nil
   elseif type(rex.exec) == "function" then
-    local ok, res = pcall(rex.exec, { "git", "-C", cwd, "rev-parse", "--show-toplevel" })
-    if ok and type(res) == "table" and type(res.stdout) == "string" then
-      local root = res.stdout:gsub("%s+$", "")
-      if root ~= "" then
-        return root
-      end
+    local ok, res = pcall(rex.exec, argv)
+    if ok then
+      return res
+    end
+    return nil
+  end
+  return nil
+end
+
+local function json_escape(s)
+  local escaped = tostring(s):gsub('[\\"\0-\31]', function(ch)
+    local b = string.byte(ch)
+    if ch == "\\" then return "\\\\" end
+    if ch == '"' then return '\\"' end
+    if ch == "\b" then return "\\b" end
+    if ch == "\f" then return "\\f" end
+    if ch == "\n" then return "\\n" end
+    if ch == "\r" then return "\\r" end
+    if ch == "\t" then return "\\t" end
+    return string.format("\\u%04x", b)
+  end)
+  return '"' .. escaped .. '"'
+end
+
+-- Resolve the Git repository root and git dir for cwd in a single git call.
+local function resolve_git_paths(cwd)
+  if type(cwd) ~= "string" or cwd == "" then
+    return cwd, nil
+  end
+  local res = exec_run({ "git", "-C", cwd, "rev-parse", "--show-toplevel", "--absolute-git-dir" })
+  if type(res) == "table" and type(res.stdout) == "string" then
+    local lines = {}
+    for line in res.stdout:gmatch("([^\r\n]+)") do
+      table.insert(lines, line)
+    end
+    if lines[1] and lines[1] ~= "" then
+      return lines[1], lines[2]
     end
   end
-  return cwd
+  return cwd, nil
 end
 
 local function resolve_focused_cwd(ctx)
   if not ctx or not ctx.session_id or not ctx.block_id then
-    return nil
+    return nil, nil
   end
 
   local cwd = nil
@@ -140,9 +192,9 @@ local function resolve_focused_cwd(ctx)
   end
 
   if cwd then
-    return resolve_git_root(cwd)
+    return resolve_git_paths(cwd)
   end
-  return nil
+  return nil, nil
 end
 
 local function is_rexeditor_label(label)
@@ -150,6 +202,9 @@ local function is_rexeditor_label(label)
 end
 
 local function get_active_window(ctx)
+  if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    return nil
+  end
   local ok, view = pcall(rex.session.view, { session_id = ctx.session_id })
   if not ok or type(view) ~= "table" or type(view.windows) ~= "table" then
     return nil
@@ -180,7 +235,7 @@ local function find_block_rect(node, block_id)
 end
 
 -- Estimate the full Rex window size (cols, rows) from the focused block's terminal size and layout rect.
-local function estimate_window_size(ctx)
+local function estimate_window_size(ctx, active_win)
   if not ctx or not ctx.session_id or not ctx.block_id then
     return nil, nil
   end
@@ -195,7 +250,7 @@ local function estimate_window_size(ctx)
   end
 
   local cols, rows = sz.columns, sz.rows
-  local active_win = get_active_window(ctx)
+  active_win = active_win or get_active_window(ctx)
   if active_win and type(active_win.layers) == "table" then
     for _, layer in ipairs(active_win.layers) do
       local rect = find_block_rect(layer.layout, ctx.block_id)
@@ -210,18 +265,27 @@ local function estimate_window_size(ctx)
   return cols, rows
 end
 
+local function clamp_fraction(v, fallback)
+  if type(v) ~= "number" or v ~= v then
+    return fallback
+  end
+  return math.max(0.20, math.min(1.0, v))
+end
+
 -- Adaptive 3-tier floating bounds:
 --   Large  (>=160 cols & >=42 rows): config.float_width x config.float_height (default 88%)
 --   Medium (>=110 cols & >=28 rows): 95% x 95%
 --   Small  (<110 cols or <28 rows) : 100% x 100% full-bleed inside Rex
-local function adaptive_float_bounds(ctx, config)
+local function adaptive_float_bounds(ctx, config, active_win)
+  local fw = clamp_fraction(config.float_width, 0.88)
+  local fh = clamp_fraction(config.float_height, 0.88)
   if not config.auto_bounds then
-    return centered_bounds(config.float_width, config.float_height)
+    return centered_bounds(fw, fh)
   end
 
-  local cols, rows = estimate_window_size(ctx)
+  local cols, rows = estimate_window_size(ctx, active_win)
   if not cols or not rows then
-    return centered_bounds(config.float_width, config.float_height)
+    return centered_bounds(fw, fh)
   end
 
   if cols < 110 or rows < 28 then
@@ -230,14 +294,30 @@ local function adaptive_float_bounds(ctx, config)
   if cols < 160 or rows < 42 then
     return centered_bounds(0.95, 0.95)
   end
-  return centered_bounds(config.float_width, config.float_height)
+  return centered_bounds(fw, fh)
+end
+
+local function is_rexeditor_block_in_win(active_win, block_id)
+  if not active_win or type(active_win.layers) ~= "table" or type(block_id) ~= "string" or block_id == "" then
+    return false
+  end
+  for _, layer in ipairs(active_win.layers) do
+    if type(layer.blocks) == "table" then
+      for _, blk in ipairs(layer.blocks) do
+        if blk.block_id == block_id and is_rexeditor_label(blk.label) then
+          return true
+        end
+      end
+    end
+  end
+  return false
 end
 
 -- Find an existing rexeditor floating layer in the active window:
 -- 1) If currently focused on any rexeditor floating layer, return it (to toggle minimize).
 -- 2) Otherwise strictly match THIS project's label.
-local function find_existing_float_layer(ctx, target_label)
-  local active_win = get_active_window(ctx)
+local function find_existing_float_layer(ctx, target_label, active_win)
+  active_win = active_win or get_active_window(ctx)
   if not active_win or type(active_win.layers) ~= "table" then
     return nil, false
   end
@@ -262,8 +342,8 @@ local function find_existing_float_layer(ctx, target_label)
 end
 
 -- Find an existing tiled rexeditor block for THIS project (prevents duplicate splits).
-local function find_existing_tiled_block(ctx, target_label)
-  local active_win = get_active_window(ctx)
+local function find_existing_tiled_block(ctx, target_label, active_win)
+  active_win = active_win or get_active_window(ctx)
   if not active_win or type(active_win.layers) ~= "table" then
     return nil
   end
@@ -291,7 +371,7 @@ function M.setup(user_opts)
     return "rexeditor"
   end
 
-  local function rexeditor_block(cwd, ctx)
+  local function rexeditor_block(cwd, ctx, active_win)
     local cmd = { config.bin, "ui", "--tree", config.tree_side, "--tree-mode", config.tree_mode }
     local opts = { command = cmd }
 
@@ -300,14 +380,45 @@ function M.setup(user_opts)
       table.insert(cmd, "--repo")
       table.insert(cmd, cwd)
     end
-
-    if ctx and type(ctx.session_id) == "string" and ctx.session_id ~= "" then
+    if type(ctx) == "table" and type(ctx.session_id) == "string" and ctx.session_id ~= "" and
+       type(ctx.block_id) == "string" and ctx.block_id ~= "" and
+       not is_rexeditor_block_in_win(active_win, ctx.block_id) then
       table.insert(cmd, "--source-session")
       table.insert(cmd, ctx.session_id)
-    end
-    if ctx and type(ctx.block_id) == "string" and ctx.block_id ~= "" then
       table.insert(cmd, "--source-block")
       table.insert(cmd, ctx.block_id)
+    end
+
+    if type(config.diff_theme) == "string" and config.diff_theme ~= "" then
+      table.insert(cmd, "--diff-theme")
+      table.insert(cmd, config.diff_theme)
+    end
+    if type(config.live_watch) == "boolean" then
+      table.insert(cmd, "--live-watch=" .. tostring(config.live_watch))
+    end
+    if type(config.watch_debounce_ms) == "number" and config.watch_debounce_ms > 0 then
+      table.insert(cmd, "--watch-debounce")
+      table.insert(cmd, tostring(math.floor(config.watch_debounce_ms)))
+    end
+    if type(config.colors) == "table" then
+      local color_flags = {
+        add_line = "--add-line-bg",
+        add_word = "--add-word-bg",
+        add_gutter = "--add-gutter-bg",
+        add_sign = "--add-sign-fg",
+        del_line = "--del-line-bg",
+        del_word = "--del-word-bg",
+        del_gutter = "--del-gutter-bg",
+        del_sign = "--del-sign-fg",
+        visual_bg = "--visual-bg",
+      }
+      for key, flag in pairs(color_flags) do
+        local val = config.colors[key]
+        if type(val) == "string" and val ~= "" then
+          table.insert(cmd, flag)
+          table.insert(cmd, val)
+        end
+      end
     end
 
     return rex.layout.block({
@@ -317,46 +428,55 @@ function M.setup(user_opts)
     })
   end
 
-  local function record_source_pane(cwd, ctx)
-    if not cwd or cwd == "" or not ctx or type(ctx.session_id) ~= "string" or ctx.session_id == "" or type(ctx.block_id) ~= "string" or ctx.block_id == "" then
+  local function record_source_pane(cwd, git_dir, ctx, active_win)
+    if not cwd or cwd == "" or type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" or type(ctx.block_id) ~= "string" or ctx.block_id == "" then
       return
     end
-    local git_dir = nil
-    if type(rex.exec) == "table" and type(rex.exec.run) == "function" then
-      local ok, res = pcall(rex.exec.run, { "git", "-C", cwd, "rev-parse", "--absolute-git-dir" })
-      if ok and type(res) == "table" and type(res.stdout) == "string" then
-        git_dir = res.stdout:gsub("%s+$", "")
-      end
+    if is_rexeditor_block_in_win(active_win, ctx.block_id) then
+      return
+    end
+    if not git_dir or git_dir == "" then
+      local _, resolved_git = resolve_git_paths(cwd)
+      git_dir = resolved_git
     end
     if not git_dir or git_dir == "" then
       return
     end
 
     local state_dir = git_dir .. "/rexeditor"
-    if type(rex.exec) == "table" and type(rex.exec.run) == "function" then
-      pcall(rex.exec.run, { "mkdir", "-p", state_dir })
-    end
+    exec_run({ "mkdir", "-p", "--", state_dir })
 
     local target = state_dir .. "/source-pane.json"
-    local tmp = state_dir .. "/.source-pane.tmp"
+    local tmp = string.format("%s/.source-pane.%d-%d.tmp", state_dir, os.time(), math.random(100000, 999999))
     local f = io.open(tmp, "w")
     if not f then
       return
     end
-    local payload = string.format('{"session_id":%q,"block_id":%q}\n', ctx.session_id, ctx.block_id)
-    f:write(payload)
-    f:close()
-    os.rename(tmp, target)
+    local payload = string.format('{"session_id":%s,"block_id":%s}\n', json_escape(ctx.session_id), json_escape(ctx.block_id))
+    local ok_w = f:write(payload)
+    local ok_c = f:close()
+    if not ok_w or not ok_c then
+      os.remove(tmp)
+      return
+    end
+    local ok_r = os.rename(tmp, target)
+    if not ok_r then
+      os.remove(tmp)
+    end
   end
 
   local function open_or_toggle_float(ctx)
-    local cwd = resolve_focused_cwd(ctx)
+    if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+      return
+    end
+    local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
-    local existing, is_focused = find_existing_float_layer(ctx, target_label)
+    local active_win = get_active_window(ctx)
+    local existing, is_focused = find_existing_float_layer(ctx, target_label, active_win)
 
     if existing and existing.layer_id then
       if is_focused and existing.state ~= "minimized" then
-        rex.session.set_layer_state({
+        pcall(rex.session.set_layer_state, {
           session_id = ctx.session_id,
           layer_id = existing.layer_id,
           state = "minimized",
@@ -364,47 +484,58 @@ function M.setup(user_opts)
         return
       end
 
-      record_source_pane(cwd, ctx)
-      rex.session.set_layer_state({
+      record_source_pane(cwd, git_dir, ctx, active_win)
+      local ok_set = pcall(rex.session.set_layer_state, {
         session_id = ctx.session_id,
         layer_id = existing.layer_id,
         state = "normal",
         focus = true,
       })
-      return
+      if ok_set then
+        return
+      end
     end
 
-    record_source_pane(cwd, ctx)
-    rex.session.new_layer({
+    record_source_pane(cwd, git_dir, ctx, active_win)
+    pcall(rex.session.new_layer, {
       session_id = ctx.session_id,
-      bounds = adaptive_float_bounds(ctx, config),
+      bounds = adaptive_float_bounds(ctx, config, active_win),
       focus = true,
-      layout = rexeditor_block(cwd, ctx),
+      layout = rexeditor_block(cwd, ctx, active_win),
     })
   end
 
   local function open_right_split(ctx)
-    local cwd = resolve_focused_cwd(ctx)
+    if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+      return
+    end
+    local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
-    record_source_pane(cwd, ctx)
-    local existing_block_id = find_existing_tiled_block(ctx, target_label)
+    local active_win = get_active_window(ctx)
+    record_source_pane(cwd, git_dir, ctx, active_win)
+    local existing_block_id = find_existing_tiled_block(ctx, target_label, active_win)
     if existing_block_id then
-      rex.session.focus_block({
+      local ok_focus = pcall(rex.session.focus_block, {
         session_id = ctx.session_id,
         block_id = existing_block_id,
       })
-      return
+      if ok_focus then
+        return
+      end
     end
 
+    if type(ctx.block_id) ~= "string" or ctx.block_id == "" then
+      return
+    end
     local before_ratio = math.max(0.20, math.min(0.80, 1.0 - config.split_width))
-    rex.session.new_split({
+    pcall(rex.session.new_split, {
       session_id = ctx.session_id,
       anchor_id = ctx.block_id,
       direction = "horizontal",
       side = "after",
       ratio = before_ratio,
       focus = true,
-      layout = rexeditor_block(cwd, ctx),
+      layout = rexeditor_block(cwd, ctx, active_win),
     })
   end
 

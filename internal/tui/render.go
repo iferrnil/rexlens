@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"image/color"
 	"path/filepath"
@@ -26,6 +25,9 @@ func (m Model) openCommentCount() int {
 }
 
 func (m Model) fileOpenCommentCount(path string) int {
+	if m.openCommentsByFile != nil {
+		return m.openCommentsByFile[path]
+	}
 	count := 0
 	for _, c := range m.comments {
 		if c.Path == path && c.Status == comments.StatusOpen {
@@ -36,8 +38,15 @@ func (m Model) fileOpenCommentCount(path string) int {
 }
 
 func (m Model) commentsForLine(path string, line snapshot.DiffLine) []comments.Comment {
+	if m.isReadOnlyScope() {
+		return []comments.Comment{}
+	}
+	source := m.comments
+	if m.commentsByFile != nil {
+		source = m.commentsByFile[path]
+	}
 	out := []comments.Comment{}
-	for _, c := range m.comments {
+	for _, c := range source {
 		if c.Path != path {
 			continue
 		}
@@ -91,6 +100,7 @@ type lazyRowSpec struct {
 	rightLine *snapshot.DiffLine
 	width     int
 	lineNum   int
+	chunkIdx  int
 }
 
 func isGeneratedOrLockfile(path string) bool {
@@ -105,8 +115,11 @@ func isGeneratedOrLockfile(path string) bool {
 		strings.HasSuffix(base, ".min.css")
 }
 
-func (m Model) renderRowText(row renderedRow) string {
+func (m Model) renderRowText(row renderedRow, selected bool) string {
 	if row.lazy == nil {
+		return row.text
+	}
+	if !selected && row.text != "" {
 		return row.text
 	}
 	spec := row.lazy
@@ -116,32 +129,89 @@ func (m Model) renderRowText(row renderedRow) string {
 			return ""
 		}
 		codeW := max(8, spec.width-8)
-		gutter := lipgloss.NewStyle().Foreground(m.theme.LineNumFg).Render(fmt.Sprintf(" %4d │ ", spec.lineNum))
-		rendered := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, nil, nil)
-		chunks := m.formatCodeColumns(rendered, codeW, nil)
-		return gutter + chunks[0]
+		gutterStyle := lipgloss.NewStyle().Foreground(m.theme.LineNumFg)
+		var lineBg color.Color
+		if selected {
+			lineBg = m.theme.VisualBg
+			gutterStyle = lipgloss.NewStyle().
+				Foreground(m.theme.Accent).
+				Bold(true).
+				Background(lineBg)
+		}
+		gText := "      │ "
+		if spec.chunkIdx == 0 {
+			gText = fmt.Sprintf(" %4d │ ", spec.lineNum)
+		}
+		rendered := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, lineBg, nil, m.searchQuery)
+		chunks := m.formatCodeColumns(rendered, codeW, lineBg)
+		ci := min(spec.chunkIdx, len(chunks)-1)
+		return gutterStyle.Render(gText) + chunks[ci]
 	case lazyRowUnified:
 		if spec.line == nil {
 			return ""
 		}
-		st := m.computeUnifiedStyle(*spec.line, spec.width)
-		renderedCode := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, st.lineBg, st.wordBg)
+		st := m.computeUnifiedStyle(*spec.line, spec.width, selected)
+		renderedCode := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, st.lineBg, st.wordBg, m.searchQuery)
 		chunks := m.formatCodeColumns(renderedCode, st.codeW, st.lineBg)
-		return m.renderUnifiedChunk(st, chunks[0], true)
+		ci := min(spec.chunkIdx, len(chunks)-1)
+		return m.renderUnifiedChunk(st, chunks[ci], spec.chunkIdx == 0)
 	case lazyRowSplit:
 		sep := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render(" │ ")
 		colW := max(10, (spec.width-3)/2)
-		return m.renderSplitCell(spec.path, spec.line, colW, true) + sep + m.renderSplitCell(spec.path, spec.rightLine, colW, false)
+		leftSel := selected && m.splitSelectLeft
+		rightSel := selected && !m.splitSelectLeft
+		return m.renderSplitCell(spec.path, spec.line, colW, true, leftSel) + sep + m.renderSplitCell(spec.path, spec.rightLine, colW, false, rightSel)
 	default:
 		return row.text
 	}
 }
 
+func (m Model) renderCachedRowText(rowIdx int, row renderedRow, selected bool) string {
+	if m.rowCache == nil {
+		return m.renderRowText(row, selected)
+	}
+	sig := rowRenderSig{
+		rowsGen:         m.rowsGen,
+		width:           m.width,
+		hScroll:         m.hScroll,
+		searchQuery:     m.searchQuery,
+		splitSelectLeft: m.splitSelectLeft,
+		isDark:          m.theme.IsDark,
+		diffTheme:       m.theme.DiffThemeName,
+	}
+	if m.rowCache.sig != sig {
+		m.rowCache.sig = sig
+		clear(m.rowCache.entries)
+	}
+	key := rowCacheKey{rowIdx: rowIdx, selected: selected}
+	if cached, ok := m.rowCache.entries[key]; ok {
+		return cached
+	}
+	rendered := m.renderRowText(row, selected)
+	if len(m.rowCache.entries) >= 512 {
+		clear(m.rowCache.entries)
+	}
+	m.rowCache.entries[key] = rendered
+	return rendered
+}
+
 func (m *Model) rebuildDiffRows() {
 	m.rows = []renderedRow{}
-	if m.hl != nil {
-		m.hl.searchQuery = m.searchQuery
+	m.rowsGen++
+	if m.rowCache != nil {
+		clear(m.rowCache.entries)
 	}
+	defer func() {
+		if strings.TrimSpace(m.searchQuery) != "" {
+			m.computeSearchMatches()
+			if m.searchMatchIdx >= len(m.searchMatches) {
+				m.searchMatchIdx = max(0, len(m.searchMatches)-1)
+			}
+		} else {
+			m.searchMatches = nil
+			m.searchMatchIdx = 0
+		}
+	}()
 	pad := 5
 	if m.isCompact() {
 		pad = 1
@@ -174,18 +244,8 @@ func (m *Model) rebuildDiffRows() {
 
 		// Full-file diff mode: show the entire file from line 1 to EOF with inline +/- & word highlights.
 		if m.fullContext && file.Status != "D" && len(file.Hunks) > 0 {
-			var (
-				fullLines []string
-				isBin     bool
-				isTrunc   bool
-				err       error
-			)
-			if m.scope == snapshot.ScopeCommit && m.summary.HeadRef != "" {
-				fullLines, isBin, isTrunc, err = snapshot.ReadCommitFilePreview(context.Background(), m.repoDir, m.summary.HeadRef, file.Path)
-			} else {
-				fullLines, isBin, isTrunc, err = snapshot.ReadFilePreview(m.repoDir, file.Path)
-			}
-			if err == nil && !isBin && !isTrunc {
+			fullLines, isBin, isTrunc, _, ready := m.resolveFilePreview(file.Path)
+			if ready && !isBin && !isTrunc {
 				stitched := stitchFullFileDiff(file, fullLines)
 				if len(stitched) > 0 {
 					if useSplit {
@@ -205,7 +265,7 @@ func (m *Model) rebuildDiffRows() {
 			header := lipgloss.NewStyle().
 				Foreground(m.theme.HunkHeader).
 				Bold(true).
-				Render(ansi.Truncate(hunk.Header, innerWidth, "…"))
+				Render(ansi.Truncate(sanitizeSingleLine(hunk.Header), innerWidth, "…"))
 			m.rows = append(m.rows, renderedRow{text: header, isHunk: true, hunkIdx: idx})
 
 			if useSplit {
@@ -219,9 +279,14 @@ func (m *Model) rebuildDiffRows() {
 
 	// Unchanged file selected in full-repo tree: render Chroma syntax-highlighted read-only preview.
 	if m.selectedPath != "" {
-		lines, isBin, isTrunc, err := snapshot.ReadFilePreview(m.repoDir, m.selectedPath)
+		lines, isBin, isTrunc, err, ready := m.resolveFilePreview(m.selectedPath)
+		if !ready {
+			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Loading preview...")
+			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			return
+		}
 		if err != nil {
-			msg := lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("  Cannot read file: " + err.Error())
+			msg := lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("  Cannot read file: " + sanitizeSingleLine(err.Error()))
 			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
 			return
 		}
@@ -260,7 +325,8 @@ func (m *Model) rebuildDiffRows() {
 					line:    &lineCopy,
 				})
 			} else {
-				rendered := m.hl.renderCodeLine(m.selectedPath, lineObj, m.theme, nil, nil)
+				lineCopy := lineObj
+				rendered := m.hl.renderCodeLine(m.selectedPath, lineObj, m.theme, nil, nil, m.searchQuery)
 				chunks := m.formatCodeColumns(rendered, codeW, nil)
 				for ci, chunk := range chunks {
 					g := blankGutter
@@ -268,9 +334,17 @@ func (m *Model) rebuildDiffRows() {
 						g = gutterStyle.Render(fmt.Sprintf(" %4d │ ", i+1))
 					}
 					m.rows = append(m.rows, renderedRow{
-						text:    g + chunk,
+						text: g + chunk,
+						lazy: &lazyRowSpec{
+							kind:     lazyRowUnchanged,
+							path:     m.selectedPath,
+							line:     &lineCopy,
+							width:    innerWidth,
+							lineNum:  i + 1,
+							chunkIdx: ci,
+						},
 						hunkIdx: -1,
-						line:    &lineObj,
+						line:    &lineCopy,
 					})
 				}
 			}
@@ -318,74 +392,83 @@ func (m Model) formatCodeColumns(renderedCode string, codeW int, lineBg color.Co
 }
 
 type unifiedLineStyle struct {
-	compactGutter bool
-	gutterW       int
-	codeW         int
-	oldStr        string
-	newStr        string
-	marker        string
-	lineBg        color.Color
-	wordBg        color.Color
-	gutterStyle   lipgloss.Style
-	markStyle     lipgloss.Style
+	gutterW     int
+	codeW       int
+	numStr      string
+	marker      string
+	lineBg      color.Color
+	wordBg      color.Color
+	gutterStyle lipgloss.Style
+	markStyle   lipgloss.Style
 }
 
-func (m Model) computeUnifiedStyle(line snapshot.DiffLine, width int) unifiedLineStyle {
-	compactGutter := m.isCompact()
-	gutterW := 11
-	if compactGutter {
-		gutterW = 6
-	}
+func (m Model) computeUnifiedStyle(line snapshot.DiffLine, width int, selected bool) unifiedLineStyle {
+	const gutterW = 6
 	codeW := max(8, width-gutterW-2)
 
-	oldStr := "    "
-	if line.OldLine > 0 {
-		oldStr = fmt.Sprintf("%4d", line.OldLine)
-	}
-	newStr := "    "
-	if line.NewLine > 0 {
-		newStr = fmt.Sprintf("%4d", line.NewLine)
+	numStr := "    "
+	if line.Kind != snapshot.LineDel && line.NewLine > 0 {
+		numStr = fmt.Sprintf("%4d", line.NewLine)
 	}
 
 	var marker string
 	var markerColor color.Color
+	var gutterFg color.Color
+	var gutterBg color.Color
 	var lineBg color.Color
 	var wordBg color.Color
 
 	switch line.Kind {
 	case snapshot.LineAdd:
 		marker = "+"
-		markerColor = m.theme.StatusAdd
+		markerColor = m.theme.AddSignFg
+		gutterFg = m.theme.AddGutterFg
+		gutterBg = m.theme.AddGutterBg
 		lineBg = m.theme.AddLineBg
 		wordBg = m.theme.AddWordBg
 	case snapshot.LineDel:
 		marker = "-"
-		markerColor = m.theme.StatusDel
+		markerColor = m.theme.DelSignFg
+		gutterFg = m.theme.DelGutterFg
+		gutterBg = m.theme.DelGutterBg
 		lineBg = m.theme.DelLineBg
 		wordBg = m.theme.DelWordBg
 	default:
 		marker = " "
 		markerColor = m.theme.LineNumFg
+		gutterFg = m.theme.LineNumFg
 	}
 
-	gutterStyle := lipgloss.NewStyle().Foreground(m.theme.LineNumFg)
-	markStyle := lipgloss.NewStyle().Foreground(markerColor).Bold(line.Kind != snapshot.LineContext)
-	if lineBg != nil {
-		gutterStyle = gutterStyle.Background(lineBg)
-		markStyle = markStyle.Background(lineBg)
+	if selected {
+		gutterFg = m.theme.Accent
+		gutterBg = m.theme.VisualBg
+		lineBg = m.theme.VisualBg
+		wordBg = nil
+	} else {
+		if gutterBg == nil {
+			gutterBg = lineBg
+		}
+		if gutterFg == nil {
+			gutterFg = m.theme.LineNumFg
+		}
+	}
+
+	gutterStyle := lipgloss.NewStyle().Foreground(gutterFg).Bold(selected)
+	markStyle := lipgloss.NewStyle().Foreground(markerColor).Bold(line.Kind != snapshot.LineContext || selected)
+	if gutterBg != nil {
+		gutterStyle = gutterStyle.Background(gutterBg)
+		markStyle = markStyle.Background(gutterBg)
 	}
 
 	return unifiedLineStyle{
-		compactGutter: compactGutter,
-		gutterW:       gutterW,
-		codeW:         codeW,
-		oldStr:        oldStr,
-		newStr:        newStr,
-		marker:        marker,
-		lineBg:        lineBg,
-		wordBg:        wordBg,
-		gutterStyle:   gutterStyle,
-		markStyle:     markStyle,
+		gutterW:     gutterW,
+		codeW:       codeW,
+		numStr:      numStr,
+		marker:      marker,
+		lineBg:      lineBg,
+		wordBg:      wordBg,
+		gutterStyle: gutterStyle,
+		markStyle:   markStyle,
 	}
 }
 
@@ -393,15 +476,7 @@ func (m Model) renderUnifiedChunk(st unifiedLineStyle, chunk string, firstChunk 
 	g := st.gutterStyle.Render(strings.Repeat(" ", st.gutterW))
 	mk := st.markStyle.Render("  ")
 	if firstChunk {
-		if st.compactGutter {
-			numStr := st.newStr
-			if st.marker == "-" {
-				numStr = st.oldStr
-			}
-			g = st.gutterStyle.Render(" " + numStr + " ")
-		} else {
-			g = st.gutterStyle.Render(" " + st.oldStr + " " + st.newStr + " ")
-		}
+		g = st.gutterStyle.Render(" " + st.numStr + " ")
 		mk = st.markStyle.Render(st.marker + " ")
 	}
 	return g + mk + chunk
@@ -422,12 +497,19 @@ func (m *Model) appendUnifiedRow(path string, line snapshot.DiffLine, hunkIdx in
 			line:    &lineCopy,
 		})
 	} else {
-		st := m.computeUnifiedStyle(line, width)
-		renderedCode := m.hl.renderCodeLine(path, line, m.theme, st.lineBg, st.wordBg)
+		st := m.computeUnifiedStyle(line, width, false)
+		renderedCode := m.hl.renderCodeLine(path, line, m.theme, st.lineBg, st.wordBg, m.searchQuery)
 		chunks := m.formatCodeColumns(renderedCode, st.codeW, st.lineBg)
 		for ci, chunk := range chunks {
 			m.rows = append(m.rows, renderedRow{
-				text:    m.renderUnifiedChunk(st, chunk, ci == 0),
+				text: m.renderUnifiedChunk(st, chunk, ci == 0),
+				lazy: &lazyRowSpec{
+					kind:     lazyRowUnified,
+					path:     path,
+					line:     &lineCopy,
+					width:    width,
+					chunkIdx: ci,
+				},
 				isHunk:  ci == 0 && isFirstInHunk,
 				hunkIdx: hunkIdx,
 				line:    &lineCopy,
@@ -452,47 +534,64 @@ func (m *Model) appendStitchedUnified(path string, stitched []stitchedLine, widt
 	}
 }
 
-func (m *Model) appendStitchedSplit(path string, stitched []stitchedLine, width int) {
-	sep := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render(" │ ")
-	colW := max(10, (width-3)/2)
+type splitInputLine struct {
+	line         snapshot.DiffLine
+	hunkIdx      int
+	isFirstInHnk bool
+}
 
-	for i := 0; i < len(stitched); {
-		if stitched[i].line.Kind == snapshot.LineContext {
-			lineCopy := stitched[i].line
-			if !m.wrapLines {
-				m.rows = append(m.rows, renderedRow{
-					lazy: &lazyRowSpec{
-						kind:      lazyRowSplit,
-						path:      path,
-						line:      &lineCopy,
-						rightLine: &lineCopy,
-						width:     width,
-					},
-					hunkIdx: stitched[i].hunkIdx,
-					line:    &lineCopy,
-				})
-			} else {
-				left := m.renderSplitCell(path, &lineCopy, colW, true)
-				right := m.renderSplitCell(path, &lineCopy, colW, false)
-				m.rows = append(m.rows, renderedRow{
-					text:    left + sep + right,
-					hunkIdx: stitched[i].hunkIdx,
-					line:    &lineCopy,
-				})
-			}
-			m.appendSplitComments(path, &lineCopy, &lineCopy, width, stitched[i].hunkIdx)
+func (m *Model) appendStitchedSplit(path string, stitched []stitchedLine, width int) {
+	items := make([]splitInputLine, len(stitched))
+	for i := range stitched {
+		items[i] = splitInputLine{
+			line:         stitched[i].line,
+			hunkIdx:      stitched[i].hunkIdx,
+			isFirstInHnk: stitched[i].isFirstInHnk,
+		}
+	}
+	m.appendSplitLines(path, items, width)
+}
+
+func (m *Model) appendSplitHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
+	items := make([]splitInputLine, len(hunk.Lines))
+	for i := range hunk.Lines {
+		items[i] = splitInputLine{
+			line:    hunk.Lines[i],
+			hunkIdx: hunkIdx,
+		}
+	}
+	m.appendSplitLines(path, items, width)
+}
+
+func (m *Model) appendSplitLines(path string, items []splitInputLine, width int) {
+	for i := 0; i < len(items); {
+		if items[i].line.Kind == snapshot.LineContext {
+			lineCopy := items[i].line
+			hunkIdx := items[i].hunkIdx
+			m.rows = append(m.rows, renderedRow{
+				lazy: &lazyRowSpec{
+					kind:      lazyRowSplit,
+					path:      path,
+					line:      &lineCopy,
+					rightLine: &lineCopy,
+					width:     width,
+				},
+				hunkIdx: hunkIdx,
+				line:    &lineCopy,
+			})
+			m.appendSplitComments(path, &lineCopy, &lineCopy, width, hunkIdx)
 			i++
 			continue
 		}
 
 		delStart := i
-		for i < len(stitched) && stitched[i].line.Kind == snapshot.LineDel {
+		for i < len(items) && items[i].line.Kind == snapshot.LineDel {
 			i++
 		}
 		delEnd := i
 
 		addStart := i
-		for i < len(stitched) && stitched[i].line.Kind == snapshot.LineAdd {
+		for i < len(items) && items[i].line.Kind == snapshot.LineAdd {
 			i++
 		}
 		addEnd := i
@@ -506,44 +605,33 @@ func (m *Model) appendStitchedSplit(path string, stitched []stitchedLine, width 
 			isFirst := false
 
 			if delStart+k < delEnd {
-				lc := stitched[delStart+k].line
+				lc := items[delStart+k].line
 				leftLine = &lc
 				primary = leftLine
-				hunkIdx = stitched[delStart+k].hunkIdx
-				isFirst = isFirst || stitched[delStart+k].isFirstInHnk
+				hunkIdx = items[delStart+k].hunkIdx
+				isFirst = isFirst || items[delStart+k].isFirstInHnk
 			}
 			if addStart+k < addEnd {
-				rc := stitched[addStart+k].line
+				rc := items[addStart+k].line
 				rightLine = &rc
 				primary = rightLine
 				if hunkIdx < 0 {
-					hunkIdx = stitched[addStart+k].hunkIdx
+					hunkIdx = items[addStart+k].hunkIdx
 				}
-				isFirst = isFirst || stitched[addStart+k].isFirstInHnk
+				isFirst = isFirst || items[addStart+k].isFirstInHnk
 			}
-			if !m.wrapLines {
-				m.rows = append(m.rows, renderedRow{
-					lazy: &lazyRowSpec{
-						kind:      lazyRowSplit,
-						path:      path,
-						line:      leftLine,
-						rightLine: rightLine,
-						width:     width,
-					},
-					isHunk:  isFirst,
-					hunkIdx: hunkIdx,
-					line:    primary,
-				})
-			} else {
-				left := m.renderSplitCell(path, leftLine, colW, true)
-				right := m.renderSplitCell(path, rightLine, colW, false)
-				m.rows = append(m.rows, renderedRow{
-					text:    left + sep + right,
-					isHunk:  isFirst,
-					hunkIdx: hunkIdx,
-					line:    primary,
-				})
-			}
+			m.rows = append(m.rows, renderedRow{
+				lazy: &lazyRowSpec{
+					kind:      lazyRowSplit,
+					path:      path,
+					line:      leftLine,
+					rightLine: rightLine,
+					width:     width,
+				},
+				isHunk:  isFirst,
+				hunkIdx: hunkIdx,
+				line:    primary,
+			})
 			m.appendSplitComments(path, leftLine, rightLine, width, hunkIdx)
 		}
 	}
@@ -555,88 +643,13 @@ func (m *Model) appendUnifiedHunk(path string, hunkIdx int, hunk snapshot.Hunk, 
 	}
 }
 
-func (m *Model) appendSplitHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
-	sep := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render(" │ ")
-	colW := max(10, (width-3)/2)
-
-	lines := hunk.Lines
-	for i := 0; i < len(lines); {
-		if lines[i].Kind == snapshot.LineContext {
-			lineCopy := lines[i]
-			if !m.wrapLines {
-				m.rows = append(m.rows, renderedRow{
-					lazy: &lazyRowSpec{
-						kind:      lazyRowSplit,
-						path:      path,
-						line:      &lineCopy,
-						rightLine: &lineCopy,
-						width:     width,
-					},
-					hunkIdx: hunkIdx,
-					line:    &lineCopy,
-				})
-			} else {
-				left := m.renderSplitCell(path, &lineCopy, colW, true)
-				right := m.renderSplitCell(path, &lineCopy, colW, false)
-				m.rows = append(m.rows, renderedRow{text: left + sep + right, hunkIdx: hunkIdx, line: &lineCopy})
-			}
-			m.appendSplitComments(path, &lineCopy, &lineCopy, width, hunkIdx)
-			i++
-			continue
-		}
-
-		delStart := i
-		for i < len(lines) && lines[i].Kind == snapshot.LineDel {
-			i++
-		}
-		delEnd := i
-
-		addStart := i
-		for i < len(lines) && lines[i].Kind == snapshot.LineAdd {
-			i++
-		}
-		addEnd := i
-
-		rows := max(delEnd-delStart, addEnd-addStart)
-		for k := range rows {
-			var leftLine *snapshot.DiffLine
-			var rightLine *snapshot.DiffLine
-			var primary *snapshot.DiffLine
-			if delStart+k < delEnd {
-				lc := lines[delStart+k]
-				leftLine = &lc
-				primary = leftLine
-			}
-			if addStart+k < addEnd {
-				rc := lines[addStart+k]
-				rightLine = &rc
-				primary = rightLine
-			}
-			if !m.wrapLines {
-				m.rows = append(m.rows, renderedRow{
-					lazy: &lazyRowSpec{
-						kind:      lazyRowSplit,
-						path:      path,
-						line:      leftLine,
-						rightLine: rightLine,
-						width:     width,
-					},
-					hunkIdx: hunkIdx,
-					line:    primary,
-				})
-			} else {
-				left := m.renderSplitCell(path, leftLine, colW, true)
-				right := m.renderSplitCell(path, rightLine, colW, false)
-				m.rows = append(m.rows, renderedRow{text: left + sep + right, hunkIdx: hunkIdx, line: primary})
-			}
-			m.appendSplitComments(path, leftLine, rightLine, width, hunkIdx)
-		}
-	}
-}
-
-func (m *Model) renderSplitCell(path string, line *snapshot.DiffLine, colW int, isLeft bool) string {
+func (m *Model) renderSplitCell(path string, line *snapshot.DiffLine, colW int, isLeft bool, selected bool) string {
 	if line == nil {
-		return strings.Repeat(" ", colW)
+		blank := strings.Repeat(" ", colW)
+		if selected && m.theme.VisualBg != nil {
+			return lipgloss.NewStyle().Background(m.theme.VisualBg).Render(blank)
+		}
+		return blank
 	}
 
 	num := line.NewLine
@@ -648,24 +661,52 @@ func (m *Model) renderSplitCell(path string, line *snapshot.DiffLine, colW int, 
 		numStr = fmt.Sprintf("%4d", num)
 	}
 
+	marker := " "
+	markerColor := m.theme.LineNumFg
+	gutterFg := m.theme.LineNumFg
+	var gutterBg color.Color
 	var lineBg color.Color
 	var wordBg color.Color
 	switch line.Kind {
 	case snapshot.LineAdd:
+		marker = "+"
+		markerColor = m.theme.AddSignFg
+		gutterFg = m.theme.AddGutterFg
+		gutterBg = m.theme.AddGutterBg
 		lineBg = m.theme.AddLineBg
 		wordBg = m.theme.AddWordBg
 	case snapshot.LineDel:
+		marker = "-"
+		markerColor = m.theme.DelSignFg
+		gutterFg = m.theme.DelGutterFg
+		gutterBg = m.theme.DelGutterBg
 		lineBg = m.theme.DelLineBg
 		wordBg = m.theme.DelWordBg
 	}
 
-	codeW := max(4, colW-6)
-	gutterStyle := lipgloss.NewStyle().Foreground(m.theme.LineNumFg)
-	if lineBg != nil {
-		gutterStyle = gutterStyle.Background(lineBg)
+	if selected {
+		gutterFg = m.theme.Accent
+		gutterBg = m.theme.VisualBg
+		lineBg = m.theme.VisualBg
+		wordBg = nil
+	} else {
+		if gutterBg == nil {
+			gutterBg = lineBg
+		}
+		if gutterFg == nil {
+			gutterFg = m.theme.LineNumFg
+		}
 	}
 
-	code := m.hl.renderCodeLine(path, *line, m.theme, lineBg, wordBg)
+	codeW := max(4, colW-7)
+	gutterStyle := lipgloss.NewStyle().Foreground(gutterFg).Bold(selected)
+	markStyle := lipgloss.NewStyle().Foreground(markerColor).Bold(line.Kind != snapshot.LineContext || selected)
+	if gutterBg != nil {
+		gutterStyle = gutterStyle.Background(gutterBg)
+		markStyle = markStyle.Background(gutterBg)
+	}
+
+	code := m.hl.renderCodeLine(path, *line, m.theme, lineBg, wordBg, m.searchQuery)
 	code = ansi.Truncate(code, codeW, "…")
 	vis := ansi.StringWidth(code)
 	if vis < codeW {
@@ -676,7 +717,7 @@ func (m *Model) renderSplitCell(path string, line *snapshot.DiffLine, colW int, 
 		code += padStyle.Render(strings.Repeat(" ", codeW-vis))
 	}
 
-	return gutterStyle.Render(numStr+" ") + code
+	return gutterStyle.Render(numStr+" ") + markStyle.Render(marker) + code
 }
 
 func (m Model) commentKindColor(k comments.Kind) color.Color {
@@ -710,7 +751,7 @@ func (m Model) renderInlineComment(c comments.Comment, width int) string {
 	if c.EndLine > c.StartLine {
 		rangeBadge = lipgloss.NewStyle().Foreground(m.theme.Accent).Render(fmt.Sprintf(" L%d-%d", c.StartLine, c.EndLine))
 	}
-	body := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(" " + c.Body)
+	body := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(" " + sanitizeSingleLine(c.Body))
 	box := lipgloss.NewStyle().
 		Background(m.theme.AccentBg).
 		Padding(0, 1).
@@ -735,12 +776,42 @@ func (m Model) View() tea.View {
 	v := tea.NewView(out)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
-	if name := filepath.Base(m.repoDir); name != "" && name != "." && name != "/" {
+	if name := sanitizeSingleLine(filepath.Base(m.repoDir)); name != "" && name != "." && name != "/" {
 		v.WindowTitle = "rexeditor · " + name
 	} else {
 		v.WindowTitle = "rexeditor"
 	}
 	return v
+}
+
+type scopeTabDef struct {
+	key   string
+	label string
+	scope snapshot.Scope
+}
+
+func (m Model) visibleScopeTabs() []scopeTabDef {
+	tabs := []scopeTabDef{
+		{"1", "Changes", snapshot.ScopeUncommitted},
+		{"2", "Commits", snapshot.ScopeCommit},
+		{"3", "Branch", snapshot.ScopeBranch},
+	}
+	if len(m.turns) > 0 || m.scope == snapshot.ScopeLastTurn {
+		tabs = append(tabs, scopeTabDef{"4", "Turns", snapshot.ScopeLastTurn})
+	}
+	return tabs
+}
+
+func (m Model) scopeTabAtX(x int) (snapshot.Scope, bool) {
+	cur := ansi.StringWidth(" rexeditor") + 2
+	for _, sc := range m.visibleScopeTabs() {
+		w := ansi.StringWidth(fmt.Sprintf(" %s:%s ", sc.key, sc.label))
+		if x >= cur && x < cur+w {
+			return sc.scope, true
+		}
+		cur += w + 1
+	}
+	return "", false
 }
 
 func (m Model) renderHeader() string {
@@ -752,7 +823,7 @@ func (m Model) renderHeader() string {
 		fileTag := "  " + lipgloss.NewStyle().
 			Foreground(m.theme.TextPrimary).
 			Bold(true).
-			Render(m.reviewFile)
+			Render(sanitizeSingleLine(m.reviewFile))
 		meta := ""
 		if openCnt := m.openCommentCount(); openCnt > 0 {
 			meta += "  " + lipgloss.NewStyle().
@@ -760,7 +831,7 @@ func (m Model) renderHeader() string {
 				Bold(true).
 				Render(fmt.Sprintf("• %d open", openCnt))
 		}
-		if m.memoryComments {
+		if m.commentStore != nil && m.commentStore.IsMemory() {
 			meta += "  " + lipgloss.NewStyle().
 				Foreground(m.theme.TextMuted).
 				Render("• in-memory")
@@ -777,16 +848,7 @@ func (m Model) renderHeader() string {
 		Bold(true).
 		Render(" rexeditor")
 
-	scopes := []struct {
-		key   string
-		label string
-		scope snapshot.Scope
-	}{
-		{"1", "All Changes", snapshot.ScopeUncommitted},
-		{"2", "Per Turn", snapshot.ScopeLastTurn},
-		{"3", "Commit Tree", snapshot.ScopeCommit},
-		{"4", "Branch", snapshot.ScopeBranch},
-	}
+	scopes := m.visibleScopeTabs()
 
 	var tabs []string
 	for _, sc := range scopes {
@@ -811,22 +873,30 @@ func (m Model) renderHeader() string {
 		lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render(fmt.Sprintf("-%d", m.summary.TotalDeletions)),
 	)
 
-	if openCnt := m.openCommentCount(); openCnt > 0 {
+	if m.isReadOnlyScope() {
 		stats += "  " + lipgloss.NewStyle().
-			Foreground(m.theme.StatusMod).
-			Bold(true).
-			Render(fmt.Sprintf("• %d open", openCnt))
-	}
-	if rev := m.reviewedCount(); rev > 0 {
-		stats += "  " + lipgloss.NewStyle().
-			Foreground(m.theme.StatusAdd).
-			Bold(true).
-			Render(fmt.Sprintf("• ✓ %d/%d", rev, len(m.summary.Files)))
+			Foreground(m.theme.TextMuted).
+			Render("[read-only]")
+	} else {
+		if openCnt := m.openCommentCount(); openCnt > 0 {
+			stats += "  " + lipgloss.NewStyle().
+				Foreground(m.theme.StatusMod).
+				Bold(true).
+				Render(fmt.Sprintf("• %d open", openCnt))
+		}
+		if m.canReviewMark() {
+			if rev := m.reviewedCount(); rev > 0 {
+				stats += "  " + lipgloss.NewStyle().
+					Foreground(m.theme.StatusAdd).
+					Bold(true).
+					Render(fmt.Sprintf("• ✓ %d/%d", rev, len(m.summary.Files)))
+			}
+		}
 	}
 	if m.scope == snapshot.ScopeBranch && m.summary.Label != "" {
 		stats += "  " + lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
-			Render("• "+m.summary.Label)
+			Render("• "+sanitizeSingleLine(m.summary.Label))
 	}
 	if !m.wrapLines && m.hScroll > 0 {
 		stats += "  " + lipgloss.NewStyle().
@@ -859,19 +929,23 @@ func (m Model) renderHeader() string {
 
 func (m Model) renderBody() string {
 	h := m.contentHeight()
+	boxH := h + 2
+	if m.isCompact() {
+		boxH = h
+	}
 	if m.showHelp {
 		return m.renderHelpOverlay(h)
 	}
 	if m.loading {
 		return lipgloss.NewStyle().
 			Foreground(m.theme.TextMuted).
-			Height(h + 2).
+			Height(boxH).
 			Render("  Loading git diff...")
 	}
 	if m.loadErr != nil {
 		msg := lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("  Error: "+m.loadErr.Error()) +
 			"\n" + lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Hint: run inside a Git repository · press ? for help · q to quit")
-		return lipgloss.NewStyle().Height(h + 2).Render(msg)
+		return lipgloss.NewStyle().Height(boxH).Render(msg)
 	}
 	if m.paletteMode {
 		return m.renderPaletteOverlay(h)
@@ -888,7 +962,7 @@ func (m Model) renderBody() string {
 	if m.reviewFile == "" && len(m.treeRows) == 0 && len(m.summary.Files) == 0 {
 		return lipgloss.NewStyle().
 			Foreground(m.theme.TextMuted).
-			Height(h + 2).
+			Height(boxH).
 			Render("  Working tree clean — no changes in scope " + string(m.scope))
 	}
 
@@ -918,13 +992,15 @@ func (m Model) renderSidebar(h int) string {
 		banner := lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
 			Bold(true).
-			Render(" ⎇ " + ansi.Truncate(m.summary.Label, max(4, innerW-4), "…"))
+			Render(" ⎇ " + ansi.Truncate(sanitizeSingleLine(m.summary.Label), max(4, innerW-4), "…"))
 		lines = append(lines, banner)
 	}
 	rowCap := max(1, h-len(lines))
 	end := min(len(m.treeRows), m.fileScroll+rowCap)
 	for i := m.fileScroll; i < end; i++ {
 		r := m.treeRows[i]
+		safeLabel := sanitizeSingleLine(r.label)
+		safePrefix := sanitizeSingleLine(r.prefix)
 		indent := strings.Repeat("  ", r.depth)
 		var row string
 
@@ -934,13 +1010,13 @@ func (m Model) renderSidebar(h int) string {
 				arrow = "▸"
 			}
 			if r.groupKind == "commit" {
-				hashStr := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(r.prefix)
-				subjMax := max(4, innerW-len(indent)-ansi.StringWidth(r.prefix)-5)
+				hashStr := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(safePrefix)
+				subjMax := max(4, innerW-len(indent)-ansi.StringWidth(safePrefix)-5)
 				subjColor := m.theme.TextMuted
 				if r.expanded {
 					subjColor = m.theme.TextPrimary
 				}
-				subjStr := lipgloss.NewStyle().Foreground(subjColor).Render(ansi.Truncate(r.label, subjMax, "…"))
+				subjStr := lipgloss.NewStyle().Foreground(subjColor).Render(ansi.Truncate(safeLabel, subjMax, "…"))
 				row = " " + indent + arrow + " " + hashStr + " " + subjStr
 			} else if r.groupKind == "turn" {
 				turnColor := m.theme.TextMuted
@@ -948,7 +1024,7 @@ func (m Model) renderSidebar(h int) string {
 					turnColor = m.theme.Accent
 				}
 				turnStyle := lipgloss.NewStyle().Foreground(turnColor).Bold(r.expanded)
-				row = " " + indent + turnStyle.Render(arrow+" "+ansi.Truncate(r.label, max(4, innerW-len(indent)-4), "…"))
+				row = " " + indent + turnStyle.Render(arrow+" "+ansi.Truncate(safeLabel, max(4, innerW-len(indent)-4), "…"))
 			} else {
 				dirColor := m.theme.TextMuted
 				dot := ""
@@ -957,7 +1033,7 @@ func (m Model) renderSidebar(h int) string {
 					dot = " " + lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("•")
 				}
 				dirStyle := lipgloss.NewStyle().Foreground(dirColor).Bold(true)
-				row = " " + indent + dirStyle.Render(arrow+" "+ansi.Truncate(r.label+"/", max(4, innerW-len(indent)-6), "…")) + dot
+				row = " " + indent + dirStyle.Render(arrow+" "+ansi.Truncate(safeLabel+"/", max(4, innerW-len(indent)-6), "…")) + dot
 			}
 		} else {
 			cmtSuffix := ""
@@ -967,16 +1043,16 @@ func (m Model) renderSidebar(h int) string {
 			if r.hasChanges {
 				if m.isFileReviewed(r.path) {
 					badge := lipgloss.NewStyle().Foreground(m.theme.StatusAdd).Bold(true).Render("✓")
-					text := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
+					text := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(ansi.Truncate(safeLabel+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
 					row = " " + indent + badge + " " + text
 				} else {
 					changedColor := m.theme.StatusDel
 					badge := lipgloss.NewStyle().Foreground(changedColor).Bold(true).Render(r.status)
-					text := lipgloss.NewStyle().Foreground(changedColor).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
+					text := lipgloss.NewStyle().Foreground(changedColor).Render(ansi.Truncate(safeLabel+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
 					row = " " + indent + badge + " " + text
 				}
 			} else {
-				text := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(ansi.Truncate(r.label+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
+				text := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(ansi.Truncate(safeLabel+cmtSuffix, max(4, innerW-len(indent)-5), "…"))
 				row = " " + indent + "  " + text
 			}
 		}
@@ -1023,8 +1099,21 @@ func (m Model) renderDiffPane(h int) string {
 	selLo, selHi := m.selectedRowBounds()
 	for i := start; i < end; i++ {
 		prefix := " "
-		if m.visualMode && i >= selLo && i <= selHi {
-			prefix = lipgloss.NewStyle().Foreground(m.theme.StatusMod).Bold(true).Render("┃")
+		isSelected := m.visualMode && i >= selLo && i <= selHi
+		if isSelected && i == m.cursorRow {
+			prefix = lipgloss.NewStyle().
+				Background(m.theme.Accent).
+				Foreground(lipgloss.Color("#111111")).
+				Bold(true).
+				Render("▸")
+		} else if isSelected {
+			bar := lipgloss.NewStyle().
+				Foreground(m.theme.Accent).
+				Bold(true)
+			if m.theme.VisualBg != nil {
+				bar = bar.Background(m.theme.VisualBg)
+			}
+			prefix = bar.Render("▌")
 		} else if i == m.cursorRow {
 			prefix = lipgloss.NewStyle().
 				Background(m.theme.Accent).
@@ -1032,7 +1121,7 @@ func (m Model) renderDiffPane(h int) string {
 				Bold(true).
 				Render("▸")
 		}
-		lines = append(lines, prefix+m.renderRowText(m.rows[i]))
+		lines = append(lines, prefix+m.renderCachedRowText(i, m.rows[i], isSelected))
 	}
 	for len(lines) < h {
 		lines = append(lines, "")
@@ -1134,6 +1223,33 @@ func (m Model) renderFooter() string {
 		return ansi.Truncate(prompt+input+hint, m.width, "…")
 	}
 
+	if m.visualMode {
+		lo, hi := m.selectedRowBounds()
+		sideLabel := ""
+		sideHint := ""
+		if m.splitMode {
+			if m.splitSelectLeft {
+				sideLabel = " (old)"
+			} else {
+				sideLabel = " (new)"
+			}
+			sideHint = " · h/l side"
+		}
+		pill := lipgloss.NewStyle().
+			Background(m.theme.Accent).
+			Foreground(lipgloss.Color("#111111")).
+			Bold(true).
+			Render(fmt.Sprintf(" VISUAL%s · %d lines ", sideLabel, hi-lo+1))
+		hintText := "  s send to agent · c comment · y copy · Y path:line" + sideHint + " · Esc cancel"
+		if !m.canComment() {
+			hintText = "  s ask agent · y copy · Y path:line" + sideHint + " · Esc cancel"
+		}
+		hint := lipgloss.NewStyle().
+			Foreground(m.theme.TextMuted).
+			Render(hintText)
+		return ansi.Truncate(" "+pill+hint, m.width, "…")
+	}
+
 	if m.statusMsg != "" {
 		return ansi.Truncate(
 			lipgloss.NewStyle().Foreground(m.theme.StatusMod).Bold(true).Render(" "+m.statusMsg),
@@ -1147,16 +1263,25 @@ func (m Model) renderFooter() string {
 		fileInfo = fmt.Sprintf(" %s  ", m.selectedPath)
 	}
 	reviewedBadge := ""
-	if m.selectedPath != "" && m.isFileReviewed(m.selectedPath) {
+	if m.selectedPath != "" && m.canReviewMark() && m.isFileReviewed(m.selectedPath) {
 		reviewedBadge = lipgloss.NewStyle().
 			Foreground(m.theme.StatusAdd).
 			Bold(true).
 			Render("[✓ reviewed]  ")
 	}
 
-	keys := "j/k move · / find · m comments · : cmd · ? help · q quit"
-	if m.reviewFile != "" {
-		keys = "j/k move · o headings · c comment · m send · w wrap · ? help · q quit"
+	var keys string
+	switch {
+	case m.reviewFile != "":
+		keys = "j/k move · o headings · / find · c comment · m send · w wrap · ? help · q quit"
+	case m.scope == snapshot.ScopeCommit:
+		keys = "read-only · ,/. commit · s split · f context · v→s ask agent · y copy · : cmd · ? help"
+	case m.scope == snapshot.ScopeBranch:
+		keys = "j/k move · Space ✓ · c comment · m comments · s split · : cmd · ? help"
+	case m.scope == snapshot.ScopeLastTurn:
+		keys = ",/. turn · s split · f context · v→s ask agent · : cmd · ? help"
+	default:
+		keys = "j/k move · / find · m comments · Space ✓ · : cmd · ? help · q quit"
 	}
 	line := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(fileInfo) +
 		reviewedBadge +

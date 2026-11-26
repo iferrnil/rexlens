@@ -1,13 +1,14 @@
 package tui
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -163,12 +164,14 @@ func formatRecvType(expr ast.Expr) string {
 		return t.Name
 	case *ast.IndexExpr:
 		return formatRecvType(t.X)
+	case *ast.IndexListExpr:
+		return formatRecvType(t.X)
 	default:
 		return ""
 	}
 }
 
-// searchRepo runs a fast full-repository text search using ripgrep (rg),
+// searchRepo runs a fast streaming full-repository text search using ripgrep (rg),
 // falling back to `git grep` if rg is not installed.
 func searchRepo(ctx context.Context, repoDir, query string) ([]SearchHit, error) {
 	q := strings.TrimSpace(query)
@@ -177,13 +180,8 @@ func searchRepo(ctx context.Context, repoDir, query string) ([]SearchHit, error)
 	}
 
 	const maxHits = 150
-	var raw []byte
-	var err error
-
 	if rgPath, lookErr := exec.LookPath("rg"); lookErr == nil {
-		cmd := exec.CommandContext(
-			ctx,
-			rgPath,
+		hits, code, err := streamSearchCmd(ctx, repoDir, maxHits, rgPath,
 			"--no-heading",
 			"--line-number",
 			"--color=never",
@@ -191,98 +189,121 @@ func searchRepo(ctx context.Context, repoDir, query string) ([]SearchHit, error)
 			"--fixed-strings",
 			"--max-count=10",
 			"--max-filesize=2M",
+			"--",
 			q,
 			".",
 		)
-		cmd.Dir = repoDir
-		var stdout bytes.Buffer
-		cmd.Stdout = &stdout
-		err = cmd.Run()
-		raw = stdout.Bytes()
-		// rg exits 1 when there are zero matches (not an error).
-		if err != nil && len(raw) == 0 {
-			var exitErr *exec.ExitError
-			if ok := isExitCode1(err, &exitErr); ok {
-				return []SearchHit{}, nil
-			}
+		if err != nil && code == 1 && len(hits) == 0 {
+			return []SearchHit{}, nil
 		}
-	} else {
-		cmd := exec.CommandContext(
-			ctx,
-			"git",
-			"-C", repoDir,
-			"grep",
-			"-n", "-I", "-F", "-i",
-			q,
-		)
-		var stdout bytes.Buffer
-		cmd.Stdout = &stdout
-		err = cmd.Run()
-		raw = stdout.Bytes()
-		if err != nil && len(raw) == 0 {
-			// Fallback for untracked / non-git directories.
-			cmd2 := exec.CommandContext(
-				ctx,
-				"git",
-				"-C", repoDir,
-				"grep",
-				"--no-index",
-				"-n", "-I", "-F", "-i",
-				q,
-				".",
-			)
-			var stdout2 bytes.Buffer
-			cmd2.Stdout = &stdout2
-			err = cmd2.Run()
-			raw = stdout2.Bytes()
-			if err != nil && len(raw) == 0 {
-				return []SearchHit{}, nil
-			}
+		if err != nil && len(hits) == 0 {
+			return nil, fmt.Errorf("searching repository: %w", err)
 		}
+		return hits, nil
 	}
 
-	hits := []SearchHit{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if line == "" {
-			continue
-		}
-		// Format: path:line:text
-		firstColon := strings.IndexByte(line, ':')
-		if firstColon <= 0 {
-			continue
-		}
-		rest := line[firstColon+1:]
-		secondColon := strings.IndexByte(rest, ':')
-		if secondColon <= 0 {
-			continue
-		}
-		lineNo, convErr := strconv.Atoi(rest[:secondColon])
-		if convErr != nil {
-			continue
-		}
-		rel := strings.TrimPrefix(line[:firstColon], "./")
-		hits = append(hits, SearchHit{
-			Path: rel,
-			Line: lineNo,
-			Text: strings.TrimSpace(rest[secondColon+1:]),
-		})
-		if len(hits) >= maxHits {
-			break
-		}
+	hits, code, err := streamSearchCmd(ctx, repoDir, maxHits, "git",
+		"-C", repoDir,
+		"grep",
+		"-n", "-I", "-F", "-i",
+		"-e", q,
+		"--",
+	)
+	if err == nil || code == 1 {
+		return hits, nil
 	}
 
-	if err != nil && len(hits) == 0 {
+	// Only fall back to --no-index when git grep failed (not a git repo), never on exit 1 (no matches).
+	hits, code, err = streamSearchCmd(ctx, repoDir, maxHits, "git",
+		"-C", repoDir,
+		"grep",
+		"--no-index",
+		"-n", "-I", "-F", "-i",
+		"-e", q,
+		"--",
+		".",
+	)
+	if err != nil && (code == 1 || len(hits) == 0) {
+		if code == 1 {
+			return []SearchHit{}, nil
+		}
 		return nil, fmt.Errorf("searching repository: %w", err)
 	}
 	return hits, nil
 }
 
-func isExitCode1(err error, target **exec.ExitError) bool {
-	if err == nil {
-		return false
+func streamSearchCmd(ctx context.Context, dir string, maxHits int, bin string, args ...string) ([]SearchHit, int, error) {
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	cmd.Dir = dir
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, -1, err
 	}
-	if errors.As(err, target) {
-		return (*target).ExitCode() == 1
+	if err := cmd.Start(); err != nil {
+		return nil, -1, err
 	}
-	return false
+
+	hits := []SearchHit{}
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	capped := false
+	for {
+		line, readErr := reader.ReadString('\n')
+		line = strings.TrimRight(line, "\r\n")
+		if line != "" {
+			if hit, ok := parseSearchHitLine(line); ok {
+				hits = append(hits, hit)
+				if len(hits) >= maxHits {
+					capped = true
+					cancel()
+					break
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			break
+		}
+	}
+
+	_ = stdout.Close()
+	waitErr := cmd.Wait()
+	if capped {
+		return hits, 0, nil
+	}
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return hits, exitCode, waitErr
+}
+
+func parseSearchHitLine(line string) (SearchHit, bool) {
+	firstColon := strings.IndexByte(line, ':')
+	if firstColon <= 0 {
+		return SearchHit{}, false
+	}
+	rest := line[firstColon+1:]
+	secondColon := strings.IndexByte(rest, ':')
+	if secondColon <= 0 {
+		return SearchHit{}, false
+	}
+	lineNo, convErr := strconv.Atoi(rest[:secondColon])
+	if convErr != nil {
+		return SearchHit{}, false
+	}
+	return SearchHit{
+		Path: strings.TrimPrefix(line[:firstColon], "./"),
+		Line: lineNo,
+		Text: strings.TrimSpace(rest[secondColon+1:]),
+	}, true
 }

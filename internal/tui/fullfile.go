@@ -22,6 +22,9 @@ func stitchFullFileDiff(file snapshot.FileChange, fullLines []string) []stitched
 
 	for hunkIdx, h := range file.Hunks {
 		targetNew := h.NewStart
+		if h.NewCount == 0 && h.NewStart > 0 {
+			targetNew = h.NewStart + 1
+		}
 		if targetNew < 1 {
 			targetNew = 1
 		}

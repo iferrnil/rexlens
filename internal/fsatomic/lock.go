@@ -1,6 +1,7 @@
 package fsatomic
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,12 +12,15 @@ import (
 var pathMu sync.Map // map[string]*sync.Mutex
 
 func mutexFor(path string) *sync.Mutex {
-	cleaned := filepath.Clean(path)
-	if v, ok := pathMu.Load(cleaned); ok {
+	key, err := filepath.Abs(path)
+	if err != nil {
+		key = filepath.Clean(path)
+	}
+	if v, ok := pathMu.Load(key); ok {
 		return v.(*sync.Mutex)
 	}
 	mu := &sync.Mutex{}
-	actual, _ := pathMu.LoadOrStore(cleaned, mu)
+	actual, _ := pathMu.LoadOrStore(key, mu)
 	return actual.(*sync.Mutex)
 }
 
@@ -37,7 +41,14 @@ func WithLock(lockPath string, fn func() error) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
 		return fmt.Errorf("acquiring flock on %q: %w", lockPath, err)
 	}
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()

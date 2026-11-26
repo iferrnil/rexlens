@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,5 +88,22 @@ func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 	}
 	if string(agentsData) != origAgents {
 		t.Fatalf("expected AGENTS.md untouched, got %q", string(agentsData))
+	}
+}
+
+func TestHandleRejectsAfterEditAndWritesNoLastEvent(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	err := Handle(context.Background(), Request{
+		Agent:   AgentAgy,
+		Event:   Event("after-edit"),
+		RepoDir: repo,
+	})
+	if err == nil || !strings.Contains(err.Error(), "unsupported hook event") {
+		t.Fatalf("expected unsupported hook event error for after-edit, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, ".git", "rexeditor", "last-event")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no last-event file created, got statErr=%v", statErr)
 	}
 }

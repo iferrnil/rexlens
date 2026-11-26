@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lang/rexeditor/internal/fsatomic"
@@ -87,9 +90,12 @@ type Comment struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
-// Store persists comments in <repo>/.git/rexeditor/comments.json.
+// Store persists comments in <repo>/.git/rexeditor/comments.json or strictly in memory.
 type Store struct {
 	filePath string
+	mu       sync.Mutex
+	memory   bool
+	items    []Comment
 }
 
 // NewStore creates a Store bound to the given repository or worktree directory.
@@ -100,9 +106,34 @@ func NewStore(repoDir string) *Store {
 	}
 }
 
-// resolveGitStateDir locates <git-dir>/rexeditor, handling standard repos,
+// NewMemoryStore creates an in-memory Store that never touches disk.
+func NewMemoryStore(initial ...Comment) *Store {
+	copied := slices.Clone(initial)
+	if copied == nil {
+		copied = []Comment{}
+	}
+	return &Store{
+		memory: true,
+		items:  copied,
+	}
+}
+
+// IsMemory reports whether this Store keeps comments purely in memory.
+func (s *Store) IsMemory() bool {
+	return s != nil && s.memory
+}
+
+// resolveGitStateDir locates <git-dir>/rexeditor, handling GIT_DIR env var, standard repos,
 // Git worktrees (.git file with "gitdir: ..."), and nested subdirectories.
 func resolveGitStateDir(startDir string) string {
+	if gd := strings.TrimSpace(os.Getenv("GIT_DIR")); gd != "" {
+		if !filepath.IsAbs(gd) {
+			if abs, err := filepath.Abs(filepath.Join(startDir, gd)); err == nil {
+				gd = abs
+			}
+		}
+		return filepath.Join(filepath.Clean(gd), "rexeditor")
+	}
 	abs, err := filepath.Abs(startDir)
 	if err != nil {
 		return filepath.Join(startDir, ".git", "rexeditor")
@@ -146,6 +177,16 @@ func (s *Store) Path() string {
 
 // Load reads all stored comments. A missing file returns an empty non-nil slice.
 func (s *Store) Load() ([]Comment, error) {
+	if s.memory {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		out := slices.Clone(s.items)
+		if out == nil {
+			out = []Comment{}
+		}
+		return out, nil
+	}
+
 	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -158,14 +199,23 @@ func (s *Store) Load() ([]Comment, error) {
 	if err := json.Unmarshal(data, &items); err != nil {
 		return nil, fmt.Errorf("parsing comments file %q: %w", s.filePath, err)
 	}
+	if items == nil {
+		items = []Comment{}
+	}
 
 	return items, nil
 }
 
-// Save atomically persists comments to disk under an advisory file lock.
+// Save atomically persists comments to disk under an advisory file lock, or updates memory.
 func (s *Store) Save(items []Comment) error {
 	if items == nil {
 		items = []Comment{}
+	}
+	if s.memory {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.items = slices.Clone(items)
+		return nil
 	}
 
 	lockPath := s.filePath + ".lock"
@@ -193,9 +243,30 @@ func (s *Store) Save(items []Comment) error {
 	})
 }
 
-// Update runs a locked read-modify-write transaction on comments.json to prevent
-// concurrent multi-pane / multi-agent lost updates.
+// Update runs a locked read-modify-write transaction on comments (in memory or on disk)
+// to prevent concurrent multi-pane / multi-agent lost updates.
 func (s *Store) Update(mutate func([]Comment) ([]Comment, bool, error)) error {
+	if s.memory {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur := slices.Clone(s.items)
+		if cur == nil {
+			cur = []Comment{}
+		}
+		updated, changed, err := mutate(cur)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return nil
+		}
+		if updated == nil {
+			updated = []Comment{}
+		}
+		s.items = slices.Clone(updated)
+		return nil
+	}
+
 	lockPath := s.filePath + ".lock"
 	return fsatomic.WithLock(lockPath, func() error {
 		items, err := s.Load()
@@ -241,6 +312,12 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 		return items, false
 	}
 
+	const maxReconcileBytes = 2 * 1024 * 1024
+	root, rootErr := os.OpenRoot(repoDir)
+	if rootErr == nil {
+		defer func() { _ = root.Close() }()
+	}
+
 	fileCache := map[string][]string{}
 	changed := false
 	now := time.Now().UTC()
@@ -253,13 +330,21 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 
 		lines, ok := fileCache[c.Path]
 		if !ok {
-			data, err := os.ReadFile(filepath.Join(repoDir, c.Path))
-			if err != nil {
+			if root == nil || strings.ContainsAny(c.Path, "\x00\r\n") {
 				fileCache[c.Path] = nil
 				lines = nil
 			} else {
-				lines = strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-				fileCache[c.Path] = lines
+				local := filepath.FromSlash(c.Path)
+				if !filepath.IsLocal(local) {
+					fileCache[c.Path] = nil
+					lines = nil
+				} else if data, readErr := readRegularFileRoot(root, local, maxReconcileBytes); readErr != nil {
+					fileCache[c.Path] = nil
+					lines = nil
+				} else {
+					lines = strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+					fileCache[c.Path] = lines
+				}
 			}
 		}
 
@@ -281,26 +366,29 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 	return items, changed
 }
 
-// FormatOptions controls how open review comments are rendered for coding agents.
-type FormatOptions struct {
-	Compact bool // omit code snippets to save prompt tokens
-}
+const maxSnippetLines = 12
 
 // FormatMarkdown formats all open comments into a clean Markdown checklist ready to paste to any coding agent.
 func FormatMarkdown(items []Comment) string {
-	return FormatMarkdownWithOptions(items, FormatOptions{})
+	open := make([]Comment, 0, len(items))
+	for _, c := range items {
+		if c.Status == StatusOpen {
+			open = append(open, c)
+		}
+	}
+	return FormatSelectedMarkdown(open)
 }
 
-// FormatMarkdownWithOptions formats all open comments with configurable detail level.
-func FormatMarkdownWithOptions(items []Comment, opts FormatOptions) string {
+// FormatSelectedMarkdown formats the given slice of comments into a clean Markdown checklist
+// regardless of each comment's status, ready to copy or paste to any coding agent.
+func FormatSelectedMarkdown(items []Comment) string {
+	if len(items) == 0 {
+		return ""
+	}
 	var sb strings.Builder
-	count := 0
 	hasQuestion := false
-	for _, c := range items {
-		if c.Status != StatusOpen {
-			continue
-		}
-		count++
+	for idx, c := range items {
+		count := idx + 1
 		k := NormalizeKind(c.Kind)
 		if k == KindQuestion {
 			hasQuestion = true
@@ -319,20 +407,70 @@ func FormatMarkdownWithOptions(items []Comment, opts FormatOptions) string {
 			fmt.Fprintf(&sb, "%d. [%s] `%s`: %s\n", count, k, loc, c.Body)
 		}
 
-		if !opts.Compact && strings.TrimSpace(c.Snippet) != "" {
-			sb.WriteString("   ```\n")
-			for _, line := range strings.Split(c.Snippet, "\n") {
+		if strings.TrimSpace(c.Snippet) != "" {
+			lines := strings.Split(c.Snippet, "\n")
+			fence := safeCommentFence(c.Snippet)
+			sb.WriteString("   " + fence + "\n")
+			limit := len(lines)
+			if limit > maxSnippetLines {
+				limit = maxSnippetLines
+			}
+			for _, line := range lines[:limit] {
 				sb.WriteString("   " + line + "\n")
 			}
-			sb.WriteString("   ```\n")
+			if len(lines) > maxSnippetLines {
+				fmt.Fprintf(&sb, "   ... (+%d more lines)\n", len(lines)-maxSnippetLines)
+			}
+			sb.WriteString("   " + fence + "\n")
 		}
-	}
-	if count == 0 {
-		return ""
 	}
 	header := "Please address these review comments:\n\n"
 	if hasQuestion {
 		header = "Please address these review comments (for [question] items, answer/explain without modifying code unless requested):\n\n"
 	}
 	return header + sb.String()
+}
+
+func readRegularFileRoot(root *os.Root, local string, maxBytes int64) ([]byte, error) {
+	f, err := root.Open(local)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, errors.New("not a regular file within size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("file exceeds size limit")
+	}
+	return data, nil
+}
+
+func safeCommentFence(body string) string {
+	longest := 0
+	run := 0
+	for i := 0; i < len(body); i++ {
+		if body[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	n := longest + 1
+	if n < 3 {
+		n = 3
+	}
+	return strings.Repeat("`", n)
 }
