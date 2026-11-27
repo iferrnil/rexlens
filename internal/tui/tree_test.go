@@ -22,7 +22,7 @@ func TestBuildTreeRowsDefaultExpansionAndOverrides(t *testing.T) {
 	}
 
 	// Default full-tree mode: unchanged dirs start collapsed, changed dirs auto-expand.
-	rows := buildTreeRows(files, allFiles, true, map[string]bool{}, "")
+	rows := buildTreeRowsFiltered(files, allFiles, true, map[string]bool{}, "", nil)
 	if len(rows) != 6 {
 		t.Fatalf("expected 6 rows (collapsed cmd/app + expanded internal/snapshot + 3 files + README.md), got %d: %+v", len(rows), rows)
 	}
@@ -38,13 +38,13 @@ func TestBuildTreeRowsDefaultExpansionAndOverrides(t *testing.T) {
 		"cmd/app":           true,
 		"internal/snapshot": false,
 	}
-	rows = buildTreeRows(files, allFiles, true, overrides, "")
+	rows = buildTreeRowsFiltered(files, allFiles, true, overrides, "", nil)
 	if len(rows) != 4 {
 		t.Fatalf("expected 4 rows with explicit overrides, got %d: %+v", len(rows), rows)
 	}
 
 	// Filter query forces expansion of matching ancestors regardless of collapsed state.
-	rows = buildTreeRows(files, allFiles, true, overrides, "rev")
+	rows = buildTreeRowsFiltered(files, allFiles, true, overrides, "rev", nil)
 	if len(rows) != 2 || rows[1].label != "revert.go" {
 		t.Fatalf("expected filtered dir + revert.go, got %+v", rows)
 	}
@@ -71,7 +71,7 @@ func TestBuildTurnAndCommitTreeRows(t *testing.T) {
 		{Hash: "aaaa111", ShortHash: "aaaa111", Subject: "feat: latest"},
 		{Hash: "bbbb222", ShortHash: "bbbb222", Subject: "chore: older"},
 	}
-	commitRows := buildCommitTreeRows(commits, 0, files, map[int]bool{}, "")
+	commitRows := buildCommitTreeRows(commits, 0, files, map[string]bool{}, "")
 	if len(commitRows) != 3 || commitRows[0].groupKind != "commit" || commitRows[0].prefix != "aaaa111" || commitRows[1].path != "internal/tui/model.go" {
 		t.Fatalf("unexpected commit tree rows: %+v", commitRows)
 	}

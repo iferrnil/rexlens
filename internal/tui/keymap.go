@@ -123,6 +123,8 @@ const (
 	actToggleFullContext
 	actToggleWrap
 	actToggleAllFiles
+	actToggleHideReviewed
+	actCycleTreeSort
 	actToggleSidebar
 	actFlipSidebar
 	actReload
@@ -198,10 +200,12 @@ var actionSpecs = []actionSpec{
 	{actPrevFile, "prevFile", ctxMain, []string{"["}},
 	{actNextFile, "nextFile", ctxMain, []string{"]"}},
 	{actSwitchPane, "switchPane", ctxMain, []string{"tab"}},
-	{actToggleSplit, "toggleSplit", ctxMain, []string{"s"}},
+	{actToggleSplit, "toggleSplit", ctxMain, []string{"s", "|"}},
 	{actToggleFullContext, "toggleFullContext", ctxMain, []string{"f"}},
 	{actToggleWrap, "toggleWrap", ctxMain, []string{"w"}},
 	{actToggleAllFiles, "toggleAllFiles", ctxMain, []string{"a"}},
+	{actToggleHideReviewed, "toggleHideReviewed", ctxMain, []string{"H"}},
+	{actCycleTreeSort, "cycleTreeSort", ctxMain, []string{"O"}},
 	{actToggleSidebar, "toggleSidebar", ctxMain, []string{"b", "ctrl+b"}},
 	{actFlipSidebar, "flipSidebar", ctxMain, []string{"B"}},
 	{actReload, "reload", ctxMain, []string{"r"}},
@@ -227,8 +231,8 @@ var actionSpecs = []actionSpec{
 	{actCommentsSend, "commentsSend", ctxComments, []string{"s"}},
 	{actCommentsSendOne, "commentsSendOne", ctxComments, []string{"S"}},
 	{actCommentsSelect, "commentsSelect", ctxComments, []string{"space"}},
-	{actCommentsFilter, "commentsFilter", ctxComments, []string{"f"}},
-	{actCommentsCycleKind, "commentsCycleKind", ctxComments, []string{"tab"}},
+	{actCommentsFilter, "commentsFilter", ctxComments, []string{"f", "tab"}},
+	{actCommentsCycleKind, "commentsCycleKind", ctxComments, []string{"K"}},
 	{actCommentsAddGeneral, "commentsAddGeneral", ctxComments, []string{"a"}},
 	{actCommentsEdit, "commentsEdit", ctxComments, []string{"e"}},
 	{actCommentsToggleStatus, "commentsToggleStatus", ctxComments, []string{"t"}},

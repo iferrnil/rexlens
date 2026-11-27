@@ -45,6 +45,7 @@ const (
 
 type fileTokenCache struct {
 	path        string
+	cacheKey    string
 	firstLine   string
 	lineCount   int
 	contentHash uint64
@@ -126,37 +127,37 @@ func matchShebangLexer(firstLine string) chroma.Lexer {
 	return lexers.Get(lang)
 }
 
-func matchLexerByPathOnly(path string) chroma.Lexer {
+func specialLangForFilename(path string) (fenceLang, lexerName string, ok bool) {
 	baseLower := strings.ToLower(filepath.Base(path))
 	switch {
 	case baseLower == "dockerfile" || strings.HasPrefix(baseLower, "dockerfile.") || strings.HasSuffix(baseLower, ".dockerfile"):
-		if lex := lexers.Get("docker"); lex != nil {
-			return lex
-		}
+		return "dockerfile", "docker", true
 	case baseLower == "makefile" || baseLower == "gnumakefile" || strings.HasPrefix(baseLower, "makefile.") || strings.HasSuffix(baseLower, ".mk"):
-		if lex := lexers.Get("makefile"); lex != nil {
-			return lex
-		}
+		return "makefile", "makefile", true
 	case baseLower == ".env" || strings.HasPrefix(baseLower, ".env."):
-		if lex := lexers.Get("dotenv"); lex != nil {
-			return lex
-		}
-		if lex := lexers.Get("bash"); lex != nil {
-			return lex
-		}
+		return "dotenv", "dotenv", true
 	case baseLower == "jenkinsfile" || strings.HasPrefix(baseLower, "jenkinsfile."):
-		if lex := lexers.Get("groovy"); lex != nil {
-			return lex
-		}
+		return "groovy", "groovy", true
 	case baseLower == ".zshrc" || baseLower == ".zprofile" || baseLower == ".zshenv" ||
 		baseLower == ".bashrc" || baseLower == ".bash_profile" || baseLower == ".profile":
-		if lex := lexers.Get("bash"); lex != nil {
-			return lex
-		}
+		return "bash", "bash", true
 	case baseLower == "podfile" || baseLower == "fastfile" || baseLower == "gemfile" ||
 		baseLower == "rakefile" || baseLower == "vagrantfile" || baseLower == "brewfile":
-		if lex := lexers.Get("ruby"); lex != nil {
+		return "ruby", "ruby", true
+	default:
+		return "", "", false
+	}
+}
+
+func matchLexerByPathOnly(path string) chroma.Lexer {
+	if _, lexerName, ok := specialLangForFilename(path); ok {
+		if lex := lexers.Get(lexerName); lex != nil {
 			return lex
+		}
+		if lexerName == "dotenv" {
+			if lex := lexers.Get("bash"); lex != nil {
+				return lex
+			}
 		}
 	}
 
@@ -171,17 +172,23 @@ func matchLexerByPath(path, firstLine string) chroma.Lexer {
 }
 
 func (h *syntaxHighlighter) lexerFor(path, firstLine string) chroma.Lexer {
-	if lex := matchLexerByPathOnly(path); lex != nil {
-		key := "base:" + strings.ToLower(filepath.Base(path))
-		if cached, ok := h.lexerCache[key]; ok {
+	baseKey := "base:" + strings.ToLower(filepath.Base(path))
+	if cached, ok := h.lexerCache[baseKey]; ok {
+		if cached != nil {
 			return cached
 		}
-		lex = chroma.Coalesce(lex)
+	} else {
+		lex := matchLexerByPathOnly(path)
+		if lex != nil {
+			lex = chroma.Coalesce(lex)
+		}
 		if len(h.lexerCache) >= 512 {
 			clear(h.lexerCache)
 		}
-		h.lexerCache[key] = lex
-		return lex
+		h.lexerCache[baseKey] = lex
+		if lex != nil {
+			return lex
+		}
 	}
 
 	trimmedFirst := strings.TrimSpace(firstLine)
@@ -230,8 +237,14 @@ func (h *syntaxHighlighter) cachedFirstLine(path string) string {
 	return h.fileTokens.firstLine
 }
 
-func (h *syntaxHighlighter) prepareFileTokens(path string, rawLines []string) {
+func (h *syntaxHighlighter) prepareFileTokensWithKey(path, cacheKey string, rawLines []string) {
 	if h == nil || path == "" || len(rawLines) == 0 {
+		return
+	}
+	if cacheKey != "" && h.fileTokens != nil &&
+		h.fileTokens.path == path &&
+		h.fileTokens.cacheKey == cacheKey &&
+		h.fileTokens.lineCount == len(rawLines) {
 		return
 	}
 	firstLine := rawLines[0]
@@ -240,11 +253,13 @@ func (h *syntaxHighlighter) prepareFileTokens(path string, rawLines []string) {
 		h.fileTokens.path == path &&
 		h.fileTokens.lineCount == len(rawLines) &&
 		h.fileTokens.contentHash == contentHash {
+		h.fileTokens.cacheKey = cacheKey
 		return
 	}
 
 	cache := &fileTokenCache{
 		path:        path,
+		cacheKey:    cacheKey,
 		firstLine:   firstLine,
 		lineCount:   len(rawLines),
 		contentHash: contentHash,

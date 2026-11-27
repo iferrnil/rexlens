@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,15 +47,10 @@ func (m Model) rowLineForAction(r renderedRow) *snapshot.DiffLine {
 	return r.line
 }
 
-func (m Model) startComment() (tea.Model, tea.Cmd) {
-	if len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
-		return m, nil
-	}
-
+func (m Model) selectedDiffLines() []*snapshot.DiffLine {
 	lo, hi := m.selectedRowBounds()
 	selected := make([]*snapshot.DiffLine, 0, hi-lo+1)
 	var prevLine *snapshot.DiffLine
-
 	for i := lo; i <= hi && i < len(m.rows); i++ {
 		l := m.rowLineForAction(m.rows[i])
 		if l == nil || l == prevLine {
@@ -63,26 +59,46 @@ func (m Model) startComment() (tea.Model, tea.Cmd) {
 		prevLine = l
 		selected = append(selected, l)
 	}
+	return selected
+}
+
+func (m Model) startComment() (tea.Model, tea.Cmd) {
+	if len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
+		return m, nil
+	}
+
+	selected := m.selectedDiffLines()
 
 	if len(selected) == 0 {
 		m.statusMsg = "Move cursor to a code line to add a comment"
 		return m, nil
 	}
 
-	lc := *selected[0]
-	firstLine := &lc
+	hasNonDel := false
+	for _, l := range selected {
+		if l.Kind != snapshot.LineDel {
+			hasNonDel = true
+			break
+		}
+	}
+	useOldSide := !hasNonDel
+
+	var firstRaw *snapshot.DiffLine
 	lastLineNo := 0
 	snippetLines := make([]string, 0, len(selected))
 	for _, l := range selected {
-		if firstLine.Kind == snapshot.LineDel {
+		if useOldSide {
 			if l.Kind == snapshot.LineAdd {
 				continue
 			}
 		} else if l.Kind == snapshot.LineDel {
 			continue
 		}
+		if firstRaw == nil {
+			firstRaw = l
+		}
 		ln := l.NewLine
-		if firstLine.Kind == snapshot.LineDel {
+		if useOldSide {
 			ln = l.OldLine
 		}
 		if ln > lastLineNo {
@@ -90,9 +106,15 @@ func (m Model) startComment() (tea.Model, tea.Cmd) {
 		}
 		snippetLines = append(snippetLines, l.Text)
 	}
+	if firstRaw == nil {
+		m.statusMsg = "Move cursor to a code line to add a comment"
+		return m, nil
+	}
 
+	lc := *firstRaw
+	firstLine := &lc
 	startNo := firstLine.NewLine
-	if firstLine.Kind == snapshot.LineDel {
+	if useOldSide {
 		startNo = firstLine.OldLine
 	}
 	if lastLineNo < startNo {
@@ -196,20 +218,13 @@ func (m Model) extractSelectedCode() (string, int) {
 	if len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
 		return "", 0
 	}
-	lo, hi := m.selectedRowBounds()
-	selected := make([]*snapshot.DiffLine, 0, hi-lo+1)
-	var prevLine *snapshot.DiffLine
+	selected := m.selectedDiffLines()
 	hasNonDel := false
-	for i := lo; i <= hi && i < len(m.rows); i++ {
-		l := m.rowLineForAction(m.rows[i])
-		if l == nil || l == prevLine {
-			continue
-		}
-		prevLine = l
+	for _, l := range selected {
 		if l.Kind != snapshot.LineDel {
 			hasNonDel = true
+			break
 		}
-		selected = append(selected, l)
 	}
 	lines := make([]string, 0, len(selected))
 	skipDel := hasNonDel && (!m.isSplitActive() || !m.splitSelectLeft)
@@ -302,27 +317,11 @@ func (m Model) sendOpenCommentsToPane() (tea.Model, tea.Cmd) {
 }
 
 func codeFenceLangForFile(path, firstLine string) string {
-	baseLower := strings.ToLower(filepath.Base(path))
-	switch {
-	case baseLower == "dockerfile" || strings.HasPrefix(baseLower, "dockerfile.") || strings.HasSuffix(baseLower, ".dockerfile"):
-		return "dockerfile"
-	case baseLower == "makefile" || baseLower == "gnumakefile" || strings.HasPrefix(baseLower, "makefile.") || strings.HasSuffix(baseLower, ".mk"):
-		return "makefile"
-	case baseLower == ".env" || strings.HasPrefix(baseLower, ".env."):
-		return "dotenv"
-	case baseLower == "jenkinsfile" || strings.HasPrefix(baseLower, "jenkinsfile."):
-		return "groovy"
-	case baseLower == ".zshrc" || baseLower == ".zprofile" || baseLower == ".zshenv" ||
-		baseLower == ".bashrc" || baseLower == ".bash_profile" || baseLower == ".profile":
-		return "bash"
-	case baseLower == "podfile" || baseLower == "fastfile" || baseLower == "gemfile" ||
-		baseLower == "rakefile" || baseLower == "vagrantfile" || baseLower == "brewfile":
-		return "ruby"
+	if fenceLang, _, ok := specialLangForFilename(path); ok {
+		return fenceLang
 	}
 
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".go":
-		return "go"
 	case ".ts":
 		return "ts"
 	case ".tsx":
@@ -335,24 +334,10 @@ func codeFenceLangForFile(path, firstLine string) string {
 		return "python"
 	case ".rs":
 		return "rust"
-	case ".java":
-		return "java"
-	case ".kt", ".kts":
-		return "kotlin"
-	case ".swift":
-		return "swift"
-	case ".c", ".h":
-		return "c"
 	case ".cc", ".cpp", ".cxx", ".hpp", ".hh":
 		return "cpp"
 	case ".cs":
 		return "csharp"
-	case ".rb":
-		return "ruby"
-	case ".php":
-		return "php"
-	case ".lua":
-		return "lua"
 	case ".sh", ".zsh", ".bash":
 		return "bash"
 	case ".json", ".jsonc":
@@ -361,38 +346,10 @@ func codeFenceLangForFile(path, firstLine string) string {
 		return "yaml"
 	case ".md", ".markdown":
 		return "markdown"
-	case ".sql":
-		return "sql"
-	case ".css":
-		return "css"
-	case ".scss":
-		return "scss"
-	case ".less":
-		return "less"
-	case ".html", ".htm":
-		return "html"
-	case ".xml":
-		return "xml"
-	case ".vue":
-		return "vue"
-	case ".svelte":
-		return "svelte"
-	case ".toml":
-		return "toml"
 	case ".proto":
 		return "protobuf"
-	case ".graphql", ".gql":
-		return "graphql"
 	case ".tf", ".hcl":
 		return "hcl"
-	case ".dart":
-		return "dart"
-	case ".zig":
-		return "zig"
-	case ".ex", ".exs":
-		return "elixir"
-	case ".scala":
-		return "scala"
 	}
 
 	if lex := matchLexerByPath(path, firstLine); lex != nil {
@@ -407,21 +364,13 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 	if len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
 		return "", 0
 	}
-	lo, hi := m.selectedRowBounds()
-	selected := make([]*snapshot.DiffLine, 0, hi-lo+1)
-	var prevLine *snapshot.DiffLine
+	selected := m.selectedDiffLines()
 	minNew, maxNew := 0, 0
 	minOld, maxOld := 0, 0
 	allDeleted := true
 	hasDel, hasAdd := false, false
 
-	for i := lo; i <= hi && i < len(m.rows); i++ {
-		l := m.rowLineForAction(m.rows[i])
-		if l == nil || l == prevLine {
-			continue
-		}
-		prevLine = l
-		selected = append(selected, l)
+	for _, l := range selected {
 		switch l.Kind {
 		case snapshot.LineDel:
 			hasDel = true
@@ -607,14 +556,20 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 			return actionDoneMsg{err: err, fromSend: true}
 		}
 
-		minimized := minimizeSelfAndFocusSource(ctx, sessionID, blockID)
+		minimized, focused := minimizeSelfAndFocusSource(ctx, sessionID, blockID)
+		if progStatus && progState == "working" {
+			paneDesc := "source pane"
+			if progApp != "" {
+				paneDesc = progApp + " pane"
+			}
+			return actionDoneMsg{
+				status:      fmt.Sprintf("Pasted %s into busy %s (working) — wait or press Enter (kept open)", req.itemDesc, paneDesc),
+				fromSend:    true,
+				keepOverlay: true,
+			}
+		}
 		status := fmt.Sprintf("Pasted %s into source pane — press Cmd+Shift+F & Enter", req.itemDesc)
-		switch {
-		case progStatus && progState == "working" && progApp != "":
-			status = fmt.Sprintf("Pasted %s into busy %s pane (working) — wait or press Enter", req.itemDesc, progApp)
-		case progStatus && progState == "working":
-			status = fmt.Sprintf("Pasted %s into busy source pane (working) — wait or press Enter", req.itemDesc)
-		case minimized:
+		if minimized || focused {
 			status = fmt.Sprintf("Pasted %s into source pane — press Enter to send", req.itemDesc)
 		}
 		if req.afterPaste != nil {
@@ -966,22 +921,33 @@ func (m Model) pruneCompletedCommentsCmd() tea.Cmd {
 	}
 }
 
-func (m Model) revertCurrentHunk() (tea.Model, tea.Cmd) {
+func (m *Model) validateRevertAllowed() bool {
 	if m.reviewFile != "" {
 		m.statusMsg = "Revert is unavailable in single-file review mode"
-		return m, nil
+		return false
+	}
+	if m.isStaticDiffMode() {
+		m.statusMsg = "Revert is unavailable in static diff/stdin view"
+		return false
 	}
 	changesKey := m.keymap.Primary(actScopeChanges)
 	if m.scope == snapshot.ScopeCommit {
 		m.statusMsg = fmt.Sprintf("Commits view is read-only — switch to %s:Changes to revert", changesKey)
-		return m, nil
+		return false
 	}
 	if m.scope == snapshot.ScopeBranch {
 		m.statusMsg = fmt.Sprintf("Branch diff is read-only — switch to %s:Changes to revert", changesKey)
-		return m, nil
+		return false
 	}
 	if !m.canRevert() {
 		m.statusMsg = fmt.Sprintf("Historical turn is read-only — switch to %s:Changes to revert", changesKey)
+		return false
+	}
+	return true
+}
+
+func (m Model) revertCurrentHunk() (tea.Model, tea.Cmd) {
+	if !m.validateRevertAllowed() {
 		return m, nil
 	}
 	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) || len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
@@ -993,6 +959,13 @@ func (m Model) revertCurrentHunk() (tea.Model, tea.Cmd) {
 		m.statusMsg = "Move cursor inside a hunk to revert it"
 		return m, nil
 	}
+	confirmKey := fmt.Sprintf("%s#%d", file.Path, hunkIdx)
+	if m.revertConfirmHunk != confirmKey {
+		m.revertConfirmHunk = confirmKey
+		m.statusMsg = fmt.Sprintf("Press %s again to revert hunk #%d of %s, Esc to cancel", m.keymap.Primary(actRevertHunk), hunkIdx+1, filepath.Base(file.Path))
+		return m, nil
+	}
+	m.revertConfirmHunk = ""
 	repoDir := m.repoDir
 
 	return m, func() tea.Msg {
@@ -1009,21 +982,7 @@ func (m Model) revertCurrentHunk() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
-	if m.reviewFile != "" {
-		m.statusMsg = "Revert is unavailable in single-file review mode"
-		return m, nil
-	}
-	changesKey := m.keymap.Primary(actScopeChanges)
-	if m.scope == snapshot.ScopeCommit {
-		m.statusMsg = fmt.Sprintf("Commits view is read-only — switch to %s:Changes to revert", changesKey)
-		return m, nil
-	}
-	if m.scope == snapshot.ScopeBranch {
-		m.statusMsg = fmt.Sprintf("Branch diff is read-only — switch to %s:Changes to revert", changesKey)
-		return m, nil
-	}
-	if !m.canRevert() {
-		m.statusMsg = fmt.Sprintf("Historical turn is read-only — switch to %s:Changes to revert", changesKey)
+	if !m.validateRevertAllowed() {
 		return m, nil
 	}
 	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
@@ -1298,43 +1257,80 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 
 	f := m.summary.Files[idx]
 	digest := m.fileDigestFor(f.Path)
-	if m.reviewedFiles == nil {
-		m.reviewedFiles = map[string]string{}
-	}
+	m.reviewedFiles = m.ensureScopeReviewedMap(m.scope)
+	saveEligible := m.reviewFile == "" && (m.commentStore == nil || !m.commentStore.IsMemory())
 
 	if m.reviewedFiles[f.Path] == digest {
 		delete(m.reviewedFiles, f.Path)
 		m.recomputeDerivedCaches()
+		if m.hideReviewed {
+			m.rebuildTree()
+			m.syncTreeCursorToSelected()
+		}
 		m.statusMsg = fmt.Sprintf("Unmarked %s reviewed (%d/%d)", filepath.Base(f.Path), m.reviewedCount(), len(m.summary.Files))
+		if saveEligible {
+			return m, saveReviewedEntryCmd(m.repoDir, m.scope, f.Path, digest, false)
+		}
 		return m, nil
 	}
 
 	m.reviewedFiles[f.Path] = digest
 	m.recomputeDerivedCaches()
+	var saveCmd tea.Cmd
+	if saveEligible {
+		saveCmd = saveReviewedEntryCmd(m.repoDir, m.scope, f.Path, digest, true)
+	}
 	total := len(m.summary.Files)
 	done := m.reviewedCount()
 	if done == total {
+		if m.hideReviewed {
+			m.rebuildTree()
+		}
 		m.statusMsg = fmt.Sprintf("All %d changed file(s) reviewed ✓", total)
-		return m, nil
+		return m, saveCmd
 	}
 
-	// Auto-advance to the next unreviewed changed file.
+	// Auto-advance to the next unreviewed changed file in visible sidebar order.
+	m.pushJumpPoint()
 	var cmd tea.Cmd
-	for offset := 1; offset < total; offset++ {
-		nextIdx := (idx + offset) % total
-		candidate := m.summary.Files[nextIdx]
-		if !m.isFileReviewed(candidate.Path) {
-			m.selectedIdx = nextIdx
-			m.selectedPath = candidate.Path
-			m.diffScroll = 0
-			m.cursorRow = 0
-			m.syncTreeCursorToSelected()
-			m.rebuildDiffRows()
-			m.jumpToFirstChange()
-			cmd = m.ensureActiveFilePreviewCmd()
-			break
+	order := m.visibleChangedFileIndices()
+	pos := slices.Index(order, idx)
+	if pos >= 0 && len(order) > 1 {
+		for offset := 1; offset < len(order); offset++ {
+			nextIdx := order[(pos+offset)%len(order)]
+			candidate := m.summary.Files[nextIdx]
+			if !m.isFileReviewed(candidate.Path) {
+				cmd = m.selectChangedFile(nextIdx, candidate.Path)
+				if m.hideReviewed {
+					m.rebuildTree()
+				}
+				m.syncTreeCursorToSelected()
+				break
+			}
+		}
+	} else {
+		for offset := 1; offset < total; offset++ {
+			nextIdx := (idx + offset) % total
+			candidate := m.summary.Files[nextIdx]
+			if !m.isFileReviewed(candidate.Path) {
+				cmd = m.selectChangedFile(nextIdx, candidate.Path)
+				if m.hideReviewed {
+					m.rebuildTree()
+				}
+				m.syncTreeCursorToSelected()
+				break
+			}
 		}
 	}
+	if cmd == nil && m.hideReviewed {
+		m.rebuildTree()
+	}
 	m.statusMsg = fmt.Sprintf("Marked %s reviewed (%d/%d)", filepath.Base(f.Path), done, total)
+	if saveCmd != nil && cmd != nil {
+		return m, tea.Batch(cmd, saveCmd)
+	}
+	if saveCmd != nil {
+		return m, saveCmd
+	}
 	return m, cmd
 }

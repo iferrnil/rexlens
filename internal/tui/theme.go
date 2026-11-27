@@ -252,18 +252,6 @@ func LoadUserConfig() UserConfig {
 	return cfg
 }
 
-// LoadUserThemeConfig reads optional diff theme settings from
-// $XDG_CONFIG_HOME/rexlens/config.json or ~/.config/rexlens/config.json.
-// Never creates or modifies files; missing or invalid configs return zero ThemeConfig.
-func LoadUserThemeConfig() ThemeConfig {
-	return LoadUserConfig().Theme()
-}
-
-func loadThemeConfigFromPath(path string) ThemeConfig {
-	cfg, _ := loadUserConfigFile(path)
-	return cfg.Theme()
-}
-
 func loadUserConfigFile(path string) (UserConfig, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) == 0 {
@@ -427,10 +415,6 @@ var presetSidebarPalettes = map[string][2]sidebarPaletteSpec{
 			treeGuide: "#3b4252", treeDirFg: "#eceff4",
 		},
 	},
-}
-
-func newTheme(isDark bool) Theme {
-	return newThemeWithConfig(isDark, ThemeConfig{})
 }
 
 func newThemeWithConfig(isDark bool, cfg ThemeConfig) Theme {

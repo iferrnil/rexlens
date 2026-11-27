@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -224,24 +225,30 @@ func TestViewNativeCursorAcrossInputModes(t *testing.T) {
 	m.focused = true
 	m.searchMode = false
 
-	// 2. Command Palette (border 1,1 + header 2 -> Y=4; prompt " > " -> X=4+len).
+	// 2. Command Palette (centered modal rect + border 1,1 + header 2; prompt " > " -> X=rect.x+4+len).
 	m.paletteMode = true
 	m.paletteQuery = "sp"
 	m.paletteCursorPos = 2
+	palRect := m.modalBoxRect(modalPalette, m.contentHeight())
 	vPal := m.View()
-	if vPal.Cursor == nil || vPal.Cursor.Shape != tea.CursorBar || vPal.Cursor.X != 6 || vPal.Cursor.Y != 4 {
-		t.Fatalf("unexpected palette cursor: %+v", vPal.Cursor)
+	wantPalX := palRect.x + 1 + 3 + 2
+	wantPalY := m.overlayHeaderLines() + palRect.y + 1 + 1
+	if vPal.Cursor == nil || vPal.Cursor.Shape != tea.CursorBar || vPal.Cursor.X != wantPalX || vPal.Cursor.Y != wantPalY {
+		t.Fatalf("unexpected palette cursor: got %+v want (%d,%d)", vPal.Cursor, wantPalX, wantPalY)
 	}
 	m.paletteMode = false
 
-	// 3. Repo Search: cursor shows while input focused and hides when navigating results list.
+	// 3. Repo Search: cursor shows inside floating modal while input focused and hides when navigating results list.
 	m.grepMode = true
 	m.grepInputFocused = true
 	m.grepQuery = "fn"
 	m.grepCursorPos = 2
+	grepRect := m.modalBoxRect(modalGrep, m.contentHeight())
+	wantGrepX := grepRect.x + 1 + ansi.StringWidth(" Query > ") + 2
+	wantGrepY := m.overlayHeaderLines() + grepRect.y + 1 + 1
 	vGrepIn := m.View()
-	if vGrepIn.Cursor == nil || vGrepIn.Cursor.X != 1+ansi.StringWidth(" Query > ")+2 || vGrepIn.Cursor.Y != 4 {
-		t.Fatalf("unexpected grep input cursor: %+v", vGrepIn.Cursor)
+	if vGrepIn.Cursor == nil || vGrepIn.Cursor.X != wantGrepX || vGrepIn.Cursor.Y != wantGrepY {
+		t.Fatalf("unexpected grep input cursor: got %+v want (%d,%d)", vGrepIn.Cursor, wantGrepX, wantGrepY)
 	}
 	m.grepInputFocused = false
 	if vGrepList := m.View(); vGrepList.Cursor != nil {
@@ -282,5 +289,170 @@ func TestCopyAsyncCmdUsesNativeOSC52AndFallback(t *testing.T) {
 	}
 	if !hasClipboardMsg || !hasDoneSuccess {
 		t.Fatalf("expected OSC 52 setClipboardMsg=%v and fallback success=%v", hasClipboardMsg, hasDoneSuccess)
+	}
+}
+
+func TestLoadSourcePaneRejectsDeadCrossSessionAndSkipsRexlensPeer(t *testing.T) {
+	repo := t.TempDir()
+	stateDir := filepath.Join(repo, ".git", "rexlens")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(sourcePaneInfo{SessionID: "dead-sess", BlockID: "dead-blk"})
+	if err := os.WriteFile(filepath.Join(stateDir, "source-pane.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	rexScript := `#!/bin/sh
+cmd="$1"
+shift
+if [ "$cmd" = "api" ]; then
+  sess=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-s" ]; then
+      sess="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  if [ "$sess" = "dead-sess" ]; then
+    exit 1
+  fi
+  printf '{"active_window_id":"w1","windows":[{"window_id":"w1","focused_block_id":"blk-other-lens","layers":[{"kind":"tiled","blocks":[{"block_id":"blk-other-lens","label":"rexlens · other"},{"block_id":"blk-self","label":"rexlens · repo"},{"block_id":"blk-agent","label":"claude"}]}]}]}\n'
+fi
+`
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_SESSION", "live-sess")
+	t.Setenv("REX_BLOCK", "blk-self")
+
+	gotSess, gotBlk := loadSourcePane(t.Context(), repo, "", "")
+	if gotSess != "live-sess" || gotBlk != "blk-agent" {
+		t.Fatalf("expected dead cross-session rejected and rexlens peers skipped, got (%q, %q)", gotSess, gotBlk)
+	}
+}
+
+func TestParseIdleShellNameAvoidsArgPathFalsePositive(t *testing.T) {
+	t.Parallel()
+
+	if name, idle := parseIdleShellName([]byte(`{"foreground":{"command":"/opt/homebrew/bin/node /Users/me/zsh"}}`)); idle {
+		t.Fatalf("expected node with /zsh arg NOT to be treated as idle shell, got name=%q", name)
+	}
+	if name, idle := parseIdleShellName([]byte(`{"foreground":{"command":"/bin/zsh --login"}}`)); !idle || name != "zsh" {
+		t.Fatalf("expected /bin/zsh --login to be detected as idle zsh, got name=%q idle=%v", name, idle)
+	}
+}
+
+func TestDeliverTextToSourcePaneSplitFocusAndBusyAgent(t *testing.T) {
+	binDir := t.TempDir()
+	stateFlag := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(stateFlag, []byte("idle"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rexScript := `#!/bin/sh
+cmd="$1"
+shift
+if [ "$cmd" = "api" ]; then
+  printf '{"windows":[{"window_id":"w1","layers":[{"kind":"tiled","layer_id":"l1","blocks":[{"block_id":"blk-self"},{"block_id":"blk-agent"}]}]}]}\n'
+  exit 0
+fi
+if [ "$cmd" = "block" ]; then
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      process)
+        printf '{"foreground":{"command":"/opt/homebrew/bin/claude"}}\n'
+        exit 0
+        ;;
+      modes)
+        printf '{"modes":[{"number":2004,"ansi":false,"set":true}]}\n'
+        exit 0
+        ;;
+      program_status)
+        st=$(cat "` + stateFlag + `")
+        if [ "$st" = "working" ]; then
+          printf '{"records":[{"app":"claude","state":"working"}]}\n'
+        else
+          printf '{"records":[{"app":"claude","state":"waiting"}]}\n'
+        fi
+        exit 0
+        ;;
+      send-text)
+        exit 0
+        ;;
+    esac
+    shift
+  done
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_SESSION", "s1")
+	t.Setenv("REX_BLOCK", "blk-self")
+
+	calledAfterPaste := false
+	req := pasteDeliveryRequest{
+		repoDir:         t.TempDir(),
+		fallbackSession: "s1",
+		fallbackBlock:   "blk-agent",
+		text:            "review note",
+		itemDesc:        "1 open comment(s)",
+		afterPaste: func(status string) tea.Msg {
+			calledAfterPaste = true
+			return actionDoneMsg{status: status, reload: true, fromSend: true}
+		},
+	}
+
+	// Docked split mode (minimized=false, focused=true): status must NOT tell user to press Cmd+Shift+F.
+	msg := deliverTextToSourcePane(t.Context(), req)
+	done, ok := msg.(actionDoneMsg)
+	if !ok || !calledAfterPaste || !strings.Contains(done.status, "press Enter to send") || strings.Contains(done.status, "Cmd+Shift+F") {
+		t.Fatalf("unexpected split-mode status: %+v (calledAfterPaste=%v)", msg, calledAfterPaste)
+	}
+
+	// Busy working agent: keepOverlay=true and afterPaste skipped so comments stay [open].
+	if err := os.WriteFile(stateFlag, []byte("working"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calledAfterPaste = false
+	msg = deliverTextToSourcePane(t.Context(), req)
+	done, ok = msg.(actionDoneMsg)
+	if !ok || !done.keepOverlay || calledAfterPaste || !strings.Contains(done.status, "kept open") {
+		t.Fatalf("expected busy agent to set keepOverlay and skip afterPaste, got %+v (calledAfterPaste=%v)", msg, calledAfterPaste)
+	}
+}
+
+func TestLoadSourcePaneClosedFallbackSelectsLivePeer(t *testing.T) {
+	binDir := t.TempDir()
+	viewPayload, err := json.Marshal(map[string]any{
+		"windows": []any{map[string]any{
+			"layers": []any{map[string]any{
+				"kind": "tiled",
+				"blocks": []any{
+					map[string]any{"block_id": "self-blk"},
+					map[string]any{"block_id": "live-peer"},
+				},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rexScript := "#!/bin/sh\nprintf '%s\\n' '" + string(viewPayload) + "'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_SESSION", "sess-1")
+	t.Setenv("REX_BLOCK", "self-blk")
+	gotSess, gotBlk := loadSourcePane(t.Context(), t.TempDir(), "sess-1", "closed-fallback-blk")
+	if gotSess != "sess-1" || gotBlk != "live-peer" {
+		t.Fatalf("expected closed fallbackBlock to resolve live peer, got sess=%q blk=%q", gotSess, gotBlk)
 	}
 }

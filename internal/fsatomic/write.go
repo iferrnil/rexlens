@@ -5,8 +5,10 @@ package fsatomic
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -111,4 +113,55 @@ func syncDir(dir string) {
 	}
 	defer func() { _ = d.Close() }()
 	_ = d.Sync()
+}
+
+// WriteJSON ensures parent directory exists, marshals v with 2-space indentation
+// and a trailing newline, and writes it atomically via WriteFile.
+func WriteJSON(path, actor string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("creating dir for %q: %w", path, err)
+	}
+	payload, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshaling json for %q: %w", path, err)
+	}
+	payload = append(payload, '\n')
+	if _, err := WriteFile(WriteRequest{
+		Path:    path,
+		Content: payload,
+		Actor:   actor,
+	}); err != nil {
+		return fmt.Errorf("writing %q: %w", path, err)
+	}
+	return nil
+}
+
+// ReadRootFileLimited opens local inside root, rejects non-regular files, and reads
+// at most maxBytes. Returns (nil, true, nil) when the file exceeds maxBytes.
+func ReadRootFileLimited(root *os.Root, local string, maxBytes int64) ([]byte, bool, error) {
+	f, err := root.Open(local)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, errors.New("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, true, nil
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, true, nil
+	}
+	return data, false, nil
 }

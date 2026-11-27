@@ -3,7 +3,6 @@ package snapshot
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -50,17 +49,7 @@ index 0000000..1111111
 func TestRevertFileRenameExecAndHunkNoNewline(t *testing.T) {
 	t.Parallel()
 
-	repo := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-	}
-	git("init")
-	git("config", "user.email", "test@example.com")
-	git("config", "user.name", "Test")
+	repo, git := initTestRepo(t, nil)
 
 	if err := os.WriteFile(filepath.Join(repo, "script.sh"), []byte("#!/bin/sh\necho hi"), 0o755); err != nil {
 		t.Fatal(err)
@@ -121,10 +110,7 @@ func TestComputeFingerprintDetectsNestedUntrackedFileEdit(t *testing.T) {
 	t.Parallel()
 
 	repo := t.TempDir()
-	cmd := exec.Command("git", "-C", repo, "init")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %v\n%s", err, string(out))
-	}
+	mustGit(t, repo, "init")
 
 	sub := filepath.Join(repo, "brandnew", "deep")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
@@ -182,17 +168,7 @@ func TestParseDiffGitHeaderSpacesAndRevertCRLFAndExecClear(t *testing.T) {
 	}
 
 	// 2. RevertHunk succeeds on CRLF files and preserves CRLF line endings.
-	repo := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-	}
-	git("init")
-	git("config", "user.email", "test@example.com")
-	git("config", "user.name", "Test")
+	repo, git := initTestRepo(t, nil)
 
 	ctx := t.Context()
 	crlfPath := filepath.Join(repo, "win.txt")

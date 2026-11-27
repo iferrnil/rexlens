@@ -85,22 +85,25 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 	inRex := isInsideRex() || (fallbackSession != "" && fallbackBlock != "")
 	selfSession := os.Getenv("REX_SESSION")
 
-	var viewJSON []byte
-	var fetchedView bool
+	views := map[string][]byte{}
+	queried := map[string]bool{}
 	queryView := func(sessionID string) []byte {
-		if fetchedView || sessionID == "" {
-			return viewJSON
+		if sessionID == "" {
+			return nil
 		}
-		fetchedView = true
+		if queried[sessionID] {
+			return views[sessionID]
+		}
+		queried[sessionID] = true
 		rexBin, err := resolveRexBin()
 		if err != nil {
 			return nil
 		}
 		out, err := exec.CommandContext(ctx, rexBin, "api", "call", "-s", sessionID, "session.view", "{}").Output()
 		if err == nil {
-			viewJSON = out
+			views[sessionID] = out
 		}
-		return viewJSON
+		return views[sessionID]
 	}
 
 	if inRex {
@@ -115,10 +118,13 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 				validateTargetID(info.SessionID, "session ID") == nil &&
 				validateTargetID(info.BlockID, "block ID") == nil &&
 				info.BlockID != selfBlock {
-				if selfSession == "" || info.SessionID != selfSession {
+				if selfSession != "" && info.SessionID != selfSession {
+					if vj := queryView(info.SessionID); len(vj) > 0 && blockExistsInView(vj, info.BlockID) {
+						return info.SessionID, info.BlockID
+					}
+				} else if selfSession == "" {
 					return info.SessionID, info.BlockID
-				}
-				if vj := queryView(selfSession); len(vj) == 0 || blockExistsInView(vj, info.BlockID) {
+				} else if vj := queryView(selfSession); len(vj) == 0 || blockExistsInView(vj, info.BlockID) {
 					return info.SessionID, info.BlockID
 				}
 			}
@@ -324,6 +330,7 @@ type rexSessionView struct {
 			FocusedBlockID string `json:"focused_block_id"`
 			Blocks         []struct {
 				BlockID string `json:"block_id"`
+				Label   string `json:"label"`
 			} `json:"blocks"`
 		} `json:"layers"`
 	} `json:"windows"`
@@ -346,6 +353,10 @@ type rexTerminalProcess struct {
 	ForegroundProcess string        `json:"foreground_process"`
 }
 
+func isRexlensBlockLabel(label string) bool {
+	return label == "rexlens" || strings.HasPrefix(label, "rexlens · ")
+}
+
 func findPeerBlockID(viewJSON []byte, selfBlockID string) string {
 	var view rexSessionView
 	if err := json.Unmarshal(viewJSON, &view); err != nil {
@@ -363,17 +374,21 @@ func findPeerBlockID(viewJSON []byte, selfBlockID string) string {
 				}
 				if win.FocusedBlockID != "" && win.FocusedBlockID != selfBlockID {
 					for _, blk := range layer.Blocks {
-						if blk.BlockID == win.FocusedBlockID {
+						if blk.BlockID == win.FocusedBlockID && !isRexlensBlockLabel(blk.Label) {
 							return win.FocusedBlockID
 						}
 					}
 				}
 				if layer.FocusedBlockID != "" && layer.FocusedBlockID != selfBlockID {
-					return layer.FocusedBlockID
+					for _, blk := range layer.Blocks {
+						if blk.BlockID == layer.FocusedBlockID && !isRexlensBlockLabel(blk.Label) {
+							return layer.FocusedBlockID
+						}
+					}
 				}
 			}
 		}
-		// Pass 2: any tiled block other than self.
+		// Pass 2: any tiled block other than self or another rexlens pane.
 		for _, win := range view.Windows {
 			if activeOnly && view.ActiveWindowID != "" && win.WindowID != view.ActiveWindowID {
 				continue
@@ -383,20 +398,20 @@ func findPeerBlockID(viewJSON []byte, selfBlockID string) string {
 					continue
 				}
 				for _, blk := range layer.Blocks {
-					if blk.BlockID != "" && blk.BlockID != selfBlockID {
+					if blk.BlockID != "" && blk.BlockID != selfBlockID && !isRexlensBlockLabel(blk.Label) {
 						return blk.BlockID
 					}
 				}
 			}
 		}
-		// Pass 3: any non-self block.
+		// Pass 3: any non-self block that is not another rexlens pane.
 		for _, win := range view.Windows {
 			if activeOnly && view.ActiveWindowID != "" && win.WindowID != view.ActiveWindowID {
 				continue
 			}
 			for _, layer := range win.Layers {
 				for _, blk := range layer.Blocks {
-					if blk.BlockID != "" && blk.BlockID != selfBlockID {
+					if blk.BlockID != "" && blk.BlockID != selfBlockID && !isRexlensBlockLabel(blk.Label) {
 						return blk.BlockID
 					}
 				}
@@ -416,28 +431,42 @@ func parseIdleShellName(procJSON []byte) (string, bool) {
 		return "", false
 	}
 	var raw string
+	fromCommandLine := false
 	if proc.Foreground != nil {
 		if len(proc.Foreground.Argv) > 0 && strings.TrimSpace(proc.Foreground.Argv[0]) != "" {
 			raw = proc.Foreground.Argv[0]
 		} else {
-			for _, cand := range []string{
-				proc.Foreground.Argv0,
-				proc.Foreground.Name,
-				proc.Foreground.ProcessName,
-				proc.Foreground.Comm,
-				proc.Foreground.Command,
+			for _, cand := range []struct {
+				val     string
+				cmdLine bool
+			}{
+				{proc.Foreground.Argv0, false},
+				{proc.Foreground.Name, false},
+				{proc.Foreground.ProcessName, false},
+				{proc.Foreground.Comm, false},
+				{proc.Foreground.Command, true},
 			} {
-				if strings.TrimSpace(cand) != "" {
-					raw = cand
+				if strings.TrimSpace(cand.val) != "" {
+					raw = cand.val
+					fromCommandLine = cand.cmdLine
 					break
 				}
 			}
 		}
 	}
 	if raw == "" {
-		for _, cand := range []string{proc.ForegroundProcess, proc.Name, proc.ProcessName, proc.Comm} {
-			if strings.TrimSpace(cand) != "" {
-				raw = cand
+		for _, cand := range []struct {
+			val     string
+			cmdLine bool
+		}{
+			{proc.ForegroundProcess, true},
+			{proc.Name, false},
+			{proc.ProcessName, false},
+			{proc.Comm, false},
+		} {
+			if strings.TrimSpace(cand.val) != "" {
+				raw = cand.val
+				fromCommandLine = cand.cmdLine
 				break
 			}
 		}
@@ -447,14 +476,12 @@ func parseIdleShellName(procJSON []byte) (string, bool) {
 		return "", false
 	}
 	exe := raw
-	if !strings.ContainsRune(raw, '/') && !strings.ContainsRune(raw, '\\') {
-		fields := strings.Fields(raw)
-		if len(fields) == 0 {
+	if fromCommandLine || (!strings.ContainsRune(raw, '/') && !strings.ContainsRune(raw, '\\')) {
+		words := splitShellWords(raw)
+		if len(words) == 0 {
 			return "", false
 		}
-		exe = fields[0]
-	} else if idx := strings.Index(raw, " -"); idx > 0 {
-		exe = raw[:idx]
+		exe = words[0]
 	}
 	return classifyShellName(exe)
 }
@@ -513,15 +540,14 @@ func findSelfFloatLayerID(viewJSON []byte, selfBlockID string) string {
 
 // minimizeSelfAndFocusSource minimizes this floating rexlens layer (if running in a Rex float)
 // and returns focus to the invoking agent pane using native `rex api call`. Best-effort only.
-func minimizeSelfAndFocusSource(ctx context.Context, sourceSession, sourceBlock string) bool {
+func minimizeSelfAndFocusSource(ctx context.Context, sourceSession, sourceBlock string) (minimized bool, focused bool) {
 	rexBin, err := resolveRexBin()
 	if err != nil {
-		return false
+		return false, false
 	}
 
 	selfSession := resolveSelfRexSession(ctx, sourceSession)
 	selfBlock := os.Getenv("REX_BLOCK")
-	minimized := false
 
 	if selfSession != "" && selfBlock != "" {
 		cmd := exec.CommandContext(ctx, rexBin, "api", "call", "-s", selfSession, "session.view", "{}")
@@ -545,12 +571,12 @@ func minimizeSelfAndFocusSource(ctx context.Context, sourceSession, sourceBlock 
 			"block_id": sourceBlock,
 		})
 		if mErr == nil {
-			if runErr := exec.CommandContext(ctx, rexBin, "api", "call", "-s", sourceSession, "session.focus_block", string(payload)).Run(); runErr != nil {
-				return minimized
+			if runErr := exec.CommandContext(ctx, rexBin, "api", "call", "-s", sourceSession, "session.focus_block", string(payload)).Run(); runErr == nil {
+				focused = true
 			}
 		}
 	}
-	return minimized
+	return minimized, focused
 }
 
 func isTmuxPaneIdleShell(ctx context.Context, paneID string) (string, bool) {

@@ -317,3 +317,24 @@ func TestModelCustomKeybindingsEndToEnd(t *testing.T) {
 		t.Fatalf("expected disabled commentsDelete action omitted from comments overlay, got %q", o)
 	}
 }
+
+func TestKeySpecSpaceAndSplitAliasAndStolenKeyPruning(t *testing.T) {
+	t.Parallel()
+
+	kmDefault := NewKeymap(nil)
+	if !kmDefault.Matches(actToggleSplit, "s") || !kmDefault.Matches(actToggleSplit, "|") {
+		t.Fatalf("expected default toggleSplit to match both 's' and '|'")
+	}
+
+	cfg, err := ParseKeyBindingsJSON(`{"toggleReviewed": " ", "quickOpen": "f"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	km := NewKeymap(cfg)
+	if !km.Matches(actToggleReviewed, "space") || km.Primary(actToggleReviewed) != "Space" {
+		t.Fatalf("expected literal space string to bind Space, got %q", km.Primary(actToggleReviewed))
+	}
+	if km.Primary(actToggleFullContext) != "—" || km.Matches(actToggleFullContext, "f") {
+		t.Fatalf("expected stolen key 'f' removed from toggleFullContext, got primary=%q", km.Primary(actToggleFullContext))
+	}
+}

@@ -67,7 +67,7 @@ func TestSidebarSemanticStatusColorsAndDirRollup(t *testing.T) {
 		{Path: "pkg/renamed/move.go", Status: "R", Additions: 1, Deletions: 1},
 	}
 
-	rows := buildTreeRows(files, nil, false, map[string]bool{}, "")
+	rows := buildTreeRowsFiltered(files, nil, false, map[string]bool{}, "", nil)
 	dirStatus := map[string]string{}
 	for _, r := range rows {
 		if r.isDir {

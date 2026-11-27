@@ -3,10 +3,11 @@ package snapshot
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/lang/rexlens/internal/fsatomic"
 )
 
 // ValidateRelPath verifies that relPath is a clean repository-relative path without
@@ -44,31 +45,14 @@ func ReadRepoFileLimited(repoDir, relPath string, maxBytes int64) ([]byte, bool,
 	}
 	defer func() { _ = root.Close() }()
 
-	f, err := root.Open(local)
+	data, truncated, err := fsatomic.ReadRootFileLimited(root, local, maxBytes)
 	if err != nil {
-		return nil, false, fmt.Errorf("opening %q: %w", relPath, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, false, fmt.Errorf("stat %q: %w", relPath, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, false, fmt.Errorf("%q is not a regular file", relPath)
-	}
-	if info.Size() > maxBytes {
-		return nil, true, nil
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
+		if err.Error() == "not a regular file" {
+			return nil, false, fmt.Errorf("%q is not a regular file", relPath)
+		}
 		return nil, false, fmt.Errorf("reading %q: %w", relPath, err)
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, true, nil
-	}
-	return data, false, nil
+	return data, truncated, nil
 }
 
 // ResolveSafeRepoPath resolves relPath inside repoDir while verifying that no existing

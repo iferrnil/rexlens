@@ -13,17 +13,26 @@ import (
 
 func waitForEvent(t *testing.T, ch <-chan Event, timeout time.Duration) Event {
 	t.Helper()
+	return waitForEventMatching(t, ch, timeout, "any watch event", func(Event) bool { return true })
+}
+
+func waitForEventMatching(t *testing.T, ch <-chan Event, timeout time.Duration, desc string, pred func(Event) bool) Event {
+	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case ev, ok := <-ch:
-		if !ok {
-			t.Fatalf("watcher events channel closed unexpectedly")
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("watcher events channel closed unexpectedly while waiting for %s", desc)
+			}
+			if pred(ev) {
+				return ev
+			}
+		case <-timer.C:
+			t.Fatalf("timed out after %s waiting for %s", timeout, desc)
+			return Event{}
 		}
-		return ev
-	case <-timer.C:
-		t.Fatalf("timed out after %s waiting for watch event", timeout)
-		return Event{}
 	}
 }
 

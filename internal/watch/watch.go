@@ -64,20 +64,21 @@ type Watcher struct {
 	singleBase   string
 	singleDir    string
 
-	fsw         *fsnotify.Watcher
-	events      chan Event
-	focusCh     chan string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	degraded    atomic.Bool
-	closed      atomic.Bool
-	closeOnce   sync.Once
-	coreDirs    map[string]bool
-	watchedDirs map[string]bool
-	focusDir    string
-	dirCount    int
-	fileCount   int
+	fsw          *fsnotify.Watcher
+	events       chan Event
+	focusCh      chan string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	degraded     atomic.Bool
+	closed       atomic.Bool
+	closeOnce    sync.Once
+	coreDirs     map[string]bool
+	watchedDirs  map[string]bool
+	focusDir     string
+	lastFocusRel string
+	dirCount     int
+	fileCount    int
 }
 
 // New initializes and starts an adaptive Watcher. Call Close to release OS resources.
@@ -285,7 +286,7 @@ func (w *Watcher) walkAndWatchRepo() {
 		}
 		clean := filepath.Clean(path)
 		if d.IsDir() {
-			if clean != w.repoDir && isIgnoredDirName(d.Name()) {
+			if clean != w.repoDir && (isIgnoredDirName(d.Name()) || (filepath.Dir(clean) == w.repoDir && isTopLevelIgnoredDirName(d.Name()))) {
 				return filepath.SkipDir
 			}
 			w.dirCount++
@@ -312,14 +313,7 @@ func (w *Watcher) walkAndWatchRepo() {
 	for _, clean := range candidates {
 		if addErr := w.fsw.Add(clean); addErr != nil {
 			if isFDExhausted(addErr) {
-				w.degraded.Store(true)
-				for dir := range w.watchedDirs {
-					if !w.coreDirs[dir] {
-						_ = w.fsw.Remove(dir)
-					}
-				}
-				w.watchedDirs = map[string]bool{}
-				w.dirCount = 0
+				w.degradeOnFDExhaustion()
 				return
 			}
 			continue
@@ -430,6 +424,7 @@ func (w *Watcher) loop() {
 }
 
 func (w *Watcher) updateFocusDir(relPath string) {
+	w.lastFocusRel = relPath
 	if !w.degraded.Load() {
 		return
 	}
@@ -622,6 +617,9 @@ func (w *Watcher) degradeOnFDExhaustion() {
 	}
 	w.watchedDirs = map[string]bool{}
 	w.dirCount = 0
+	if w.lastFocusRel != "" {
+		w.updateFocusDir(w.lastFocusRel)
+	}
 }
 
 func (w *Watcher) maybeWatchNewDir(dir string) {
@@ -633,10 +631,10 @@ func (w *Watcher) maybeWatchNewDir(dir string) {
 		if walkErr != nil || !d.IsDir() {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 || isIgnoredDirName(d.Name()) {
+		clean := filepath.Clean(path)
+		if d.Type()&os.ModeSymlink != 0 || isIgnoredDirName(d.Name()) || (filepath.Dir(clean) == w.repoDir && isTopLevelIgnoredDirName(d.Name())) {
 			return filepath.SkipDir
 		}
-		clean := filepath.Clean(path)
 		if w.watchedDirs[clean] {
 			return nil
 		}
@@ -708,15 +706,23 @@ func isWithinDir(path, dir string) bool {
 
 func isIgnoredDirName(name string) bool {
 	switch name {
-	case ".git", "node_modules", ".next", "dist", "build", "target", "vendor",
+	case ".git", "node_modules", ".next", "target", "vendor",
 		".cache", ".venv", "venv", "__pycache__", ".mypy_cache", ".ruff_cache", ".tox", ".nox",
 		".idea", ".vscode", ".nuxt", ".turbo", ".svelte-kit", ".output", ".parcel-cache", ".angular",
 		".gradle", ".cxx", ".build", "DerivedData", "Pods", ".dart_tool",
-		"obj", "zig-out", ".zig-cache", "_build", "deps", ".bundle", ".terraform",
-		".pytest_cache", "coverage", "tmp":
+		"zig-out", ".zig-cache", "_build", ".bundle", ".terraform",
+		".pytest_cache":
 		return true
 	}
 	return strings.HasSuffix(name, ".egg-info")
+}
+
+func isTopLevelIgnoredDirName(name string) bool {
+	switch name {
+	case "dist", "build", "obj", "deps", "coverage", "tmp":
+		return true
+	}
+	return false
 }
 
 func isIgnoredRelPath(relSlash string) bool {
@@ -724,7 +730,11 @@ func isIgnoredRelPath(relSlash string) bool {
 	if base == ".DS_Store" || strings.HasSuffix(base, ".swp") || strings.HasSuffix(base, ".swo") || base == "4913" {
 		return true
 	}
-	for _, seg := range strings.Split(relSlash, "/") {
+	segs := strings.Split(relSlash, "/")
+	if len(segs) > 0 && isTopLevelIgnoredDirName(segs[0]) {
+		return true
+	}
+	for _, seg := range segs {
 		if isIgnoredDirName(seg) {
 			return true
 		}

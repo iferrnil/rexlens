@@ -59,7 +59,7 @@ func TestHighlightUnicodeSearchDoesNotPanic(t *testing.T) {
 	t.Parallel()
 
 	hl := newSyntaxHighlighter()
-	theme := newTheme(true)
+	theme := newThemeWithConfig(true, ThemeConfig{})
 
 	// U+212A (KELVIN SIGN K, 3 bytes -> "k" 1 byte) & U+0130 (İ, 2 bytes -> "i\u0307" 3 bytes)
 	for _, sample := range []string{"KKK foo İİİ bar", "İKkİ test", "中文K测试"} {

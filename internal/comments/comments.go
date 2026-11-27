@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -150,7 +149,8 @@ func resolveGitStateDir(startDir string) string {
 			}
 			// Git worktree or submodule: .git is a file containing "gitdir: <path>".
 			if data, readErr := os.ReadFile(dotGit); readErr == nil {
-				line := strings.TrimSpace(string(data))
+				firstLine, _, _ := strings.Cut(string(data), "\n")
+				line := strings.TrimSpace(firstLine)
 				if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
 					target = strings.TrimSpace(target)
 					if !filepath.IsAbs(target) {
@@ -221,26 +221,7 @@ func (s *Store) Save(items []Comment) error {
 
 	lockPath := s.filePath + ".lock"
 	return fsatomic.WithLock(lockPath, func() error {
-		if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
-			return fmt.Errorf("creating comments dir: %w", err)
-		}
-
-		payload, err := json.MarshalIndent(items, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshaling comments: %w", err)
-		}
-		payload = append(payload, '\n')
-
-		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-			Path:    s.filePath,
-			Content: payload,
-			Actor:   "rexlens",
-		})
-		if err != nil {
-			return fmt.Errorf("writing comments file: %w", err)
-		}
-
-		return nil
+		return fsatomic.WriteJSON(s.filePath, "rexlens", items)
 	})
 }
 
@@ -284,20 +265,7 @@ func (s *Store) Update(mutate func([]Comment) ([]Comment, bool, error)) error {
 		if updated == nil {
 			updated = []Comment{}
 		}
-		if err := os.MkdirAll(filepath.Dir(s.filePath), 0o755); err != nil {
-			return fmt.Errorf("creating comments dir: %w", err)
-		}
-		payload, err := json.MarshalIndent(updated, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshaling comments: %w", err)
-		}
-		payload = append(payload, '\n')
-		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-			Path:    s.filePath,
-			Content: payload,
-			Actor:   "rexlens",
-		})
-		return err
+		return fsatomic.WriteJSON(s.filePath, "rexlens", updated)
 	})
 }
 
@@ -361,9 +329,12 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 						state = reconcileFileState{missing: true}
 					}
 				} else {
-					state = reconcileFileState{
-						lines: strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"),
+					var lines []string
+					if len(data) > 0 {
+						text := strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+						lines = strings.Split(text, "\n")
 					}
+					state = reconcileFileState{lines: lines}
 				}
 			}
 			fileCache[c.Path] = state
@@ -372,22 +343,70 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 		if state.skip {
 			continue
 		}
-		if state.missing || len(state.lines) == 0 || c.StartLine < 1 || c.EndLine < c.StartLine || c.EndLine > len(state.lines) {
+		if state.missing || len(state.lines) == 0 || c.StartLine < 1 || c.EndLine < c.StartLine {
 			c.Status = StatusStale
 			c.UpdatedAt = now
 			changed = true
 			continue
 		}
 
-		currentSnippet := strings.Join(state.lines[c.StartLine-1:c.EndLine], "\n")
-		if HashContext(currentSnippet) != c.ContextHash {
-			c.Status = StatusStale
+		if c.EndLine <= len(state.lines) {
+			currentSnippet := strings.Join(state.lines[c.StartLine-1:c.EndLine], "\n")
+			if HashContext(currentSnippet) == c.ContextHash {
+				continue
+			}
+		}
+
+		spanLen := c.EndLine - c.StartLine + 1
+		if newStart, ok := findUniqueSnippetMatch(state.lines, c.Snippet, c.ContextHash, spanLen); ok {
+			c.StartLine = newStart
+			c.EndLine = newStart + spanLen - 1
 			c.UpdatedAt = now
 			changed = true
+			continue
 		}
+
+		c.Status = StatusStale
+		c.UpdatedAt = now
+		changed = true
 	}
 
 	return items, changed
+}
+
+func findUniqueSnippetMatch(fileLines []string, snippet, wantHash string, spanLen int) (int, bool) {
+	if spanLen <= 0 || spanLen > len(fileLines) || wantHash == "" || snippet == "" {
+		return 0, false
+	}
+	snipLines := strings.Split(strings.ReplaceAll(snippet, "\r\n", "\n"), "\n")
+	if len(snipLines) != spanLen {
+		return 0, false
+	}
+	matchStart := 0
+	foundCount := 0
+	for i := 0; i <= len(fileLines)-spanLen; i++ {
+		if fileLines[i] != snipLines[0] {
+			continue
+		}
+		allEqual := true
+		for k := 1; k < spanLen; k++ {
+			if fileLines[i+k] != snipLines[k] {
+				allEqual = false
+				break
+			}
+		}
+		if !allEqual {
+			continue
+		}
+		if HashContext(strings.Join(fileLines[i:i+spanLen], "\n")) == wantHash {
+			if foundCount > 0 {
+				return 0, false
+			}
+			matchStart = i + 1
+			foundCount++
+		}
+	}
+	return matchStart, foundCount == 1
 }
 
 const maxSnippetLines = 12
@@ -424,9 +443,18 @@ func FormatSelectedMarkdown(items []Comment) string {
 		case c.StartLine <= 0:
 			fmt.Fprintf(&sb, "%d. [%s] `%s`: %s\n", count, k, c.Path, c.Body)
 		default:
-			loc := fmt.Sprintf("%s:%d", c.Path, c.StartLine)
-			if c.EndLine > c.StartLine {
-				loc = fmt.Sprintf("%s:%d-%d", c.Path, c.StartLine, c.EndLine)
+			var loc string
+			if c.Side == SideOld {
+				if c.EndLine > c.StartLine {
+					loc = fmt.Sprintf("%s:old L%d-%d (deleted)", c.Path, c.StartLine, c.EndLine)
+				} else {
+					loc = fmt.Sprintf("%s:old L%d (deleted)", c.Path, c.StartLine)
+				}
+			} else {
+				loc = fmt.Sprintf("%s:%d", c.Path, c.StartLine)
+				if c.EndLine > c.StartLine {
+					loc = fmt.Sprintf("%s:%d-%d", c.Path, c.StartLine, c.EndLine)
+				}
 			}
 			fmt.Fprintf(&sb, "%d. [%s] `%s`: %s\n", count, k, loc, c.Body)
 		}
@@ -456,27 +484,11 @@ func FormatSelectedMarkdown(items []Comment) string {
 }
 
 func readRegularFileRoot(root *os.Root, local string, maxBytes int64) ([]byte, error) {
-	f, err := root.Open(local)
+	data, truncated, err := fsatomic.ReadRootFileLimited(root, local, maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
-	}
-	if info.Size() > maxBytes {
-		return nil, errReconcileSkip
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
+	if truncated {
 		return nil, errReconcileSkip
 	}
 	return data, nil

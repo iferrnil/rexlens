@@ -255,41 +255,56 @@ func mustGit(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-func TestWorktreeDiffZeroLooseObjectsAndUntrackedFiles(t *testing.T) {
-	t.Parallel()
-
+func initTestRepo(t *testing.T, files map[string]string) (string, func(args ...string) string) {
+	t.Helper()
 	repo := t.TempDir()
-	ctx := context.Background()
-
 	mustGit(t, repo, "init", "-b", "main")
 	mustGit(t, repo, "config", "user.email", "test@example.com")
 	mustGit(t, repo, "config", "user.name", "Test")
-
-	if err := os.WriteFile(filepath.Join(repo, "keep.go"), []byte("package main\n\nconst a = 1\n"), 0o644); err != nil {
-		t.Fatalf("write keep.go: %v", err)
+	for rel, body := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(repo, "gone.txt"), []byte("bye\n"), 0o644); err != nil {
-		t.Fatalf("write gone.txt: %v", err)
+	if len(files) > 0 {
+		mustGit(t, repo, "add", "-A")
+		mustGit(t, repo, "commit", "-m", "init")
 	}
-	mustGit(t, repo, "add", "keep.go", "gone.txt")
-	mustGit(t, repo, "commit", "-m", "init")
+	return repo, func(args ...string) string {
+		t.Helper()
+		return mustGit(t, repo, args...)
+	}
+}
 
-	countLooseObjects := func() int {
-		n := 0
-		_ = filepath.WalkDir(filepath.Join(repo, ".git", "objects"), func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			rel, _ := filepath.Rel(filepath.Join(repo, ".git", "objects"), p)
-			rel = filepath.ToSlash(rel)
-			if strings.HasPrefix(rel, "pack/") || strings.HasPrefix(rel, "info/") {
-				return nil
-			}
-			n++
+func countLooseObjects(repo string) int {
+	n := 0
+	_ = filepath.WalkDir(filepath.Join(repo, ".git", "objects"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
 			return nil
-		})
-		return n
-	}
+		}
+		rel, _ := filepath.Rel(filepath.Join(repo, ".git", "objects"), p)
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, "pack/") || strings.HasPrefix(rel, "info/") {
+			return nil
+		}
+		n++
+		return nil
+	})
+	return n
+}
+
+func TestWorktreeDiffZeroLooseObjectsAndUntrackedFiles(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	repo, git := initTestRepo(t, map[string]string{
+		"keep.go":  "package main\n\nconst a = 1\n",
+		"gone.txt": "bye\n",
+	})
 
 	// Modify tracked file, delete tracked file, stage a new file, and add untracked text/binary/empty files.
 	if err := os.WriteFile(filepath.Join(repo, "keep.go"), []byte("package main\n\nconst a = 2\n"), 0o644); err != nil {
@@ -313,20 +328,20 @@ func TestWorktreeDiffZeroLooseObjectsAndUntrackedFiles(t *testing.T) {
 		t.Fatalf("write bin.dat: %v", err)
 	}
 
-	objectsBefore := countLooseObjects()
+	objectsBefore := countLooseObjects(repo)
 
 	summary, err := ComputeDiff(ctx, repo, ScopeUncommitted)
 	if err != nil {
 		t.Fatalf("ComputeDiff(ScopeUncommitted) failed: %v", err)
 	}
 
-	objectsAfter := countLooseObjects()
+	objectsAfter := countLooseObjects(repo)
 	if objectsAfter != objectsBefore {
 		t.Fatalf("expected ScopeUncommitted to create 0 loose git objects, before=%d after=%d", objectsBefore, objectsAfter)
 	}
 
 	// Staging area should still only contain staged.go (not keep.go, gone.txt, or untracked files).
-	staged := strings.TrimSpace(mustGit(t, repo, "diff", "--cached", "--name-only"))
+	staged := strings.TrimSpace(git("diff", "--cached", "--name-only"))
 	if staged != "staged.go" {
 		t.Fatalf("expected staging area untouched (only staged.go), got %q", staged)
 	}
@@ -349,5 +364,267 @@ func TestWorktreeDiffZeroLooseObjectsAndUntrackedFiles(t *testing.T) {
 	}
 	if bf := byPath["bin.dat"]; bf.Status != "A" || !bf.Binary {
 		t.Fatalf("unexpected binary untracked file: %+v", bf)
+	}
+}
+
+func TestComputeBranchDiffOverrideListRefsRangeAndStdin(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	ctx := context.Background()
+
+	mustGit(t, repo, "init", "-b", "main")
+	mustGit(t, repo, "config", "user.email", "test@example.com")
+	mustGit(t, repo, "config", "user.name", "Test")
+
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "app.go")
+	mustGit(t, repo, "commit", "-m", "main init")
+
+	mustGit(t, repo, "checkout", "-b", "develop")
+	if err := os.WriteFile(filepath.Join(repo, "dev.go"), []byte("package main\n\nfunc Dev() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "dev.go")
+	mustGit(t, repo, "commit", "-m", "dev base")
+
+	mustGit(t, repo, "checkout", "-b", "feat/work")
+	if err := os.WriteFile(filepath.Join(repo, "feat.go"), []byte("package main\n\nfunc Feat() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "feat.go")
+	mustGit(t, repo, "commit", "-m", "feat work")
+
+	// Explicit branch base override (`develop`) excludes dev.go and shows only feat.go.
+	devDiff, err := ComputeBranchDiff(ctx, repo, "develop")
+	if err != nil {
+		t.Fatalf("ComputeBranchDiff(develop) failed: %v", err)
+	}
+	if devDiff.Label != "feat/work → develop (1 commit)" {
+		t.Fatalf("unexpected label %q", devDiff.Label)
+	}
+	if len(devDiff.Files) != 1 || devDiff.Files[0].Path != "feat.go" {
+		t.Fatalf("expected only feat.go vs develop, got %+v", devDiff.Files)
+	}
+
+	// ListBranchRefs excludes current branch (feat/work) and promotes main/develop.
+	refs, err := ListBranchRefs(ctx, repo)
+	if err != nil {
+		t.Fatalf("ListBranchRefs failed: %v", err)
+	}
+	if len(refs) < 2 || refs[0] != "main" || refs[1] != "develop" {
+		t.Fatalf("expected main and develop promoted first, got %v", refs)
+	}
+	for _, r := range refs {
+		if r == "feat/work" {
+			t.Fatalf("expected current branch excluded from ListBranchRefs, got %v", refs)
+		}
+	}
+
+	// Range diff: double-dot, triple-dot, single-ref.
+	rangeSummary, err := ComputeRangeDiff(ctx, repo, "main..feat/work")
+	if err != nil {
+		t.Fatalf("ComputeRangeDiff(main..feat/work) failed: %v", err)
+	}
+	if rangeSummary.Scope != ScopeRange || rangeSummary.Label != "main..feat/work" {
+		t.Fatalf("unexpected range summary metadata: %+v", rangeSummary)
+	}
+	if len(rangeSummary.Files) != 2 {
+		t.Fatalf("expected 2 files in main..feat/work, got %d", len(rangeSummary.Files))
+	}
+
+	tripleSummary, err := ComputeRangeDiff(ctx, repo, "develop...HEAD")
+	if err != nil {
+		t.Fatalf("ComputeRangeDiff(develop...HEAD) failed: %v", err)
+	}
+	if len(tripleSummary.Files) != 1 || tripleSummary.Files[0].Path != "feat.go" {
+		t.Fatalf("expected feat.go in develop...HEAD, got %+v", tripleSummary.Files)
+	}
+
+	singleSummary, err := ComputeRangeDiff(ctx, repo, "develop")
+	if err != nil {
+		t.Fatalf("ComputeRangeDiff(develop) failed: %v", err)
+	}
+	if singleSummary.Label != "develop..HEAD" || len(singleSummary.Files) != 1 {
+		t.Fatalf("unexpected single-ref range summary: %+v", singleSummary)
+	}
+
+	if _, err := ComputeRangeDiff(ctx, repo, "-badref"); err == nil {
+		t.Fatal("expected error for invalid leading-dash ref")
+	}
+
+	// Stdin unified diff stream parsing.
+	rawDiff := `diff --git a/b.go b/b.go
+index 1111111..2222222 100644
+--- a/b.go
++++ b/b.go
+@@ -1 +1 @@
+-old
++new
+diff --git a/a.go b/a.go
+new file mode 100644
+--- /dev/null
++++ b/a.go
+@@ -0,0 +1 @@
++hello
+`
+	stdinSum, err := ParseDiffStream(strings.NewReader(rawDiff), "gh pr diff #42")
+	if err != nil {
+		t.Fatalf("ParseDiffStream failed: %v", err)
+	}
+	if stdinSum.Scope != ScopeStdin || stdinSum.Label != "gh pr diff #42" {
+		t.Fatalf("unexpected stdin summary metadata: %+v", stdinSum)
+	}
+	if stdinSum.TotalFiles != 2 || stdinSum.Files[0].Path != "a.go" || stdinSum.Files[1].Path != "b.go" {
+		t.Fatalf("expected sorted files [a.go b.go], got %+v", stdinSum.Files)
+	}
+	if stdinSum.TotalAdditions != 2 || stdinSum.TotalDeletions != 1 {
+		t.Fatalf("unexpected totals +%d -%d", stdinSum.TotalAdditions, stdinSum.TotalDeletions)
+	}
+}
+
+func TestResolveBranchBasePrefersUpstreamWhenOnMain(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	base := t.TempDir()
+	remote := filepath.Join(base, "origin.git")
+	repo := filepath.Join(base, "local")
+
+	mustGit(t, base, "init", "--bare", remote)
+	mustGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
+	mustGit(t, base, "clone", remote, repo)
+	mustGit(t, repo, "config", "user.email", "test@example.com")
+	mustGit(t, repo, "config", "user.name", "Test")
+	mustGit(t, repo, "checkout", "-b", "main")
+
+	appPath := filepath.Join(repo, "app.go")
+	if err := os.WriteFile(appPath, []byte("package main\n\nconst v = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "app.go")
+	mustGit(t, repo, "commit", "-m", "initial")
+	mustGit(t, repo, "push", "-u", "origin", "main")
+	mustGit(t, repo, "remote", "set-head", "origin", "main")
+
+	// Local commit on main ahead of origin/main should show 1 commit ahead on 3:Branch.
+	if err := os.WriteFile(appPath, []byte("package main\n\nconst v = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "app.go")
+	mustGit(t, repo, "commit", "-m", "local ahead on main")
+
+	mainSummary, err := ComputeDiff(ctx, repo, ScopeBranch)
+	if err != nil {
+		t.Fatalf("ComputeDiff(ScopeBranch) on main failed: %v", err)
+	}
+	if mainSummary.Label != "main → origin/main (1 commit)" {
+		t.Fatalf("expected 'main → origin/main (1 commit)', got %q", mainSummary.Label)
+	}
+	if mainSummary.TotalFiles != 1 || mainSummary.Files[0].Path != "app.go" {
+		t.Fatalf("expected app.go in main→origin/main diff, got %+v", mainSummary.Files)
+	}
+
+	// Feature branch pushed to its own upstream should still compare against main, not origin/feat/work.
+	mustGit(t, repo, "checkout", "-b", "feat/work")
+	featPath := filepath.Join(repo, "feat.go")
+	if err := os.WriteFile(featPath, []byte("package main\n\nconst f = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, repo, "add", "feat.go")
+	mustGit(t, repo, "commit", "-m", "feat commit")
+	mustGit(t, repo, "push", "-u", "origin", "feat/work")
+
+	featSummary, err := ComputeDiff(ctx, repo, ScopeBranch)
+	if err != nil {
+		t.Fatalf("ComputeDiff(ScopeBranch) on feat/work failed: %v", err)
+	}
+	if featSummary.Label != "feat/work → main (1 commit)" {
+		t.Fatalf("expected 'feat/work → main (1 commit)', got %q", featSummary.Label)
+	}
+	if featSummary.TotalFiles != 1 || featSummary.Files[0].Path != "feat.go" {
+		t.Fatalf("expected feat.go in feat/work→main diff, got %+v", featSummary.Files)
+	}
+}
+
+func TestCaptureTreeCleanWorktreeFastPath(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	repo, git := initTestRepo(t, nil)
+
+	// Unborn repo fast path returns empty tree.
+	unbornTree, err := CaptureTree(ctx, repo)
+	if err != nil {
+		t.Fatalf("CaptureTree on unborn repo failed: %v", err)
+	}
+	if unbornTree != emptyTreeHash {
+		t.Fatalf("expected emptyTreeHash %s, got %s", emptyTreeHash, unbornTree)
+	}
+
+	// Clean committed repo fast path matches HEAD^{tree}.
+	filePath := filepath.Join(repo, "main.go")
+	if err := os.WriteFile(filePath, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "main.go")
+	git("commit", "-m", "init")
+
+	headTree := strings.TrimSpace(git("rev-parse", "HEAD^{tree}"))
+	cleanTree, err := CaptureTree(ctx, repo)
+	if err != nil {
+		t.Fatalf("CaptureTree on clean repo failed: %v", err)
+	}
+	if cleanTree != headTree {
+		t.Fatalf("expected clean tree %s, got %s", headTree, cleanTree)
+	}
+
+	// Dirty worktree falls back to full capture without touching the real index.
+	if err := os.WriteFile(filepath.Join(repo, "extra.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyTree, err := CaptureTree(ctx, repo)
+	if err != nil {
+		t.Fatalf("CaptureTree on dirty repo failed: %v", err)
+	}
+	if dirtyTree == headTree || dirtyTree == "" {
+		t.Fatalf("expected distinct non-empty tree for dirty repo, got %q", dirtyTree)
+	}
+	if staged := strings.TrimSpace(git("diff", "--cached", "--name-only")); staged != "" {
+		t.Fatalf("expected real index untouched, got staged %q", staged)
+	}
+}
+
+func TestComputeTurnDiffLatestTurnWritesZeroLooseObjects(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := initTestRepo(t, map[string]string{
+		"a.go": "package main\nfunc a() {}\n",
+	})
+	if _, err := RecordTurnStart(context.Background(), repo, "agy"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify tracked file and add an untracked file after turn start.
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package main\nfunc a() { _ = 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "untracked.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	before := countLooseObjects(repo)
+	sum, err := ComputeTurnDiff(context.Background(), repo, 0)
+	if err != nil {
+		t.Fatalf("ComputeTurnDiff failed: %v", err)
+	}
+	after := countLooseObjects(repo)
+	if after != before {
+		t.Fatalf("expected ComputeTurnDiff on latest turn to create zero loose git objects, before=%d after=%d", before, after)
+	}
+	if sum.TotalFiles != 2 || sum.HeadRef != "WORKTREE" {
+		t.Fatalf("expected 2 changed files against WORKTREE, got files=%d headRef=%q", sum.TotalFiles, sum.HeadRef)
 	}
 }

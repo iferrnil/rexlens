@@ -5,12 +5,48 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lang/rexlens/internal/snapshot"
 )
 
+// TreeSortMode controls how files are ordered in the sidebar tree.
+type TreeSortMode uint8
+
+// Supported sidebar file sorting modes.
+const (
+	TreeSortPath TreeSortMode = iota
+	TreeSortRisk
+	TreeSortChurn
+)
+
+// Next cycles through TreeSortPath -> TreeSortRisk -> TreeSortChurn -> TreeSortPath.
+func (s TreeSortMode) Next() TreeSortMode {
+	switch s {
+	case TreeSortPath:
+		return TreeSortRisk
+	case TreeSortRisk:
+		return TreeSortChurn
+	default:
+		return TreeSortPath
+	}
+}
+
+// Label returns a short display label for the active sort mode.
+func (s TreeSortMode) Label() string {
+	switch s {
+	case TreeSortRisk:
+		return "risk"
+	case TreeSortChurn:
+		return "churn"
+	default:
+		return "path"
+	}
+}
+
 type treeNode struct {
 	name       string
+	lowerName  string
 	fullPath   string
 	isDir      bool
 	fileIdx    int // >= 0 for changed files, -1 for unchanged files or directories
@@ -34,15 +70,51 @@ type treeRow struct {
 	hasChanges bool
 }
 
-// buildTreeRows builds a path-first collapsible tree from either all repository files
-// (marking changed files and their ancestor directories, like rexmod/VS Code) or only changed files.
-// By default, all unchanged directories start collapsed and only directories containing changed files open.
-func buildTreeRows(
+func cleanSlashPath(rawPath string) string {
+	if rawPath != "" &&
+		rawPath != "." && rawPath != ".." &&
+		rawPath[0] != '/' && rawPath[len(rawPath)-1] != '/' &&
+		!strings.Contains(rawPath, "\\") &&
+		!strings.Contains(rawPath, "//") &&
+		!strings.HasPrefix(rawPath, "./") && !strings.HasPrefix(rawPath, "../") &&
+		!strings.Contains(rawPath, "/./") && !strings.Contains(rawPath, "/../") &&
+		!strings.HasSuffix(rawPath, "/.") && !strings.HasSuffix(rawPath, "/..") {
+		return rawPath
+	}
+	return path.Clean(strings.ReplaceAll(rawPath, "\\", "/"))
+}
+
+func fuzzyMatchFold(target, lowerQuery string) bool {
+	if lowerQuery == "" {
+		return true
+	}
+	qi := 0
+	for i := 0; i < len(target); i++ {
+		tb := target[i]
+		qb := lowerQuery[qi]
+		if tb >= utf8.RuneSelf || qb >= utf8.RuneSelf {
+			return fuzzyMatch(strings.ToLower(target), lowerQuery)
+		}
+		if tb >= 'A' && tb <= 'Z' {
+			tb += 'a' - 'A'
+		}
+		if tb == qb {
+			qi++
+			if qi == len(lowerQuery) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildTreeRowsFiltered(
 	files []snapshot.FileChange,
 	allFiles []string,
 	showAll bool,
 	dirExpanded map[string]bool,
 	filterQuery string,
+	hidePath func(path string) bool,
 ) []treeRow {
 	root := &treeNode{
 		isDir:    true,
@@ -53,33 +125,37 @@ func buildTreeRows(
 	query := strings.ToLower(strings.TrimSpace(filterQuery))
 
 	insertPath := func(rawPath string, fileIdx int, status string) {
-		clean := path.Clean(strings.ReplaceAll(rawPath, "\\", "/"))
+		clean := cleanSlashPath(rawPath)
 		if clean == "." || clean == "" {
 			return
 		}
-		if query != "" && !fuzzyMatch(strings.ToLower(clean), query) {
+		if query != "" && !fuzzyMatchFold(clean, query) {
 			return
 		}
 
-		parts := strings.Split(clean, "/")
 		cur := root
-		curPath := ""
-		for i, part := range parts {
-			if curPath == "" {
-				curPath = part
-			} else {
-				curPath = curPath + "/" + part
+		start := 0
+		for start < len(clean) {
+			slash := strings.IndexByte(clean[start:], '/')
+			end := len(clean)
+			if slash >= 0 {
+				end = start + slash
 			}
+			part := clean[start:end]
+			curPath := clean[:end]
+			isFile := slash < 0
 
-			isFile := i == len(parts)-1
+			if cur.children == nil {
+				cur.children = map[string]*treeNode{}
+			}
 			child, ok := cur.children[part]
 			if !ok {
 				child = &treeNode{
-					name:     part,
-					fullPath: curPath,
-					isDir:    !isFile,
-					fileIdx:  -1,
-					children: map[string]*treeNode{},
+					name:      part,
+					lowerName: strings.ToLower(part),
+					fullPath:  curPath,
+					isDir:     !isFile,
+					fileIdx:   -1,
 				}
 				cur.children[part] = child
 			}
@@ -92,24 +168,86 @@ func buildTreeRows(
 				}
 			}
 			cur = child
+			if slash < 0 {
+				break
+			}
+			start = end + 1
 		}
 	}
 
 	if showAll {
 		for _, p := range allFiles {
+			if hidePath != nil && hidePath(p) {
+				continue
+			}
 			insertPath(p, -1, "")
 		}
 	}
 
 	// Overlay changed files (including deleted files not present in ls-files).
 	for idx, f := range files {
+		if hidePath != nil && hidePath(f.Path) {
+			continue
+		}
 		insertPath(f.Path, idx, f.Status)
 	}
 
 	rollupStats(root)
 
-	rows := []treeRow{}
+	rows := make([]treeRow, 0, min(max(len(files), 32), 512))
 	flattenNode(root, 0, dirExpanded, query != "", &rows)
+	return rows
+}
+
+func buildSortedFileRows(
+	files []snapshot.FileChange,
+	sortMode TreeSortMode,
+	fileRisks map[string]snapshot.FileRisk,
+	filterQuery string,
+	hidePath func(path string) bool,
+) []treeRow {
+	query := strings.ToLower(strings.TrimSpace(filterQuery))
+	indices := make([]int, 0, len(files))
+	for idx, f := range files {
+		if hidePath != nil && hidePath(f.Path) {
+			continue
+		}
+		if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) {
+			continue
+		}
+		indices = append(indices, idx)
+	}
+
+	sort.SliceStable(indices, func(i, j int) bool {
+		a := files[indices[i]]
+		b := files[indices[j]]
+		if sortMode == TreeSortRisk {
+			ra := fileRisks[a.Path].Level
+			rb := fileRisks[b.Path].Level
+			if ra != rb {
+				return ra > rb
+			}
+		}
+		ca := a.Additions + a.Deletions
+		cb := b.Additions + b.Deletions
+		if ca != cb {
+			return ca > cb
+		}
+		return a.Path < b.Path
+	})
+
+	rows := make([]treeRow, 0, len(indices))
+	for _, idx := range indices {
+		f := files[idx]
+		rows = append(rows, treeRow{
+			path:       f.Path,
+			label:      f.Path,
+			depth:      0,
+			fileIdx:    idx,
+			status:     f.Status,
+			hasChanges: true,
+		})
+	}
 	return rows
 }
 
@@ -117,7 +255,7 @@ func statusPriority(st string) int {
 	switch strings.ToUpper(strings.TrimSpace(st)) {
 	case "D":
 		return 4
-	case "M":
+	case "M", "T":
 		return 3
 	case "R":
 		return 2
@@ -165,7 +303,7 @@ func flattenNode(
 		if children[i].isDir != children[j].isDir {
 			return children[i].isDir
 		}
-		return strings.ToLower(children[i].name) < strings.ToLower(children[j].name)
+		return children[i].lowerName < children[j].lowerName
 	})
 
 	for _, c := range children {
@@ -278,7 +416,7 @@ func buildTurnTreeRows(
 		t := turns[i]
 		isActive := i == activeTurnIdx
 		isExpanded := false
-		if override, ok := expandedTurns[i]; ok {
+		if override, ok := expandedTurns[t.Index]; ok {
 			isExpanded = override && isActive
 		} else {
 			isExpanded = isActive
@@ -328,7 +466,7 @@ func buildCommitTreeRows(
 	commits []snapshot.CommitInfo,
 	activeCommitIdx int,
 	activeFiles []snapshot.FileChange,
-	expandedCommits map[int]bool,
+	expandedCommits map[string]bool,
 	filterQuery string,
 ) []treeRow {
 	rows := []treeRow{}
@@ -337,7 +475,7 @@ func buildCommitTreeRows(
 	for i, c := range commits {
 		isActive := i == activeCommitIdx
 		isExpanded := false
-		if override, ok := expandedCommits[i]; ok {
+		if override, ok := expandedCommits[c.Hash]; ok {
 			isExpanded = override && isActive
 		} else {
 			isExpanded = isActive

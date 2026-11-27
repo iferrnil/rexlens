@@ -2,14 +2,43 @@ package tui
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
-// editTextCursor applies rune-safe single-line editing (left/right, Home/End, Ctrl+A/E/U/K,
-// Backspace, Delete, text insertion) to *text and *cursor. Returns true if the event was handled.
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func prevWordPos(runes []rune, pos int) int {
+	i := pos
+	for i > 0 && !isWordRune(runes[i-1]) {
+		i--
+	}
+	for i > 0 && isWordRune(runes[i-1]) {
+		i--
+	}
+	return i
+}
+
+func nextWordPos(runes []rune, pos int) int {
+	i := pos
+	n := len(runes)
+	for i < n && !isWordRune(runes[i]) {
+		i++
+	}
+	for i < n && isWordRune(runes[i]) {
+		i++
+	}
+	return i
+}
+
+// editTextCursor applies rune-safe single-line editing (left/right, word navigation/deletion,
+// Home/End, Ctrl+A/E/U/K/W, Backspace, Delete, sanitized text insertion) to *text and *cursor.
+// Returns true if the event was handled.
 func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 	runes := []rune(*text)
 	pos := *cursor
@@ -33,11 +62,37 @@ func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 		}
 		*cursor = pos
 		return true
+	case "alt+left", "alt+b", "ctrl+left":
+		*cursor = prevWordPos(runes, pos)
+		return true
+	case "alt+right", "alt+f", "ctrl+right":
+		*cursor = nextWordPos(runes, pos)
+		return true
 	case "home", "ctrl+a":
 		*cursor = 0
 		return true
 	case "end", "ctrl+e":
 		*cursor = len(runes)
+		return true
+	case "ctrl+w", "alt+backspace", "ctrl+backspace":
+		prev := prevWordPos(runes, pos)
+		if prev < pos {
+			next := make([]rune, 0, len(runes)-(pos-prev))
+			next = append(next, runes[:prev]...)
+			next = append(next, runes[pos:]...)
+			*text = string(next)
+			*cursor = prev
+		}
+		return true
+	case "alt+d", "alt+delete":
+		nextEnd := nextWordPos(runes, pos)
+		if nextEnd > pos {
+			next := make([]rune, 0, len(runes)-(nextEnd-pos))
+			next = append(next, runes[:pos]...)
+			next = append(next, runes[nextEnd:]...)
+			*text = string(next)
+		}
+		*cursor = pos
 		return true
 	case "ctrl+u":
 		if pos > 0 {
@@ -71,7 +126,11 @@ func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 		return true
 	default:
 		if msg.Text != "" {
-			ins := []rune(msg.Text)
+			san := sanitizeSingleLine(msg.Text)
+			if san == "" {
+				return false
+			}
+			ins := []rune(san)
 			next := make([]rune, 0, len(runes)+len(ins))
 			next = append(next, runes[:pos]...)
 			next = append(next, ins...)

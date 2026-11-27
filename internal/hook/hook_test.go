@@ -107,3 +107,94 @@ func TestHandleRejectsAfterEditAndWritesNoLastEvent(t *testing.T) {
 		t.Fatalf("expected no last-event file created, got statErr=%v", statErr)
 	}
 }
+
+func TestUninstallAllThreeAgentsPreservesUserSettingsAndCleansEmptyFiles(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+
+	// Seed existing user config + legacy rexeditor entry.
+	claudeCfg := filepath.Join(repo, ".claude", "settings.local.json")
+	if err := os.MkdirAll(filepath.Dir(claudeCfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingClaude := `{"permissions":{"allow":["Bash(go test:*)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo keep-me"}]}]}}`
+	if err := os.WriteFile(claudeCfg, []byte(existingClaude), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, agent := range []Agent{AgentAgy, AgentClaude, AgentCodex} {
+		if _, err := Install(InstallOptions{
+			RepoDir:    repo,
+			Agent:      agent,
+			BinaryPath: "/usr/local/bin/rexlens",
+		}); err != nil {
+			t.Fatalf("Install(%s) failed: %v", agent, err)
+		}
+	}
+
+	// Inject a legacy "rexeditor" section into .agents/hooks.json to confirm full cleanup.
+	agyCfg := filepath.Join(repo, ".agents", "hooks.json")
+	agyRaw, err := os.ReadFile(agyCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyText := strings.Replace(string(agyRaw), "{", `{"rexeditor": {"Stop": []}, `, 1)
+	if err := os.WriteFile(agyCfg, []byte(agyText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run uninstall reports files without modifying them.
+	dryRes, err := Uninstall(InstallOptions{RepoDir: repo, Agent: AgentCodex, DryRun: true})
+	if err != nil {
+		t.Fatalf("Uninstall dry-run failed: %v", err)
+	}
+	codexCfg := filepath.Join(repo, ".codex", "hooks.json")
+	if !dryRes.DryRun || len(dryRes.UpdatedFiles) != 1 || dryRes.UpdatedFiles[0] != codexCfg {
+		t.Fatalf("unexpected dry-run uninstall result: %+v", dryRes)
+	}
+	if _, err := os.Stat(codexCfg); err != nil {
+		t.Fatalf("expected %s to still exist after dry-run: %v", codexCfg, err)
+	}
+
+	// Real uninstall removes rexlens hooks across all 3 agents.
+	for _, agent := range []Agent{AgentAgy, AgentClaude, AgentCodex} {
+		res, err := Uninstall(InstallOptions{RepoDir: repo, Agent: agent})
+		if err != nil {
+			t.Fatalf("Uninstall(%s) failed: %v", agent, err)
+		}
+		if len(res.UpdatedFiles) != 1 {
+			t.Fatalf("expected 1 updated file for %s, got %+v", agent, res)
+		}
+	}
+
+	// Claude preserves user permissions & non-rexlens Stop hook.
+	claudeAfter, err := os.ReadFile(claudeCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(claudeAfter), "echo keep-me") || !strings.Contains(string(claudeAfter), "permissions") {
+		t.Fatalf("expected user settings/hook preserved, got:\n%s", string(claudeAfter))
+	}
+	if strings.Contains(string(claudeAfter), "rexlens hook") {
+		t.Fatalf("expected rexlens hook removed from claude config, got:\n%s", string(claudeAfter))
+	}
+
+	// Codex & agy files were rexlens/rexeditor-only and should be removed cleanly.
+	for _, gone := range []string{codexCfg, agyCfg} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected empty hook file %s to be deleted, statErr=%v", gone, err)
+		}
+	}
+
+	// Second uninstall is an idempotent no-op.
+	for _, agent := range []Agent{AgentAgy, AgentClaude, AgentCodex} {
+		res, err := Uninstall(InstallOptions{RepoDir: repo, Agent: agent})
+		if err != nil {
+			t.Fatalf("second Uninstall(%s) failed: %v", agent, err)
+		}
+		if len(res.UpdatedFiles) != 0 {
+			t.Fatalf("expected idempotent 0 updated files for %s, got %+v", agent, res.UpdatedFiles)
+		}
+	}
+}

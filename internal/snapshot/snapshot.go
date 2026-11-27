@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,18 +14,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/lang/rexlens/internal/fsatomic"
 )
-
-// emptyTreeHash is Git's well-known SHA-1 for an empty tree object.
-const emptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
-const maxTurnHistory = 50
 
 // Scope selects the comparison range for diff calculation.
 type Scope string
@@ -37,6 +28,8 @@ const (
 	ScopeUncommitted Scope = "uncommitted"
 	ScopeBranch      Scope = "branch"
 	ScopeCommit      Scope = "commit"
+	ScopeRange       Scope = "range"
+	ScopeStdin       Scope = "stdin"
 )
 
 // FileKind distinguishes regular files from symlinks and submodules.
@@ -55,6 +48,7 @@ type FileChange struct {
 	OldPath   string   `json:"oldPath,omitempty"`
 	Status    string   `json:"status"`
 	Kind      FileKind `json:"kind"`
+	OldKind   FileKind `json:"oldKind,omitempty"`
 	Binary    bool     `json:"binary,omitempty"`
 	Truncated bool     `json:"truncated,omitempty"`
 	Additions int      `json:"additions"`
@@ -100,312 +94,6 @@ type CommitInfo struct {
 	RelTime   string `json:"relTime"`
 }
 
-type repoContext struct {
-	root     string
-	gitDir   string
-	stateDir string
-}
-
-func resolveRepoContext(ctx context.Context, dir string) repoContext {
-	if dir == "" {
-		dir = "."
-	}
-	root := dir
-	gitDir := ""
-	out, err := runGit(ctx, dir, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir")
-	if err == nil {
-		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if len(lines) >= 1 && strings.TrimSpace(lines[0]) != "" {
-			root = strings.TrimSpace(lines[0])
-		}
-		if len(lines) >= 2 && strings.TrimSpace(lines[1]) != "" {
-			gitDir = strings.TrimSpace(lines[1])
-		}
-	}
-	if gitDir == "" {
-		gitDir = filepath.Join(root, ".git")
-	}
-	return repoContext{
-		root:     root,
-		gitDir:   gitDir,
-		stateDir: filepath.Join(gitDir, "rexlens"),
-	}
-}
-
-// ResolveRepoRoot returns the top-level directory of the Git repository containing dir.
-// If git resolution fails, it returns dir unchanged.
-func ResolveRepoRoot(ctx context.Context, dir string) string {
-	return resolveRepoContext(ctx, dir).root
-}
-
-// GitDir returns the absolute Git directory path for repoDir, supporting worktrees
-// and subdirectories. Falls back to <repoDir>/.git if git resolution fails.
-func GitDir(ctx context.Context, repoDir string) string {
-	return resolveRepoContext(ctx, repoDir).gitDir
-}
-
-// StateDir returns <git-dir>/rexlens for repoDir, properly isolating Git worktrees
-// (where .git is a file pointing to .git/worktrees/<name>) and nested subdirectories.
-func StateDir(ctx context.Context, repoDir string) string {
-	return resolveRepoContext(ctx, repoDir).stateDir
-}
-
-// HeadHash returns the resolved commit hash for HEAD, or "" on an unborn branch.
-func HeadHash(ctx context.Context, repoDir string) string {
-	out, err := runGit(ctx, repoDir, nil, "rev-parse", "--verify", "HEAD")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out)
-}
-
-// ComputeFingerprint returns a fast, lightweight digest of HEAD + working-tree status +
-// size/mtime of every dirty file + rexlens state files (turns/comments) so editing an
-// already-modified file immediately invalidates the fingerprint while idle repos stay cheap.
-func ComputeFingerprint(ctx context.Context, repoDir string) string {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-
-	rc := resolveRepoContext(ctx, repoDir)
-	head, _ := runGit(ctx, rc.root, nil, "rev-parse", "--verify", "HEAD")
-	statusBytes, stErr := runGitStatusBytes(ctx, rc.root, "status", "--porcelain=v1", "-z", "-uall")
-	if stErr != nil || ctx.Err() != nil {
-		return ""
-	}
-
-	var meta strings.Builder
-	meta.WriteString(strings.TrimSpace(head))
-	meta.WriteByte('|')
-	meta.Write(statusBytes)
-
-	// Stat every dirty/untracked path so subsequent edits to an already-modified file change the fingerprint.
-	entries := bytes.Split(statusBytes, []byte{0})
-	for i := 0; i < len(entries); i++ {
-		entry := entries[i]
-		if len(entry) < 4 {
-			continue
-		}
-		x := entry[0]
-		y := entry[1]
-		rel := string(entry[3:])
-		// Under -z, renames and copies emit "XY new\0old\0"; skip the secondary old path entry.
-		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
-			i++
-		}
-		local := filepath.FromSlash(rel)
-		if !filepath.IsLocal(local) {
-			continue
-		}
-		if info, err := os.Lstat(filepath.Join(rc.root, local)); err == nil {
-			fmt.Fprintf(&meta, "|%s:%d:%d", rel, info.Size(), info.ModTime().UnixNano())
-		}
-	}
-
-	for _, name := range []string{"turns.json", "comments.json"} {
-		if info, err := os.Stat(filepath.Join(rc.stateDir, name)); err == nil {
-			fmt.Fprintf(&meta, "|%s:%d:%d", name, info.Size(), info.ModTime().UnixNano())
-		}
-	}
-	return fsatomic.HashBytes([]byte(meta.String()))
-}
-
-func runGitStatusBytes(ctx context.Context, root string, args ...string) ([]byte, error) {
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", root)
-	fullArgs = append(fullArgs, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(nil)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), err)
-	}
-	return stdout.Bytes(), nil
-}
-
-// CaptureTree snapshots the entire working tree (tracked + untracked, honoring .gitignore)
-// into a Git tree object using a temporary GIT_INDEX_FILE, never modifying the real index.
-func CaptureTree(ctx context.Context, repoDir string) (string, error) {
-	return captureTree(ctx, resolveRepoContext(ctx, repoDir))
-}
-
-func captureTree(ctx context.Context, rc repoContext) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "rexlens-index-*")
-	if err != nil {
-		return "", fmt.Errorf("creating temp git index dir: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	tmpIndex := filepath.Join(tmpDir, "index")
-
-	// Seed the temp index from the real .git/index stat cache (read-only) so git add -A
-	// skips re-hashing unchanged files; fall back to an empty temp index if unavailable.
-	realIndex := filepath.Join(rc.gitDir, "index")
-	if src, openErr := os.Open(realIndex); openErr == nil {
-		dst, dstErr := os.OpenFile(tmpIndex, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if dstErr == nil {
-			if _, cpErr := io.Copy(dst, src); cpErr != nil {
-				_ = dst.Close()
-				_ = os.Remove(tmpIndex)
-			} else if closeErr := dst.Close(); closeErr != nil {
-				_ = os.Remove(tmpIndex)
-			}
-		}
-		_ = src.Close()
-	}
-
-	env := append(os.Environ(), "GIT_INDEX_FILE="+tmpIndex)
-
-	if _, err := runGit(ctx, rc.root, env, "add", "-A"); err != nil {
-		return "", fmt.Errorf("staging worktree into temp index: %w", err)
-	}
-
-	tree, err := runGit(ctx, rc.root, env, "write-tree")
-	if err != nil {
-		return "", fmt.Errorf("writing temp git tree: %w", err)
-	}
-
-	return strings.TrimSpace(tree), nil
-}
-
-// RecordTurnStart appends a new turn baseline snapshot to <git-dir>/rexlens/turns.json under a file lock.
-func RecordTurnStart(ctx context.Context, repoDir string, agent ...string) (TurnRecord, error) {
-	rc := resolveRepoContext(ctx, repoDir)
-	agentName := ""
-	if len(agent) > 0 {
-		agentName = agent[0]
-	}
-
-	tree, err := captureTree(ctx, rc)
-	if err != nil {
-		return TurnRecord{}, err
-	}
-
-	var rec TurnRecord
-	lockPath := filepath.Join(rc.stateDir, "turns.json.lock")
-	err = fsatomic.WithLockContext(ctx, lockPath, func() error {
-		hist, loadErr := loadTurnHistoryFrom(rc.stateDir)
-		if loadErr != nil {
-			return loadErr
-		}
-
-		now := time.Now().UTC()
-		if n := len(hist.Turns); n > 0 && hist.Turns[n-1].EndTree == "" {
-			hist.Turns[n-1].EndTree = tree
-			hist.Turns[n-1].EndedAt = now
-		}
-
-		nextIdx := 1
-		if n := len(hist.Turns); n > 0 {
-			nextIdx = hist.Turns[n-1].Index + 1
-		}
-
-		rec = TurnRecord{
-			Index:     nextIdx,
-			Agent:     agentName,
-			StartTree: tree,
-			StartedAt: now,
-		}
-		hist.Turns = append(hist.Turns, rec)
-		if len(hist.Turns) > maxTurnHistory {
-			hist.Turns = hist.Turns[len(hist.Turns)-maxTurnHistory:]
-		}
-
-		return saveTurnHistoryTo(rc.stateDir, hist)
-	})
-	if err != nil {
-		return TurnRecord{}, err
-	}
-	return rec, nil
-}
-
-// RecordTurnEnd closes the latest turn snapshot under a file lock, self-healing if turn-start was missed.
-func RecordTurnEnd(ctx context.Context, repoDir string, agent ...string) (TurnRecord, error) {
-	rc := resolveRepoContext(ctx, repoDir)
-	agentName := ""
-	if len(agent) > 0 {
-		agentName = agent[0]
-	}
-
-	endTree, err := captureTree(ctx, rc)
-	if err != nil {
-		return TurnRecord{}, err
-	}
-
-	var rec TurnRecord
-	lockPath := filepath.Join(rc.stateDir, "turns.json.lock")
-	err = fsatomic.WithLockContext(ctx, lockPath, func() error {
-		hist, loadErr := loadTurnHistoryFrom(rc.stateDir)
-		if loadErr != nil {
-			return loadErr
-		}
-
-		now := time.Now().UTC()
-		if n := len(hist.Turns); n > 0 && hist.Turns[n-1].EndTree == "" {
-			hist.Turns[n-1].EndTree = endTree
-			hist.Turns[n-1].EndedAt = now
-			if hist.Turns[n-1].Agent == "" && agentName != "" {
-				hist.Turns[n-1].Agent = agentName
-			}
-			rec = hist.Turns[n-1]
-			return saveTurnHistoryTo(rc.stateDir, hist)
-		}
-
-		startTree := resolveHeadOrEmpty(ctx, rc.root)
-		nextIdx := 1
-		if n := len(hist.Turns); n > 0 {
-			if hist.Turns[n-1].EndTree != "" && gitTreeExists(ctx, rc.root, hist.Turns[n-1].EndTree) {
-				startTree = hist.Turns[n-1].EndTree
-			}
-			nextIdx = hist.Turns[n-1].Index + 1
-		}
-
-		rec = TurnRecord{
-			Index:     nextIdx,
-			Agent:     agentName,
-			StartTree: startTree,
-			EndTree:   endTree,
-			StartedAt: now,
-			EndedAt:   now,
-		}
-		hist.Turns = append(hist.Turns, rec)
-		if len(hist.Turns) > maxTurnHistory {
-			hist.Turns = hist.Turns[len(hist.Turns)-maxTurnHistory:]
-		}
-
-		return saveTurnHistoryTo(rc.stateDir, hist)
-	})
-	if err != nil {
-		return TurnRecord{}, err
-	}
-	return rec, nil
-}
-
-// LoadTurnHistory loads the per-repository/worktree turn history.
-func LoadTurnHistory(repoDir string) (TurnHistory, error) {
-	return loadTurnHistoryFrom(StateDir(context.Background(), repoDir))
-}
-
-func loadTurnHistoryFrom(stateDir string) (TurnHistory, error) {
-	path := filepath.Join(stateDir, "turns.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return TurnHistory{Turns: []TurnRecord{}}, nil
-		}
-		return TurnHistory{}, fmt.Errorf("reading turn history %q: %w", path, err)
-	}
-
-	var hist TurnHistory
-	if err := json.Unmarshal(data, &hist); err != nil {
-		return TurnHistory{}, fmt.Errorf("parsing turn history %q: %w", path, err)
-	}
-	if hist.Turns == nil {
-		hist.Turns = []TurnRecord{}
-	}
-	return hist, nil
-}
-
 // ComputeDiff calculates structured file changes and hunks for the requested scope.
 func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary, error) {
 	root := ResolveRepoRoot(ctx, repoDir)
@@ -424,50 +112,132 @@ func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary,
 		baseRef := resolveHeadOrEmpty(ctx, root)
 		return diffWorktreeAgainstBase(ctx, root, ScopeUncommitted, baseRef, "")
 	case ScopeBranch:
-		baseRef, label := resolveBranchBase(ctx, root)
-		return diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
+		return ComputeBranchDiff(ctx, root, "")
 	default:
 		return DiffSummary{}, fmt.Errorf("unsupported diff scope %q", scope)
 	}
 }
 
-// ComputeTurnDiff computes the diff for a specific 0-based turn index in TurnHistory.
-func ComputeTurnDiff(ctx context.Context, repoDir string, turnPos int) (DiffSummary, error) {
+// ComputeBranchDiff computes the branch diff comparing the live worktree against either
+// an explicit baseOverride ref (when non-empty) or the auto-detected default branch base.
+func ComputeBranchDiff(ctx context.Context, repoDir, baseOverride string) (DiffSummary, error) {
 	root := ResolveRepoRoot(ctx, repoDir)
-	hist, err := LoadTurnHistory(root)
+	trimmed := strings.TrimSpace(baseOverride)
+	if trimmed == "" {
+		baseRef, label := resolveBranchBase(ctx, root)
+		return diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
+	}
+	baseRef, label, err := resolveExplicitBranchBase(ctx, root, trimmed)
 	if err != nil {
 		return DiffSummary{}, err
 	}
-	if len(hist.Turns) == 0 {
-		return ComputeDiff(ctx, root, ScopeUncommitted)
-	}
-	if turnPos < 0 {
-		turnPos = 0
-	}
-	if turnPos >= len(hist.Turns) {
-		turnPos = len(hist.Turns) - 1
+	return diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
+}
+
+// ComputeRangeDiff computes a read-only structured diff for a Git range specification
+// such as "A..B", "A...B", or a single base ref "A" (compared against HEAD).
+func ComputeRangeDiff(ctx context.Context, repoDir, rangeSpec string) (DiffSummary, error) {
+	root := ResolveRepoRoot(ctx, repoDir)
+	spec := strings.TrimSpace(rangeSpec)
+	if spec == "" {
+		return DiffSummary{}, errors.New("empty git diff range")
 	}
 
-	turn := hist.Turns[turnPos]
-	agentTag := ""
-	if turn.Agent != "" {
-		agentTag = " · " + turn.Agent
-	}
-	label := fmt.Sprintf("Turn %d/%d%s · %s", turnPos+1, len(hist.Turns), agentTag, turn.StartedAt.Local().Format("15:04"))
-
-	if turn.EndTree == "" || turnPos == len(hist.Turns)-1 {
-		baseRef := turn.StartTree
-		if !gitTreeExists(ctx, root, baseRef) {
-			baseRef = resolveHeadOrEmpty(ctx, root)
-			label += " (pruned, vs HEAD)"
+	if left, right, ok := strings.Cut(spec, "..."); ok {
+		leftRef := strings.TrimSpace(left)
+		rightRef := strings.TrimSpace(right)
+		if leftRef == "" {
+			leftRef = "HEAD"
 		}
-		// Compare directly against the live worktree without staging temp loose objects.
-		return diffWorktreeAgainstBase(ctx, root, ScopeLastTurn, baseRef, label)
+		if rightRef == "" {
+			rightRef = "HEAD"
+		}
+		if err := validateGitRef(leftRef); err != nil {
+			return DiffSummary{}, err
+		}
+		if err := validateGitRef(rightRef); err != nil {
+			return DiffSummary{}, err
+		}
+		if _, err := resolveCommitRef(ctx, root, leftRef); err != nil {
+			return DiffSummary{}, err
+		}
+		resolvedRight, err := resolveCommitRef(ctx, root, rightRef)
+		if err != nil {
+			return DiffSummary{}, err
+		}
+		mbOut, err := runGit(ctx, root, nil, "merge-base", "--end-of-options", leftRef, rightRef)
+		if err != nil {
+			return DiffSummary{}, fmt.Errorf("resolving merge-base for %s...%s: %w", leftRef, rightRef, err)
+		}
+		baseRef := strings.TrimSpace(mbOut)
+		if baseRef == "" {
+			return DiffSummary{}, fmt.Errorf("empty merge-base for %s...%s", leftRef, rightRef)
+		}
+		return diffTrees(ctx, root, ScopeRange, baseRef, resolvedRight, leftRef+"..."+rightRef)
 	}
-	if !gitTreeExists(ctx, root, turn.StartTree) || !gitTreeExists(ctx, root, turn.EndTree) {
-		return DiffSummary{}, fmt.Errorf("turn snapshot pruned by git gc")
+
+	if left, right, ok := strings.Cut(spec, ".."); ok {
+		leftRef := strings.TrimSpace(left)
+		rightRef := strings.TrimSpace(right)
+		if leftRef == "" {
+			leftRef = "HEAD"
+		}
+		if rightRef == "" {
+			rightRef = "HEAD"
+		}
+		resolvedLeft, err := resolveCommitRef(ctx, root, leftRef)
+		if err != nil {
+			return DiffSummary{}, err
+		}
+		resolvedRight, err := resolveCommitRef(ctx, root, rightRef)
+		if err != nil {
+			return DiffSummary{}, err
+		}
+		return diffTrees(ctx, root, ScopeRange, resolvedLeft, resolvedRight, leftRef+".."+rightRef)
 	}
-	return diffTrees(ctx, root, ScopeLastTurn, turn.StartTree, turn.EndTree, label)
+
+	resolvedBase, err := resolveCommitRef(ctx, root, spec)
+	if err != nil {
+		return DiffSummary{}, err
+	}
+	resolvedHead, err := resolveCommitRef(ctx, root, "HEAD")
+	if err != nil {
+		return DiffSummary{}, err
+	}
+	return diffTrees(ctx, root, ScopeRange, resolvedBase, resolvedHead, spec+"..HEAD")
+}
+
+// ParseDiffStream parses a unified diff stream (e.g. from stdin or `gh pr diff`)
+// into a standalone ScopeStdin DiffSummary without requiring a Git repository.
+func ParseDiffStream(r io.Reader, label string) (DiffSummary, error) {
+	if r == nil {
+		return DiffSummary{}, errors.New("nil diff stream")
+	}
+	files, truncated, err := parseUnifiedDiffReaderWithLimits(r, defaultDiffLimits)
+	if err != nil {
+		return DiffSummary{}, fmt.Errorf("parsing unified diff stream: %w", err)
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].Path < files[j].Path
+	})
+	totalAdd, totalDel := 0, 0
+	for _, f := range files {
+		totalAdd += f.Additions
+		totalDel += f.Deletions
+	}
+	lbl := strings.TrimSpace(label)
+	if lbl == "" {
+		lbl = "stdin"
+	}
+	return DiffSummary{
+		Scope:          ScopeStdin,
+		Label:          lbl,
+		TotalFiles:     len(files),
+		TotalAdditions: totalAdd,
+		TotalDeletions: totalDel,
+		Truncated:      truncated,
+		Files:          files,
+	}, nil
 }
 
 // ListCommits returns up to limit recent commits from the repository's Git history.
@@ -534,12 +304,17 @@ func ComputeCommitDiff(ctx context.Context, repoDir string, commitHash string) (
 }
 
 func diffWorktreeAgainstBase(ctx context.Context, root string, scope Scope, baseRef, label string) (DiffSummary, error) {
+	return diffWorktreeAgainstBaseWithLimits(ctx, root, scope, baseRef, label, defaultDiffLimits)
+}
+
+func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope Scope, baseRef, label string, limits diffLimits) (DiffSummary, error) {
 	if err := validateGitRef(baseRef); err != nil {
 		return DiffSummary{}, err
 	}
-	files, err := streamGitDiff(
+	files, summaryTruncated, err := streamGitDiffWithLimits(
 		ctx,
 		root,
+		limits,
 		"-c", "core.quotepath=false",
 		"diff",
 		"--unified=3",
@@ -611,14 +386,32 @@ func diffWorktreeAgainstBase(ctx context.Context, root string, scope Scope, base
 	}
 	files = compact
 
+	untrackedRead := 0
 	for _, relPath := range untracked {
 		if seen[relPath] {
+			continue
+		}
+		if limits.maxFiles > 0 && len(files) >= limits.maxFiles {
+			summaryTruncated = true
+			break
+		}
+		if limits.maxUntracked > 0 && untrackedRead >= limits.maxUntracked {
+			files = append(files, FileChange{
+				Path:      relPath,
+				Status:    "A",
+				Kind:      KindFile,
+				Truncated: true,
+				Hunks:     []Hunk{},
+			})
+			seen[relPath] = true
+			summaryTruncated = true
 			continue
 		}
 		if fc, ok := buildUntrackedFileChange(root, relPath); ok {
 			files = append(files, fc)
 			seen[relPath] = true
 		}
+		untrackedRead++
 	}
 
 	sort.Slice(files, func(i, j int) bool {
@@ -640,6 +433,7 @@ func diffWorktreeAgainstBase(ctx context.Context, root string, scope Scope, base
 		TotalFiles:     len(files),
 		TotalAdditions: totalAdd,
 		TotalDeletions: totalDel,
+		Truncated:      summaryTruncated,
 		Files:          files,
 		AllFiles:       allFiles,
 	}, nil
@@ -866,9 +660,10 @@ func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, 
 	if err := validateGitRef(headRef); err != nil {
 		return DiffSummary{}, err
 	}
-	files, err := streamGitDiff(
+	files, summaryTruncated, err := streamGitDiffWithLimits(
 		ctx,
 		root,
+		defaultDiffLimits,
 		"-c", "core.quotepath=false",
 		"diff",
 		"--unified=3",
@@ -902,12 +697,13 @@ func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, 
 		TotalFiles:     len(files),
 		TotalAdditions: totalAdd,
 		TotalDeletions: totalDel,
+		Truncated:      summaryTruncated,
 		Files:          files,
 		AllFiles:       listRepoFiles(ctx, root),
 	}, nil
 }
 
-func streamGitDiff(ctx context.Context, root string, args ...string) ([]FileChange, error) {
+func streamGitDiffWithLimits(ctx context.Context, root string, limits diffLimits, args ...string) ([]FileChange, bool, error) {
 	fullArgs := make([]string, 0, len(args)+2)
 	fullArgs = append(fullArgs, "-C", root)
 	fullArgs = append(fullArgs, args...)
@@ -916,24 +712,24 @@ func streamGitDiff(ctx context.Context, root string, args ...string) ([]FileChan
 	cmd.Env = gitCommandEnv(nil)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	files, parseErr := ParseUnifiedDiffReader(stdout)
+	files, truncated, parseErr := parseUnifiedDiffReaderWithLimits(stdout, limits)
 	_ = stdout.Close()
 	waitErr := cmd.Wait()
 	if parseErr != nil {
-		return nil, parseErr
+		return nil, false, parseErr
 	}
 	if waitErr != nil {
-		return nil, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), waitErr)
+		return nil, false, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), waitErr)
 	}
-	return files, nil
+	return files, truncated, nil
 }
 
 // listRepoFilesAndUntracked returns tracked+untracked repository paths (capped at 10,000)
@@ -986,22 +782,27 @@ func listRepoFiles(ctx context.Context, repoDir string) []string {
 	return all
 }
 
+func finalizePreviewBytes(data []byte, truncated bool) ([]string, bool, bool) {
+	if truncated {
+		return nil, false, true
+	}
+	if isBinaryBytes(data) {
+		return nil, true, false
+	}
+	if isTruncatedLines(data) {
+		return nil, false, true
+	}
+	return decodePreviewText(data), false, false
+}
+
 // ReadFilePreview reads a working-tree file for syntax-highlighted preview in the TUI.
 func ReadFilePreview(repoDir, relPath string) ([]string, bool, bool, error) {
 	data, truncated, err := ReadRepoFileLimited(repoDir, relPath, maxFileBytes)
 	if err != nil {
 		return nil, false, false, err
 	}
-	if truncated {
-		return nil, false, true, nil
-	}
-	if isBinaryBytes(data) {
-		return nil, true, false, nil
-	}
-	if isTruncatedLines(data) {
-		return nil, false, true, nil
-	}
-	return decodePreviewText(data), false, false, nil
+	lines, isBin, isTrunc := finalizePreviewBytes(data, truncated)
+	return lines, isBin, isTrunc, nil
 }
 
 // ReadCommitFilePreview reads a file's exact content at a given Git commit/tree ref
@@ -1017,43 +818,13 @@ func ReadCommitFilePreview(ctx context.Context, repoDir, ref, relPath string) ([
 		return nil, false, false, err
 	}
 
-	cmdCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	spec := ref + ":" + filepath.ToSlash(relPath)
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "cat-file", "blob", "--end-of-options", spec)
-	cmd.Env = gitCommandEnv(nil)
-	stdout, err := cmd.StdoutPipe()
+	data, truncated, err := runGitBytesLimited(ctx, repoDir, nil, maxFileBytes, "cat-file", "blob", "--end-of-options", spec)
 	if err != nil {
-		return nil, false, false, fmt.Errorf("opening pipe for %q at %s: %w", relPath, ref, err)
+		return nil, false, false, fmt.Errorf("reading %q at %s: %w", relPath, ref, err)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, false, false, fmt.Errorf("starting git cat-file for %q: %w", relPath, err)
-	}
-
-	data, readErr := io.ReadAll(io.LimitReader(stdout, maxFileBytes+1))
-	_ = stdout.Close()
-	if int64(len(data)) > maxFileBytes {
-		cancel()
-		_ = cmd.Wait()
-		return nil, false, true, nil
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		return nil, false, false, fmt.Errorf("reading %q at %s: %w", relPath, ref, readErr)
-	}
-	if waitErr != nil {
-		return nil, false, false, fmt.Errorf("reading %q at %s (%s): %w", relPath, ref, strings.TrimSpace(stderr.String()), waitErr)
-	}
-	if isBinaryBytes(data) {
-		return nil, true, false, nil
-	}
-	if isTruncatedLines(data) {
-		return nil, false, true, nil
-	}
-	return decodePreviewText(data), false, false, nil
+	lines, isBin, isTrunc := finalizePreviewBytes(data, truncated)
+	return lines, isBin, isTrunc, nil
 }
 
 func isBinaryBytes(data []byte) bool {
@@ -1079,179 +850,4 @@ func decodePreviewText(data []byte) []string {
 	s := strings.ReplaceAll(string(data), "\r\n", "\n")
 	s = strings.TrimSuffix(s, "\n")
 	return strings.Split(s, "\n")
-}
-
-func resolveHeadOrEmpty(ctx context.Context, repoDir string) string {
-	out, err := runGit(ctx, repoDir, nil, "rev-parse", "--verify", "HEAD^{tree}")
-	if err != nil {
-		return emptyTreeHash
-	}
-	return strings.TrimSpace(out)
-}
-
-func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
-	curBranch := "HEAD"
-	if out, err := runGit(ctx, repoDir, nil, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		if trimmed := strings.TrimSpace(out); trimmed != "" {
-			curBranch = trimmed
-		}
-	}
-
-	candidates := []string{"main", "master", "origin/main", "origin/master"}
-	if sym, err := runGit(ctx, repoDir, nil, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); err == nil {
-		if def := strings.TrimSpace(sym); def != "" {
-			dedup := []string{def}
-			for _, c := range candidates {
-				if c != def {
-					dedup = append(dedup, c)
-				}
-			}
-			candidates = dedup
-		}
-	}
-
-	baseRef := ""
-	baseName := ""
-	for _, candidate := range candidates {
-		if err := validateGitRef(candidate); err != nil {
-			continue
-		}
-		out, err := runGit(ctx, repoDir, nil, "merge-base", "--end-of-options", "HEAD", candidate)
-		if err == nil {
-			if base := strings.TrimSpace(out); base != "" {
-				baseRef = base
-				baseName = candidate
-				break
-			}
-		}
-	}
-	if baseRef == "" {
-		baseRef = resolveHeadOrEmpty(ctx, repoDir)
-		baseName = "HEAD"
-	}
-
-	ahead := 0
-	if baseRef != emptyTreeHash {
-		if cntOut, err := runGit(ctx, repoDir, nil, "rev-list", "--count", baseRef+"..HEAD"); err == nil {
-			if n, convErr := strconv.Atoi(strings.TrimSpace(cntOut)); convErr == nil && n >= 0 {
-				ahead = n
-			}
-		}
-	}
-
-	var label string
-	switch {
-	case ahead == 0 && (curBranch == baseName || baseName == "HEAD"):
-		label = fmt.Sprintf("On %s (0 branch commits — same as All Changes)", curBranch)
-	case ahead == 0:
-		label = fmt.Sprintf("%s → %s (0 commits ahead)", curBranch, baseName)
-	case ahead == 1:
-		label = fmt.Sprintf("%s → %s (1 commit)", curBranch, baseName)
-	default:
-		label = fmt.Sprintf("%s → %s (%d commits)", curBranch, baseName, ahead)
-	}
-	return baseRef, label
-}
-
-func saveTurnHistoryTo(stateDir string, hist TurnHistory) error {
-	path := filepath.Join(stateDir, "turns.json")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return fmt.Errorf("creating turn history dir: %w", err)
-	}
-
-	payload, err := json.MarshalIndent(hist, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshaling turn history: %w", err)
-	}
-	payload = append(payload, '\n')
-
-	_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-		Path:    path,
-		Content: payload,
-		Actor:   "snapshot",
-	})
-	if err != nil {
-		return fmt.Errorf("saving turn history: %w", err)
-	}
-	return nil
-}
-
-func gitCommandEnv(env []string) []string {
-	var base []string
-	if env != nil {
-		base = make([]string, len(env), len(env)+1)
-		copy(base, env)
-	} else {
-		sysEnv := os.Environ()
-		base = make([]string, len(sysEnv), len(sysEnv)+1)
-		copy(base, sysEnv)
-	}
-	return append(base, "GIT_OPTIONAL_LOCKS=0")
-}
-
-func gitTreeExists(ctx context.Context, repoDir, ref string) bool {
-	if ref == "" || validateGitRef(ref) != nil {
-		return false
-	}
-	if ref == emptyTreeHash {
-		return true
-	}
-	_, err := runGit(ctx, repoDir, nil, "cat-file", "-e", "--end-of-options", ref+"^{tree}")
-	return err == nil
-}
-
-func runGitBytesLimited(ctx context.Context, repoDir string, env []string, limitBytes int64, args ...string) ([]byte, bool, error) {
-	cmdCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", repoDir)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(env)
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, false, err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, false, err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, limitBytes+1))
-	_ = stdout.Close()
-	if int64(len(data)) > limitBytes {
-		cancel()
-		_ = cmd.Wait()
-		return nil, true, nil
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		return nil, false, readErr
-	}
-	if waitErr != nil {
-		return nil, false, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), waitErr)
-	}
-	return data, false, nil
-}
-
-func runGit(ctx context.Context, repoDir string, env []string, args ...string) (string, error) {
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", repoDir)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(env)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), err)
-	}
-	return stdout.String(), nil
 }

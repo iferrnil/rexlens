@@ -88,7 +88,8 @@ func TestLoadThemeConfigFromPath(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	missing := loadThemeConfigFromPath(filepath.Join(dir, "missing.json"))
+	missingUC, _ := loadUserConfigFile(filepath.Join(dir, "missing.json"))
+	missing := missingUC.Theme()
 	if missing.DiffTheme != "" {
 		t.Fatalf("expected empty config for missing file, got %+v", missing)
 	}
@@ -98,7 +99,8 @@ func TestLoadThemeConfigFromPath(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(payload), 0o644); err != nil {
 		t.Fatalf("write config.json: %v", err)
 	}
-	loaded := loadThemeConfigFromPath(cfgPath)
+	loadedUC, _ := loadUserConfigFile(cfgPath)
+	loaded := loadedUC.Theme()
 	if loaded.DiffTheme != "catppuccin" || loaded.Colors.AddLine != "#102018" || loaded.Colors.DelSign != "#ff5577" {
 		t.Fatalf("unexpected loaded config: %+v", loaded)
 	}

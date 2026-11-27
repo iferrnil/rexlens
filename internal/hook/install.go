@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,52 +28,105 @@ type InstallResult struct {
 	Notice       string   `json:"notice,omitempty"`
 }
 
+type agentConfigSpec struct {
+	relPath         string
+	installNotice   string
+	uninstallNotice string
+	isAgy           bool
+	includeMatcher  bool
+}
+
+func specForAgent(agent Agent) (agentConfigSpec, error) {
+	switch agent {
+	case AgentClaude:
+		return agentConfigSpec{
+			relPath:         filepath.Join(".claude", "settings.local.json"),
+			installNotice:   "Opt-in Turn hooks for Claude Code (AGENTS.md is never modified).",
+			uninstallNotice: "Removed rexlens hooks from Claude Code settings.",
+		}, nil
+	case AgentCodex:
+		return agentConfigSpec{
+			relPath:         filepath.Join(".codex", "hooks.json"),
+			installNotice:   "Codex verifies local hook hashes: run /hooks inside Codex once to trust .codex/hooks.json (AGENTS.md is never modified).",
+			uninstallNotice: "Removed rexlens hooks from Codex hooks config.",
+			includeMatcher:  true,
+		}, nil
+	case AgentAgy:
+		return agentConfigSpec{
+			relPath:         filepath.Join(".agents", "hooks.json"),
+			installNotice:   "Opt-in agy PreInvocation/Stop hooks for Per Turn snapshots (AGENTS.md is never modified).",
+			uninstallNotice: "Removed rexlens hooks from agy hooks config.",
+			isAgy:           true,
+		}, nil
+	default:
+		return agentConfigSpec{}, fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", agent)
+	}
+}
+
 // Install configures opt-in lifecycle hooks for the requested agent (agy, claude, or codex).
 // It never modifies project source files or AGENTS.md; under DryRun it only reports planned paths.
 func Install(opts InstallOptions) (InstallResult, error) {
+	spec, err := specForAgent(opts.Agent)
+	if err != nil {
+		return InstallResult{}, err
+	}
+
 	binaryPath := opts.BinaryPath
 	if binaryPath == "" {
 		binaryPath = "rexlens"
+	}
+
+	cfgPath := filepath.Join(opts.RepoDir, spec.relPath)
+	res := InstallResult{
+		Agent:        opts.Agent,
+		DryRun:       opts.DryRun,
+		UpdatedFiles: []string{cfgPath},
+		Notice:       spec.installNotice,
+	}
+	if opts.DryRun {
+		return res, nil
+	}
+
+	if spec.isAgy {
+		err = mergeAgyHooks(cfgPath, binaryPath)
+	} else {
+		err = mergeClaudeStyleHooks(cfgPath, opts.Agent, binaryPath, spec.includeMatcher)
+	}
+	if err != nil {
+		return InstallResult{}, err
+	}
+	return res, nil
+}
+
+// Uninstall removes rexlens (and legacy rexeditor) lifecycle hooks for the requested agent
+// without altering unrelated user settings or hooks. Under DryRun it only reports planned changes.
+func Uninstall(opts InstallOptions) (InstallResult, error) {
+	spec, err := specForAgent(opts.Agent)
+	if err != nil {
+		return InstallResult{}, err
+	}
+
+	cfgPath := filepath.Join(opts.RepoDir, spec.relPath)
+	var changed bool
+	if spec.isAgy {
+		changed, err = uninstallAgyHooks(cfgPath, opts.DryRun)
+	} else {
+		changed, err = uninstallClaudeStyleHooks(cfgPath, opts.DryRun)
+	}
+	if err != nil {
+		return InstallResult{}, err
 	}
 
 	res := InstallResult{
 		Agent:        opts.Agent,
 		DryRun:       opts.DryRun,
 		UpdatedFiles: []string{},
+		Notice:       "No rexlens hooks found.",
 	}
-
-	switch opts.Agent {
-	case AgentClaude:
-		cfgPath := filepath.Join(opts.RepoDir, ".claude", "settings.local.json")
+	if changed {
 		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
-		if !opts.DryRun {
-			if err := mergeClaudeStyleHooks(cfgPath, opts.Agent, binaryPath, false); err != nil {
-				return InstallResult{}, err
-			}
-		}
-		res.Notice = "Opt-in Turn hooks for Claude Code (AGENTS.md is never modified)."
-	case AgentCodex:
-		cfgPath := filepath.Join(opts.RepoDir, ".codex", "hooks.json")
-		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
-		if !opts.DryRun {
-			if err := mergeClaudeStyleHooks(cfgPath, opts.Agent, binaryPath, true); err != nil {
-				return InstallResult{}, err
-			}
-		}
-		res.Notice = "Codex verifies local hook hashes: run /hooks inside Codex once to trust .codex/hooks.json (AGENTS.md is never modified)."
-	case AgentAgy:
-		cfgPath := filepath.Join(opts.RepoDir, ".agents", "hooks.json")
-		res.UpdatedFiles = append(res.UpdatedFiles, cfgPath)
-		if !opts.DryRun {
-			if err := mergeAgyHooks(cfgPath, binaryPath); err != nil {
-				return InstallResult{}, err
-			}
-		}
-		res.Notice = "Opt-in agy PreInvocation/Stop hooks for Per Turn snapshots (AGENTS.md is never modified)."
-	default:
-		return InstallResult{}, fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", opts.Agent)
+		res.Notice = spec.uninstallNotice
 	}
-
 	return res, nil
 }
 
@@ -88,24 +142,47 @@ func installLockPath(cfgPath string) string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("rexlens-install-%d-%s.lock", os.Getuid(), sum))
 }
 
+func withLockedJSONConfig(cfgPath string, createIfMissing, dryRun bool, mutate func(root map[string]any) (bool, error)) (bool, error) {
+	changed := false
+	err := fsatomic.WithLock(installLockPath(cfgPath), func() error {
+		if createIfMissing {
+			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+				return fmt.Errorf("creating hook config dir: %w", err)
+			}
+		}
+
+		root, exists, err := readJSONConfigIfPresent(cfgPath)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if !createIfMissing {
+				return nil
+			}
+			root = map[string]any{}
+		}
+
+		mutated, err := mutate(root)
+		if err != nil || !mutated {
+			return err
+		}
+		changed = true
+		if dryRun {
+			return nil
+		}
+		if len(root) == 0 && !createIfMissing {
+			if err := os.Remove(cfgPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("removing empty %q: %w", cfgPath, err)
+			}
+			return nil
+		}
+		return fsatomic.WriteJSON(cfgPath, "install", root)
+	})
+	return changed, err
+}
+
 func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, includeMatcher bool) error {
-	return fsatomic.WithLock(installLockPath(cfgPath), func() error {
-		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-			return fmt.Errorf("creating hook config dir: %w", err)
-		}
-
-		root := map[string]any{}
-		if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
-			if err := json.Unmarshal(data, &root); err != nil {
-				return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
-			}
-			if root == nil {
-				root = map[string]any{}
-			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("reading %q: %w", cfgPath, err)
-		}
-
+	_, err := withLockedJSONConfig(cfgPath, true, false, func(root map[string]any) (bool, error) {
 		hooksMap, ok := root["hooks"].(map[string]any)
 		if !ok || hooksMap == nil {
 			hooksMap = map[string]any{}
@@ -118,16 +195,16 @@ func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, inclu
 		hooksMap["UserPromptSubmit"] = upsertHookCommand(hooksMap["UserPromptSubmit"], startCmd, includeMatcher)
 		hooksMap["Stop"] = upsertHookCommand(hooksMap["Stop"], endCmd, includeMatcher)
 		root["hooks"] = hooksMap
-
-		return writeJSONAtomic(cfgPath, root)
+		return true, nil
 	})
+	return err
 }
 
 func upsertHookCommand(existing any, command string, includeMatcher bool) []any {
 	entries := []any{}
 	if list, ok := existing.([]any); ok {
 		for _, item := range list {
-			kept, ok := filterWrapperEntry(item)
+			kept, ok, _ := filterWrapperEntryDetailed(item)
 			if ok {
 				entries = append(entries, kept)
 			}
@@ -149,14 +226,14 @@ func upsertHookCommand(existing any, command string, includeMatcher bool) []any 
 	return append(entries, wrapper)
 }
 
-func filterWrapperEntry(entry any) (any, bool) {
+func filterWrapperEntryDetailed(entry any) (any, bool, bool) {
 	m, ok := entry.(map[string]any)
 	if !ok {
-		return entry, true
+		return entry, true, false
 	}
 	rawHooks, hasHooks := m["hooks"].([]any)
 	if !hasHooks {
-		return entry, true
+		return entry, true, false
 	}
 	keptHooks := make([]any, 0, len(rawHooks))
 	for _, h := range rawHooks {
@@ -165,17 +242,17 @@ func filterWrapperEntry(entry any) (any, bool) {
 		}
 	}
 	if len(keptHooks) == 0 {
-		return nil, false
+		return nil, false, len(rawHooks) > 0
 	}
 	if len(keptHooks) == len(rawHooks) {
-		return entry, true
+		return entry, true, false
 	}
 	cloned := make(map[string]any, len(m))
 	for k, v := range m {
 		cloned[k] = v
 	}
 	cloned["hooks"] = keptHooks
-	return cloned, true
+	return cloned, true, true
 }
 
 func hookIsRexlens(h any) bool {
@@ -187,7 +264,7 @@ func hookIsRexlens(h any) bool {
 	if !ok {
 		return false
 	}
-	if strings.Contains(cmd, "rexlens") && strings.Contains(cmd, " hook ") {
+	if (strings.Contains(cmd, "rexlens") || strings.Contains(cmd, "rexeditor")) && strings.Contains(cmd, " hook ") {
 		return true
 	}
 	return strings.Contains(cmd, " hook --agent ") && strings.Contains(cmd, "--event turn-")
@@ -216,23 +293,8 @@ func shellQuote(s string) string {
 }
 
 func mergeAgyHooks(cfgPath, binaryPath string) error {
-	return fsatomic.WithLock(installLockPath(cfgPath), func() error {
-		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-			return fmt.Errorf("creating agy hooks dir: %w", err)
-		}
-
-		root := map[string]any{}
-		if data, err := os.ReadFile(cfgPath); err == nil && len(bytesTrimSpace(data)) > 0 {
-			if err := json.Unmarshal(data, &root); err != nil {
-				return fmt.Errorf("parsing existing %q: %w", cfgPath, err)
-			}
-			if root == nil {
-				root = map[string]any{}
-			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("reading %q: %w", cfgPath, err)
-		}
-
+	_, err := withLockedJSONConfig(cfgPath, true, false, func(root map[string]any) (bool, error) {
+		delete(root, "rexeditor")
 		quotedBin := shellQuote(binaryPath)
 		// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
 		// so --repo .. targets the repository root directly.
@@ -252,29 +314,86 @@ func mergeAgyHooks(cfgPath, binaryPath string) error {
 				},
 			},
 		}
+		return true, nil
+	})
+	return err
+}
 
-		return writeJSONAtomic(cfgPath, root)
+func readJSONConfigIfPresent(cfgPath string) (map[string]any, bool, error) {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading %q: %w", cfgPath, err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, false, nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, false, fmt.Errorf("parsing existing %q: %w", cfgPath, err)
+	}
+	if root == nil {
+		return nil, false, nil
+	}
+	return root, true, nil
+}
+
+func uninstallClaudeStyleHooks(cfgPath string, dryRun bool) (bool, error) {
+	return withLockedJSONConfig(cfgPath, false, dryRun, func(root map[string]any) (bool, error) {
+		hooksMap, ok := root["hooks"].(map[string]any)
+		if !ok || hooksMap == nil {
+			return false, nil
+		}
+
+		changed := false
+		for _, ev := range []string{"UserPromptSubmit", "Stop"} {
+			list, hasEv := hooksMap[ev].([]any)
+			if !hasEv {
+				continue
+			}
+			kept := make([]any, 0, len(list))
+			evChanged := false
+			for _, item := range list {
+				nextItem, keepWrapper, removed := filterWrapperEntryDetailed(item)
+				if removed {
+					evChanged = true
+				}
+				if keepWrapper {
+					kept = append(kept, nextItem)
+				}
+			}
+			if !evChanged {
+				continue
+			}
+			changed = true
+			if len(kept) == 0 {
+				delete(hooksMap, ev)
+			} else {
+				hooksMap[ev] = kept
+			}
+		}
+
+		if !changed {
+			return false, nil
+		}
+		if len(hooksMap) == 0 {
+			delete(root, "hooks")
+		}
+		return true, nil
 	})
 }
 
-func writeJSONAtomic(path string, v any) error {
-	payload, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshaling json for %q: %w", path, err)
-	}
-	payload = append(payload, '\n')
-
-	_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-		Path:    path,
-		Content: payload,
-		Actor:   "install",
+func uninstallAgyHooks(cfgPath string, dryRun bool) (bool, error) {
+	return withLockedJSONConfig(cfgPath, false, dryRun, func(root map[string]any) (bool, error) {
+		_, hasNew := root["rexlens"]
+		_, hasLegacy := root["rexeditor"]
+		if !hasNew && !hasLegacy {
+			return false, nil
+		}
+		delete(root, "rexlens")
+		delete(root, "rexeditor")
+		return true, nil
 	})
-	if err != nil {
-		return fmt.Errorf("writing %q: %w", path, err)
-	}
-	return nil
-}
-
-func bytesTrimSpace(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }

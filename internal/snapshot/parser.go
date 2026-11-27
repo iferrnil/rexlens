@@ -16,6 +16,18 @@ const (
 	maxWordDiff  = 256 // max tokens per line for O(m*n) LCS word diff
 )
 
+type diffLimits struct {
+	maxFiles      int
+	maxTotalBytes int
+	maxUntracked  int
+}
+
+var defaultDiffLimits = diffLimits{
+	maxFiles:      1000,
+	maxTotalBytes: 32 * 1024 * 1024,
+	maxUntracked:  200,
+}
+
 // LineKind classifies a single line inside a unified diff hunk.
 type LineKind string
 
@@ -65,193 +77,260 @@ func ParseUnifiedDiff(raw string) []FileChange {
 // ParseUnifiedDiffReader streams `git diff --no-color` output from r into structured FileChanges
 // without buffering the entire raw diff in memory.
 func ParseUnifiedDiffReader(r io.Reader) ([]FileChange, error) {
-	files := []FileChange{}
+	files, _, err := parseUnifiedDiffReaderWithLimits(r, defaultDiffLimits)
+	return files, err
+}
+
+func parseUnifiedDiffReaderWithLimits(r io.Reader, limits diffLimits) ([]FileChange, bool, error) {
+	p := diffParser{
+		limits: limits,
+		files:  []FileChange{},
+	}
+	return p.parse(r)
+}
+
+type diffParser struct {
+	limits           diffLimits
+	files            []FileChange
+	cur              *FileChange
+	curHunk          *Hunk
+	oldLine          int
+	newLine          int
+	fileBytes        int
+	fileLines        int
+	totalDiffBytes   int
+	summaryTruncated bool
+	fileLimitHit     bool
+}
+
+func (p *diffParser) parse(r io.Reader) ([]FileChange, bool, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
-
-	var current *FileChange
-	var currentHunk *Hunk
-	oldLine := 0
-	newLine := 0
-	fileBytes := 0
-	fileLines := 0
-
-	flushFile := func() {
-		if current == nil {
-			return
-		}
-		if currentHunk != nil {
-			attachWordDiffs(currentHunk)
-			current.Hunks = append(current.Hunks, *currentHunk)
-			currentHunk = nil
-		}
-		if current.Status == "" {
-			current.Status = "M"
-		}
-		files = append(files, *current)
-		current = nil
-	}
-
-	processLine := func(line string) {
-		if strings.HasPrefix(line, "diff --git ") {
-			flushFile()
-			oldPath, newPath := parseDiffGitHeader(line)
-			current = &FileChange{
-				Path:   newPath,
-				Kind:   KindFile,
-				Hunks:  []Hunk{},
-				Status: "M",
-			}
-			if oldPath != "" && oldPath != newPath {
-				current.OldPath = oldPath
-			}
-			fileBytes = 0
-			fileLines = 0
-			return
-		}
-
-		if current == nil {
-			return
-		}
-
-		if current.Truncated {
-			return
-		}
-
-		if currentHunk == nil {
-			switch {
-			case strings.HasPrefix(line, "new file mode "):
-				current.Status = "A"
-				applyModeKind(current, strings.TrimPrefix(line, "new file mode "))
-			case strings.HasPrefix(line, "deleted file mode "):
-				current.Status = "D"
-				applyModeKind(current, strings.TrimPrefix(line, "deleted file mode "))
-			case strings.HasPrefix(line, "old mode "):
-				applyModeKind(current, strings.TrimPrefix(line, "old mode "))
-			case strings.HasPrefix(line, "new mode "):
-				applyModeKind(current, strings.TrimPrefix(line, "new mode "))
-			case strings.HasPrefix(line, "rename from "):
-				current.OldPath = unquoteGitPath(strings.TrimPrefix(line, "rename from "))
-				current.Status = "R"
-			case strings.HasPrefix(line, "rename to "):
-				current.Path = unquoteGitPath(strings.TrimPrefix(line, "rename to "))
-				current.Status = "R"
-			case strings.HasPrefix(line, "--- "):
-				rawOld := strings.TrimPrefix(line, "--- ")
-				if rawOld != "/dev/null" {
-					p := strings.TrimPrefix(unquoteGitPath(rawOld), "a/")
-					if p != "" && current.Status == "R" && current.OldPath == "" {
-						current.OldPath = p
-					}
-				}
-			case strings.HasPrefix(line, "+++ "):
-				rawNew := strings.TrimPrefix(line, "+++ ")
-				if rawNew != "/dev/null" {
-					p := strings.TrimPrefix(unquoteGitPath(rawNew), "b/")
-					if p != "" {
-						current.Path = p
-					}
-				}
-			case strings.HasPrefix(line, "Binary files "), strings.HasPrefix(line, "GIT binary patch"):
-				current.Binary = true
-			case strings.HasPrefix(line, "@@ "):
-				h, ok := parseHunkHeader(line)
-				if ok {
-					currentHunk = &h
-					oldLine = h.OldStart
-					newLine = h.NewStart
-				}
-			}
-			return
-		}
-
-		if strings.HasPrefix(line, "@@ ") {
-			attachWordDiffs(currentHunk)
-			current.Hunks = append(current.Hunks, *currentHunk)
-			h, ok := parseHunkHeader(line)
-			if ok {
-				currentHunk = &h
-				oldLine = h.OldStart
-				newLine = h.NewStart
-			} else {
-				currentHunk = nil
-			}
-			return
-		}
-
-		if strings.HasPrefix(line, `\ No newline at end of file`) {
-			if len(currentHunk.Lines) > 0 {
-				currentHunk.Lines[len(currentHunk.Lines)-1].NoNewline = true
-			}
-			return
-		}
-
-		fileBytes += len(line)
-		fileLines++
-		if fileBytes > maxFileBytes || fileLines > maxFileLines {
-			current.Truncated = true
-			current.Hunks = []Hunk{}
-			currentHunk = nil
-			return
-		}
-
-		if len(line) == 0 {
-			return
-		}
-
-		switch line[0] {
-		case '+':
-			current.Additions++
-			currentHunk.Lines = append(currentHunk.Lines, DiffLine{
-				Kind:    LineAdd,
-				NewLine: newLine,
-				Text:    line[1:],
-			})
-			newLine++
-		case '-':
-			current.Deletions++
-			currentHunk.Lines = append(currentHunk.Lines, DiffLine{
-				Kind:    LineDel,
-				OldLine: oldLine,
-				Text:    line[1:],
-			})
-			oldLine++
-		case ' ':
-			currentHunk.Lines = append(currentHunk.Lines, DiffLine{
-				Kind:    LineContext,
-				OldLine: oldLine,
-				NewLine: newLine,
-				Text:    line[1:],
-			})
-			oldLine++
-			newLine++
-		}
-	}
-
 	for {
 		line, err := br.ReadString('\n')
 		line = strings.TrimRight(line, "\r\n")
 		if line != "" || err == nil {
-			processLine(line)
+			p.processLine(line)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, err
+			return nil, false, err
 		}
 	}
-
-	flushFile()
-	return files, nil
+	p.flushFile()
+	return p.files, p.summaryTruncated, nil
 }
 
-func applyModeKind(fc *FileChange, modeStr string) {
+func (p *diffParser) flushFile() {
+	if p.cur == nil {
+		return
+	}
+	if p.curHunk != nil {
+		attachWordDiffs(p.curHunk)
+		p.cur.Hunks = append(p.cur.Hunks, *p.curHunk)
+		p.curHunk = nil
+	}
+	if p.cur.Status == "" {
+		p.cur.Status = "M"
+	}
+	if n := len(p.files); n > 0 && p.files[n-1].Path == p.cur.Path && p.files[n-1].Status == "D" && p.cur.Status == "A" {
+		prev := &p.files[n-1]
+		if prev.OldKind == "" {
+			prev.OldKind = prev.Kind
+		}
+		prev.Status = "T"
+		if p.cur.Kind != "" {
+			prev.Kind = p.cur.Kind
+		}
+		prev.Binary = prev.Binary || p.cur.Binary
+		prev.Truncated = prev.Truncated || p.cur.Truncated
+		if prev.Truncated {
+			prev.Additions = 0
+			prev.Deletions = 0
+			prev.Hunks = []Hunk{}
+		} else {
+			prev.Additions += p.cur.Additions
+			prev.Deletions += p.cur.Deletions
+			prev.Hunks = append(prev.Hunks, p.cur.Hunks...)
+		}
+		p.cur = nil
+		return
+	}
+	p.files = append(p.files, *p.cur)
+	p.cur = nil
+}
+
+func (p *diffParser) processLine(line string) {
+	if strings.HasPrefix(line, "diff --git ") {
+		p.flushFile()
+		if p.limits.maxFiles > 0 && len(p.files) >= p.limits.maxFiles {
+			p.summaryTruncated = true
+			p.fileLimitHit = true
+			return
+		}
+		oldPath, newPath := parseDiffGitHeader(line)
+		p.cur = &FileChange{
+			Path:   newPath,
+			Kind:   KindFile,
+			Hunks:  []Hunk{},
+			Status: "M",
+		}
+		if oldPath != "" && oldPath != newPath {
+			p.cur.OldPath = oldPath
+		}
+		p.fileBytes = 0
+		p.fileLines = 0
+		if p.limits.maxTotalBytes > 0 && p.totalDiffBytes > p.limits.maxTotalBytes {
+			p.cur.Truncated = true
+			p.summaryTruncated = true
+		}
+		return
+	}
+
+	if p.fileLimitHit || p.cur == nil || p.cur.Truncated {
+		return
+	}
+	if p.curHunk == nil {
+		p.parseHeaderLine(line)
+		return
+	}
+	p.parseHunkLine(line)
+}
+
+func (p *diffParser) parseHeaderLine(line string) {
+	switch {
+	case strings.HasPrefix(line, "new file mode "):
+		p.cur.Status = "A"
+		if k := kindFromGitMode(strings.TrimPrefix(line, "new file mode ")); k != "" {
+			p.cur.Kind = k
+		}
+	case strings.HasPrefix(line, "deleted file mode "):
+		p.cur.Status = "D"
+		if k := kindFromGitMode(strings.TrimPrefix(line, "deleted file mode ")); k != "" {
+			p.cur.OldKind = k
+			p.cur.Kind = k
+		}
+	case strings.HasPrefix(line, "old mode "):
+		if k := kindFromGitMode(strings.TrimPrefix(line, "old mode ")); k != "" {
+			p.cur.OldKind = k
+		}
+	case strings.HasPrefix(line, "new mode "):
+		if k := kindFromGitMode(strings.TrimPrefix(line, "new mode ")); k != "" {
+			p.cur.Kind = k
+		}
+	case strings.HasPrefix(line, "rename from "):
+		p.cur.OldPath = unquoteGitPath(strings.TrimPrefix(line, "rename from "))
+		p.cur.Status = "R"
+	case strings.HasPrefix(line, "rename to "):
+		p.cur.Path = unquoteGitPath(strings.TrimPrefix(line, "rename to "))
+		p.cur.Status = "R"
+	case strings.HasPrefix(line, "--- "):
+		rawOld := strings.TrimPrefix(line, "--- ")
+		if rawOld != "/dev/null" {
+			oldPath := strings.TrimPrefix(unquoteGitPath(rawOld), "a/")
+			if oldPath != "" && p.cur.Status == "R" && p.cur.OldPath == "" {
+				p.cur.OldPath = oldPath
+			}
+		}
+	case strings.HasPrefix(line, "+++ "):
+		rawNew := strings.TrimPrefix(line, "+++ ")
+		if rawNew != "/dev/null" {
+			if newPath := strings.TrimPrefix(unquoteGitPath(rawNew), "b/"); newPath != "" {
+				p.cur.Path = newPath
+			}
+		}
+	case strings.HasPrefix(line, "Binary files "), strings.HasPrefix(line, "GIT binary patch"):
+		p.cur.Binary = true
+	case strings.HasPrefix(line, "@@ "):
+		if h, ok := parseHunkHeader(line); ok {
+			p.curHunk = &h
+			p.oldLine = h.OldStart
+			p.newLine = h.NewStart
+		}
+	}
+}
+
+func (p *diffParser) parseHunkLine(line string) {
+	if strings.HasPrefix(line, "@@ ") {
+		attachWordDiffs(p.curHunk)
+		p.cur.Hunks = append(p.cur.Hunks, *p.curHunk)
+		if h, ok := parseHunkHeader(line); ok {
+			p.curHunk = &h
+			p.oldLine = h.OldStart
+			p.newLine = h.NewStart
+		} else {
+			p.curHunk = nil
+		}
+		return
+	}
+
+	if strings.HasPrefix(line, `\ No newline at end of file`) {
+		if len(p.curHunk.Lines) > 0 {
+			p.curHunk.Lines[len(p.curHunk.Lines)-1].NoNewline = true
+		}
+		return
+	}
+
+	p.fileBytes += len(line)
+	p.fileLines++
+	p.totalDiffBytes += len(line) + 1
+	if p.fileBytes > maxFileBytes || p.fileLines > maxFileLines || (p.limits.maxTotalBytes > 0 && p.totalDiffBytes > p.limits.maxTotalBytes) {
+		if p.limits.maxTotalBytes > 0 && p.totalDiffBytes > p.limits.maxTotalBytes {
+			p.summaryTruncated = true
+		}
+		p.cur.Truncated = true
+		p.cur.Hunks = []Hunk{}
+		p.cur.Additions = 0
+		p.cur.Deletions = 0
+		p.curHunk = nil
+		return
+	}
+
+	if len(line) == 0 {
+		return
+	}
+
+	switch line[0] {
+	case '+':
+		p.cur.Additions++
+		p.curHunk.Lines = append(p.curHunk.Lines, DiffLine{
+			Kind:    LineAdd,
+			NewLine: p.newLine,
+			Text:    line[1:],
+		})
+		p.newLine++
+	case '-':
+		p.cur.Deletions++
+		p.curHunk.Lines = append(p.curHunk.Lines, DiffLine{
+			Kind:    LineDel,
+			OldLine: p.oldLine,
+			Text:    line[1:],
+		})
+		p.oldLine++
+	case ' ':
+		p.curHunk.Lines = append(p.curHunk.Lines, DiffLine{
+			Kind:    LineContext,
+			OldLine: p.oldLine,
+			NewLine: p.newLine,
+			Text:    line[1:],
+		})
+		p.oldLine++
+		p.newLine++
+	}
+}
+
+func kindFromGitMode(modeStr string) FileKind {
 	mode := strings.TrimSpace(modeStr)
 	switch mode {
 	case "120000":
-		fc.Kind = KindSymlink
+		return KindSymlink
 	case "160000":
-		fc.Kind = KindSubmodule
+		return KindSubmodule
+	case "100644", "100755":
+		return KindFile
+	default:
+		return ""
 	}
 }
 
@@ -298,36 +377,25 @@ func parseDiffGitHeader(line string) (string, string) {
 }
 
 func nextGitHeaderToken(s string) (token string, rest string, ok bool) {
-	if s == "" {
+	if s == "" || s[0] != '"' {
 		return "", "", false
 	}
-	if s[0] == '"' {
-		escaped := false
-		for i := 1; i < len(s); i++ {
-			c := s[i]
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if c == '"' {
-				return s[:i+1], s[i+1:], true
-			}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
 		}
-		return "", "", false
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			return s[:i+1], s[i+1:], true
+		}
 	}
-	idx := strings.IndexByte(s, ' ')
-	if idx < 0 {
-		return s, "", true
-	}
-	// If unquoted paths themselves contain spaces, look for the exact " b/" separator instead.
-	if sep := strings.Index(s, " b/"); sep >= 0 && strings.HasPrefix(s, "a/") {
-		return s[:sep], s[sep+1:], true
-	}
-	return s[:idx], s[idx+1:], true
+	return "", "", false
 }
 
 func unquoteGitPath(p string) string {
@@ -416,11 +484,24 @@ func attachWordDiffs(h *Hunk) {
 	}
 }
 
+type wordRange struct {
+	start int
+	end   int
+}
+
 // computeWordDiff calculates changed word spans between two paired lines using token LCS
 // with prefix/suffix trimming and a single flat uint16 DP buffer.
 func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
-	oldTokens := tokenizeWords(oldText)
-	newTokens := tokenizeWords(newText)
+	if oldText == newText {
+		if oldText == "" {
+			return nil, nil
+		}
+		return []WordSpan{{Text: oldText}}, []WordSpan{{Text: newText}}
+	}
+
+	var oldBuf, newBuf [64]wordRange
+	oldTokens := tokenizeWordRanges(oldText, oldBuf[:0])
+	newTokens := tokenizeWordRanges(newText, newBuf[:0])
 
 	if len(oldTokens) == 0 && len(newTokens) == 0 {
 		return nil, nil
@@ -428,7 +509,12 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 
 	prefixLen := 0
 	minLen := min(len(oldTokens), len(newTokens))
-	for prefixLen < minLen && oldTokens[prefixLen] == newTokens[prefixLen] {
+	for prefixLen < minLen {
+		ot := oldTokens[prefixLen]
+		nt := newTokens[prefixLen]
+		if oldText[ot.start:ot.end] != newText[nt.start:nt.end] {
+			break
+		}
 		prefixLen++
 	}
 	oldRem := oldTokens[prefixLen:]
@@ -436,7 +522,12 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 
 	suffixLen := 0
 	remMin := min(len(oldRem), len(newRem))
-	for suffixLen < remMin && oldRem[len(oldRem)-1-suffixLen] == newRem[len(newRem)-1-suffixLen] {
+	for suffixLen < remMin {
+		ot := oldRem[len(oldRem)-1-suffixLen]
+		nt := newRem[len(newRem)-1-suffixLen]
+		if oldText[ot.start:ot.end] != newText[nt.start:nt.end] {
+			break
+		}
 		suffixLen++
 	}
 	oldMid := oldRem[:len(oldRem)-suffixLen]
@@ -444,7 +535,8 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 	oldSuffix := oldRem[len(oldRem)-suffixLen:]
 	newSuffix := newRem[len(newRem)-suffixLen:]
 
-	var oldAcc, newAcc spanAccumulator
+	oldAcc := spanAccumulator{src: oldText}
+	newAcc := spanAccumulator{src: newText}
 	for i := range prefixLen {
 		oldAcc.add(oldTokens[i], false)
 		newAcc.add(newTokens[i], false)
@@ -460,13 +552,22 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 		}
 	} else if m > 0 || n > 0 {
 		stride := n + 1
-		dp := make([]uint16, (m+1)*stride)
+		var dpBuf [256]uint16
+		var dp []uint16
+		if need := (m + 1) * stride; need <= len(dpBuf) {
+			dp = dpBuf[:need]
+		} else {
+			dp = make([]uint16, need)
+		}
 		for i := m - 1; i >= 0; i-- {
 			row := i * stride
 			nextRow := (i + 1) * stride
+			oi := oldMid[i]
+			oWord := oldText[oi.start:oi.end]
 			for j := n - 1; j >= 0; j-- {
+				nj := newMid[j]
 				switch {
-				case oldMid[i] == newMid[j]:
+				case oWord == newText[nj.start:nj.end]:
 					dp[row+j] = dp[nextRow+j+1] + 1
 				case dp[nextRow+j] >= dp[row+j+1]:
 					dp[row+j] = dp[nextRow+j]
@@ -480,17 +581,19 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 		for i < m && j < n {
 			row := i * stride
 			nextRow := (i + 1) * stride
+			oi := oldMid[i]
+			nj := newMid[j]
 			switch {
-			case oldMid[i] == newMid[j]:
-				oldAcc.add(oldMid[i], false)
-				newAcc.add(newMid[j], false)
+			case oldText[oi.start:oi.end] == newText[nj.start:nj.end]:
+				oldAcc.add(oi, false)
+				newAcc.add(nj, false)
 				i++
 				j++
 			case dp[nextRow+j] >= dp[row+j+1]:
-				oldAcc.add(oldMid[i], true)
+				oldAcc.add(oi, true)
 				i++
 			default:
-				newAcc.add(newMid[j], true)
+				newAcc.add(nj, true)
 				j++
 			}
 		}
@@ -515,65 +618,89 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 }
 
 type spanAccumulator struct {
+	src     string
 	spans   []WordSpan
 	hasOpen bool
 	changed bool
-	buf     strings.Builder
+	start   int
+	end     int
 }
 
-func (a *spanAccumulator) add(text string, changed bool) {
-	if text == "" {
+func (a *spanAccumulator) add(rng wordRange, changed bool) {
+	if rng.end <= rng.start {
 		return
 	}
 	if !a.hasOpen {
 		a.hasOpen = true
 		a.changed = changed
-		a.buf.WriteString(text)
+		a.start = rng.start
+		a.end = rng.end
 		return
 	}
-	if a.changed == changed {
-		a.buf.WriteString(text)
+	if a.changed == changed && a.end == rng.start {
+		a.end = rng.end
 		return
 	}
-	a.spans = append(a.spans, WordSpan{Text: a.buf.String(), Changed: a.changed})
-	a.buf.Reset()
+	a.spans = append(a.spans, WordSpan{Text: a.src[a.start:a.end], Changed: a.changed})
 	a.changed = changed
-	a.buf.WriteString(text)
+	a.start = rng.start
+	a.end = rng.end
 }
 
 func (a *spanAccumulator) finish() []WordSpan {
 	if a.hasOpen {
-		a.spans = append(a.spans, WordSpan{Text: a.buf.String(), Changed: a.changed})
+		a.spans = append(a.spans, WordSpan{Text: a.src[a.start:a.end], Changed: a.changed})
 	}
 	return a.spans
 }
 
-func tokenizeWords(s string) []string {
+func tokenizeWordRanges(s string, dst []wordRange) []wordRange {
 	if s == "" {
-		return []string{}
+		return dst[:0]
 	}
-	tokens := make([]string, 0, min(len(s), 64))
-	r0, size := utf8.DecodeRuneInString(s)
+	var r0 rune
+	var size int
+	if b := s[0]; b < utf8.RuneSelf {
+		r0, size = rune(b), 1
+	} else {
+		r0, size = utf8.DecodeRuneInString(s)
+	}
 	start := 0
 	kind := runeKind(r0)
 	pos := size
 
 	for pos < len(s) {
-		r, sz := utf8.DecodeRuneInString(s[pos:])
+		var r rune
+		var sz int
+		if b := s[pos]; b < utf8.RuneSelf {
+			r, sz = rune(b), 1
+		} else {
+			r, sz = utf8.DecodeRuneInString(s[pos:])
+		}
 		k := runeKind(r)
 		// Keep punctuation as individual tokens so syntax symbols diff cleanly.
 		if k != kind || k == 2 {
-			tokens = append(tokens, s[start:pos])
+			dst = append(dst, wordRange{start: start, end: pos})
 			start = pos
 			kind = k
 		}
 		pos += sz
 	}
-	tokens = append(tokens, s[start:])
-	return tokens
+	dst = append(dst, wordRange{start: start, end: len(s)})
+	return dst
 }
 
 func runeKind(r rune) int {
+	if r < utf8.RuneSelf {
+		switch {
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f':
+			return 0
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_':
+			return 1
+		default:
+			return 2
+		}
+	}
 	switch {
 	case unicode.IsSpace(r):
 		return 0

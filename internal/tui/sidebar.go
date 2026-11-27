@@ -16,7 +16,7 @@ func (m Model) statusColor(st string) color.Color {
 	switch strings.ToUpper(strings.TrimSpace(st)) {
 	case "A", "?":
 		return m.theme.StatusAdd
-	case "M":
+	case "M", "T":
 		return m.theme.StatusMod
 	case "D":
 		return m.theme.StatusDel
@@ -67,7 +67,7 @@ func (m Model) fileTypeVisual(path string) (color.Color, string) {
 		return m.theme.StatusMod, "\ue779"
 	case base == "go.mod" || base == "go.sum" || ext == ".go":
 		return m.theme.HunkHeader, "\ue627"
-	case isGeneratedOrLockfile(path):
+	case snapshot.IsGeneratedOrLockfile(path):
 		return m.theme.TextMuted, "\uf023"
 	}
 
@@ -255,7 +255,17 @@ func (m Model) buildSidebarRightColumn(r treeRow, rowBg color.Color) sidebarRigh
 		rendered string
 		width    int
 	}
-	parts := make([]piece, 0, 2)
+	parts := make([]piece, 0, 3)
+
+	if !r.isDir && r.hasChanges && m.fileRisks != nil {
+		if risk, ok := m.fileRisks[r.path]; ok && risk.Level > snapshot.RiskNone {
+			badge, fg, bold := m.riskBadgeVisual(risk.Level)
+			parts = append(parts, piece{
+				rendered: renderStyledSeg(badge, fg, rowBg, bold, false),
+				width:    ansi.StringWidth(badge),
+			})
+		}
+	}
 
 	if !r.isDir {
 		if cnt := m.fileOpenCommentCount(r.path); cnt > 0 {
@@ -291,6 +301,21 @@ func (m Model) buildSidebarRightColumn(r treeRow, rowBg color.Color) sidebarRigh
 	sb.WriteString(renderStyledSeg(" ", nil, rowBg, false, false))
 	totalW++
 	return sidebarRightColumn{rendered: sb.String(), width: totalW}
+}
+
+func (m Model) riskBadgeVisual(lvl snapshot.RiskLevel) (string, color.Color, bool) {
+	switch lvl {
+	case snapshot.RiskSecret:
+		return "!", m.theme.StatusDel, true
+	case snapshot.RiskConfig:
+		return "C", m.theme.StatusMod, true
+	case snapshot.RiskTestDel:
+		return "T", m.theme.StatusDel, true
+	case snapshot.RiskLockGen:
+		return "G", m.theme.TextMuted, false
+	default:
+		return "", nil, false
+	}
 }
 
 func (m Model) renderSidebarRow(i int, r treeRow, innerW int, activeGuidePath string, activeGuideDepth int) string {
@@ -508,12 +533,37 @@ func (m Model) sidebarBorderTitles() (string, string) {
 		} else {
 			left = "Turns"
 		}
+	case snapshot.ScopeRange:
+		if len(m.summary.Files) > 0 {
+			left = fmt.Sprintf("Diff · %d", len(m.summary.Files))
+		} else {
+			left = "Diff"
+		}
+	case snapshot.ScopeStdin:
+		if len(m.summary.Files) > 0 {
+			left = fmt.Sprintf("Stdin · %d", len(m.summary.Files))
+		} else {
+			left = "Stdin"
+		}
 	}
 
-	right := ""
+	var mods []string
 	if strings.TrimSpace(m.filterQuery) != "" {
-		right = "filter"
-	} else if m.scope == snapshot.ScopeUncommitted || m.scope == snapshot.ScopeBranch {
+		mods = append(mods, "filter")
+	}
+	if m.hideReviewed && m.canReviewMark() {
+		if len(mods) > 0 || (m.treeSortMode != TreeSortPath && m.canSortTree()) {
+			mods = append(mods, "unrev")
+		} else {
+			mods = append(mods, "unreviewed")
+		}
+	}
+	if m.treeSortMode != TreeSortPath && m.canSortTree() {
+		mods = append(mods, m.treeSortMode.Label())
+	}
+
+	right := strings.Join(mods, "·")
+	if right == "" && (m.scope == snapshot.ScopeUncommitted || m.scope == snapshot.ScopeBranch) {
 		if m.effectiveShowAllFiles() {
 			right = "all"
 		} else {
@@ -521,6 +571,10 @@ func (m Model) sidebarBorderTitles() (string, string) {
 		}
 	}
 	return left, right
+}
+
+func (m Model) sidebarHasBanner(h int) bool {
+	return (m.scope == snapshot.ScopeBranch || m.scope == snapshot.ScopeRange) && m.summary.Label != "" && h > 2
 }
 
 func (m Model) renderSidebarTopBorder(innerW int, borderColor color.Color) string {
@@ -533,8 +587,9 @@ func (m Model) renderSidebarTopBorder(innerW int, borderColor color.Color) strin
 		titleFg = m.theme.TextPrimary
 	}
 
+	hasFilter := strings.Contains(rightTitle, "filter")
 	rightFg := m.theme.TextMuted
-	if rightTitle == "filter" {
+	if hasFilter {
 		rightFg = m.theme.Accent
 	}
 
@@ -545,7 +600,7 @@ func (m Model) renderSidebarTopBorder(innerW int, borderColor color.Color) strin
 	rightSeg := ""
 	rightW := 0
 	if rightTitle != "" {
-		rightSeg = renderStyledSeg(" "+rightTitle+" ", rightFg, nil, rightTitle == "filter", false) +
+		rightSeg = renderStyledSeg(" "+rightTitle+" ", rightFg, nil, hasFilter, false) +
 			renderStyledSeg("─", borderColor, nil, false, false)
 		rightW = ansi.StringWidth(rightTitle) + 3
 	}
@@ -582,7 +637,7 @@ func (m Model) renderSidebar(h int) string {
 
 	lines := make([]string, 0, h)
 	bannerLines := 0
-	if m.scope == snapshot.ScopeBranch && m.summary.Label != "" && h > 2 {
+	if m.sidebarHasBanner(h) {
 		bannerText := " ⎇ " + ansi.Truncate(sanitizeSingleLine(m.summary.Label), max(4, innerW-4), "…")
 		banner := renderStyledSeg(bannerText, m.theme.Accent, nil, true, false)
 		if vis := ansi.StringWidth(banner); vis < innerW {
@@ -593,10 +648,17 @@ func (m Model) renderSidebar(h int) string {
 	}
 
 	rowCap := max(1, h-bannerLines)
-	end := min(len(m.treeRows), m.fileScroll+rowCap)
-	activeGuidePath, activeGuideDepth := m.findActiveGuideAncestor()
-	for i := m.fileScroll; i < end; i++ {
-		lines = append(lines, m.renderSidebarRow(i, m.treeRows[i], innerW, activeGuidePath, activeGuideDepth))
+	if len(m.treeRows) == 0 && m.hideReviewed && m.canReviewMark() && len(m.summary.Files) > 0 {
+		lines = append(lines,
+			renderStyledSeg(" All reviewed ✓", m.theme.StatusAdd, nil, true, false),
+			renderStyledSeg(fmt.Sprintf(" Press %s to show all", m.keymap.Primary(actToggleHideReviewed)), m.theme.TextMuted, nil, false, false),
+		)
+	} else {
+		end := min(len(m.treeRows), m.fileScroll+rowCap)
+		activeGuidePath, activeGuideDepth := m.findActiveGuideAncestor()
+		for i := m.fileScroll; i < end; i++ {
+			lines = append(lines, m.renderSidebarRow(i, m.treeRows[i], innerW, activeGuidePath, activeGuideDepth))
+		}
 	}
 	blankLine := strings.Repeat(" ", innerW)
 	for len(lines) < h {

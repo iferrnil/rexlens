@@ -246,4 +246,84 @@ func TestGeneralCommentMemoryStoreAndSnippetTruncation(t *testing.T) {
 		!strings.Contains(selMD, "without modifying code unless requested") {
 		t.Fatalf("unexpected FormatSelectedMarkdown output:\n%s", selMD)
 	}
+
+	oldMD := FormatSelectedMarkdown([]Comment{
+		{ID: "o1", Path: "del.go", Side: SideOld, StartLine: 10, EndLine: 10, Kind: KindIssue, Body: "why removed?"},
+		{ID: "o2", Path: "del.go", Side: SideOld, StartLine: 12, EndLine: 15, Kind: KindQuestion, Body: "multi-line old"},
+	})
+	if !strings.Contains(oldMD, "1. [issue] `del.go:old L10 (deleted)`: why removed?") ||
+		!strings.Contains(oldMD, "2. [question] `del.go:old L12-15 (deleted)`: multi-line old") {
+		t.Fatalf("expected SideOld markdown to mark old deleted lines, got:\n%s", oldMD)
+	}
+}
+
+func TestReconcileStaleAutoRelocatesUniqueShiftAndMarksAmbiguousStale(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	// Verify multi-line .git file is parsed using its first line only.
+	wtGit := filepath.Join(repo, "wt-git")
+	if err := os.MkdirAll(wtGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ./wt-git\nextra-line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st := NewStore(repo); st.Path() != filepath.Join(wtGit, "rexlens", "comments.json") {
+		t.Fatalf("expected first-line gitdir resolved cleanly, got %q", st.Path())
+	}
+
+	// File shifted down by 3 lines above target block, plus duplicate lines elsewhere.
+	content := strings.Join([]string{
+		"// inserted header 1",
+		"// inserted header 2",
+		"// inserted header 3",
+		"func uniqueA() {",
+		"    return 1",
+		"}",
+		"func dup() {}",
+		"func dup() {}",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(repo, "reloc.go"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uniqueSnip := "func uniqueA() {\n    return 1\n}"
+	dupSnip := "func dup() {}"
+	items := []Comment{
+		{
+			ID:          "c-shift",
+			Path:        "reloc.go",
+			Side:        SideNew,
+			StartLine:   1,
+			EndLine:     3,
+			Snippet:     uniqueSnip,
+			ContextHash: HashContext(uniqueSnip),
+			Body:        "shifted block",
+			Status:      StatusOpen,
+		},
+		{
+			ID:          "c-dup",
+			Path:        "reloc.go",
+			Side:        SideNew,
+			StartLine:   4,
+			EndLine:     4,
+			Snippet:     dupSnip,
+			ContextHash: HashContext(dupSnip),
+			Body:        "ambiguous duplicate",
+			Status:      StatusOpen,
+		},
+	}
+
+	reconciled, changed := ReconcileStale(repo, items)
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+	if reconciled[0].Status != StatusOpen || reconciled[0].StartLine != 4 || reconciled[0].EndLine != 6 {
+		t.Fatalf("expected unique shifted comment relocated to L4-6 and open, got %+v", reconciled[0])
+	}
+	if reconciled[1].Status != StatusStale {
+		t.Fatalf("expected ambiguous duplicate snippet marked stale, got %+v", reconciled[1])
+	}
 }

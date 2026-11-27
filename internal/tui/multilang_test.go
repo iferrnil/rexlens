@@ -6,6 +6,8 @@ import (
 
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/lexers"
+
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func TestLexerCacheIsolationAndCompoundAndShebang(t *testing.T) {
@@ -74,7 +76,7 @@ func TestWholeFileMultiLineHighlighting(t *testing.T) {
 		"*/",
 		"func main() {}",
 	}
-	hl.prepareFileTokens("main.go", goLines)
+	hl.prepareFileTokensWithKey("main.go", "", goLines)
 	toks := hl.tokensForLine("main.go", 3, "interior comment line")
 	if len(toks) == 0 || toks[0].tok.Category() != chroma.Comment {
 		t.Fatalf("expected interior /* ... */ line to have Comment token, got %+v", toks)
@@ -88,7 +90,7 @@ func TestWholeFileMultiLineHighlighting(t *testing.T) {
 		`    """`,
 		"    return 1",
 	}
-	hl.prepareFileTokens("app.py", pyLines)
+	hl.prepareFileTokensWithKey("app.py", "", pyLines)
 	pyToks := hl.tokensForLine("app.py", 3, "    docstring interior line")
 	hasString := false
 	for _, tok := range pyToks {
@@ -109,7 +111,7 @@ func TestWholeFileMultiLineHighlighting(t *testing.T) {
 		"return { count }",
 		"</script>",
 	}
-	hl.prepareFileTokens("App.vue", vueLines)
+	hl.prepareFileTokensWithKey("App.vue", "", vueLines)
 	vueToks := hl.tokensForLine("App.vue", 3, "const count = 42")
 	hasKeyword := false
 	for _, tok := range vueToks {
@@ -130,7 +132,7 @@ func TestWholeFileMultiLineHighlighting(t *testing.T) {
 		"// trailing",
 		"func end() {}",
 	}
-	hl.prepareFileTokens("mid.go", midBefore)
+	hl.prepareFileTokensWithKey("mid.go", "", midBefore)
 	beforeToks := hl.tokensForLine("mid.go", 3, "var x = 1")
 	if len(beforeToks) == 0 || beforeToks[0].tok.Category() == chroma.Comment {
 		t.Fatalf("expected var x = 1 not to be comment initially, got %+v", beforeToks)
@@ -143,7 +145,7 @@ func TestWholeFileMultiLineHighlighting(t *testing.T) {
 		"*/",
 		"func end() {}",
 	}
-	hl.prepareFileTokens("mid.go", midAfter)
+	hl.prepareFileTokensWithKey("mid.go", "", midAfter)
 	afterToks := hl.tokensForLine("mid.go", 3, "var x = 1")
 	if len(afterToks) == 0 || afterToks[0].tok.Category() != chroma.Comment {
 		t.Fatalf("expected middle-of-file comment edit with same lineCount/first/last to re-tokenize as Comment, got %+v", afterToks)
@@ -186,14 +188,14 @@ func TestIsGeneratedOrLockfileMultiLanguage(t *testing.T) {
 		"gen/api_pb2.py", "lib/model.g.dart", "dist/bundle.js.map", "tests/ui.snap",
 	}
 	for _, p := range positives {
-		if !isGeneratedOrLockfile(p) {
+		if !snapshot.IsGeneratedOrLockfile(p) {
 			t.Fatalf("expected %q to be treated as generated/lockfile", p)
 		}
 	}
 
 	negatives := []string{"main.go", "src/app.ts", "app/main.py"}
 	for _, p := range negatives {
-		if isGeneratedOrLockfile(p) {
+		if snapshot.IsGeneratedOrLockfile(p) {
 			t.Fatalf("expected %q not to be treated as generated/lockfile", p)
 		}
 	}

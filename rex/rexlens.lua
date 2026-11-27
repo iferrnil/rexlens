@@ -578,196 +578,188 @@ function M.setup(user_opts)
     end
   end
 
-  local function open_or_toggle_float(ctx)
+  local function split_before_ratio()
+    local sw = clamp_fraction(config.split_width, 0.58)
+    return math.max(0.20, math.min(0.80, 1.0 - sw))
+  end
+
+  local function resolve_target_context(ctx)
     if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
-      return
+      return nil
     end
     local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
     local active_win = get_active_window(ctx)
     local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
+    local is_focused = blk_id ~= nil and ((blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id))
+    return {
+      cwd = cwd,
+      git_dir = git_dir,
+      active_win = active_win,
+      blk_id = blk_id,
+      is_floating = is_floating,
+      layer = layer,
+      is_focused = is_focused,
+    }
+  end
 
-    if blk_id then
-      local is_focused = (blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id)
-      if is_floating and layer and layer.layer_id then
-        if is_focused and layer.state ~= "minimized" then
-          pcall(rex.session.set_layer_state, {
-            session_id = ctx.session_id,
-            layer_id = layer.layer_id,
-            state = "minimized",
-          })
+  local function set_layer_state(session_id, layer_id, state, focus)
+    local opts = {
+      session_id = session_id,
+      layer_id = layer_id,
+      state = state,
+    }
+    if focus ~= nil then
+      opts.focus = focus
+    end
+    return pcall(rex.session.set_layer_state, opts)
+  end
+
+  local function focus_block(session_id, block_id)
+    return pcall(rex.session.focus_block, {
+      session_id = session_id,
+      block_id = block_id,
+    })
+  end
+
+  local function dock_to_split(ctx, active_win, blk_id)
+    local anchor_id = find_dock_anchor_block(active_win, blk_id)
+    if not anchor_id then
+      return false
+    end
+    local ok_mv = pcall(rex.session.move_block, {
+      session_id = ctx.session_id,
+      block_id = blk_id,
+      anchor_block_id = anchor_id,
+      direction = "horizontal",
+      side = "after",
+      ratio = split_before_ratio(),
+    })
+    if ok_mv then
+      focus_block(ctx.session_id, blk_id)
+      return true
+    end
+    return false
+  end
+
+  local function float_block_with_bounds(ctx, active_win, blk_id, focus)
+    local ok_f, res_f = pcall(rex.session.float_block, {
+      session_id = ctx.session_id,
+      block_id = blk_id,
+      bounds = adaptive_float_bounds(ctx, config, active_win),
+    })
+    if focus then
+      focus_block(ctx.session_id, blk_id)
+    end
+    return ok_f, res_f
+  end
+
+  local function open_or_toggle_float(ctx)
+    local t = resolve_target_context(ctx)
+    if not t then
+      return
+    end
+
+    if t.blk_id then
+      if t.is_floating and t.layer and t.layer.layer_id then
+        if t.is_focused and t.layer.state ~= "minimized" then
+          set_layer_state(ctx.session_id, t.layer.layer_id, "minimized")
           return
         end
 
-        record_source_pane(cwd, git_dir, ctx, active_win)
-        local ok_set = pcall(rex.session.set_layer_state, {
-          session_id = ctx.session_id,
-          layer_id = layer.layer_id,
-          state = "normal",
-          focus = true,
-        })
-        if ok_set then
+        record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
+        if set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true) then
           return
         end
       else
-        if is_focused then
-          pcall(rex.session.float_block, {
-            session_id = ctx.session_id,
-            block_id = blk_id,
-            bounds = adaptive_float_bounds(ctx, config, active_win),
-          })
-          pcall(rex.session.focus_block, {
-            session_id = ctx.session_id,
-            block_id = blk_id,
-          })
+        if t.is_focused then
+          float_block_with_bounds(ctx, t.active_win, t.blk_id, true)
           return
         end
-        record_source_pane(cwd, git_dir, ctx, active_win)
-        local ok_focus = pcall(rex.session.focus_block, {
-          session_id = ctx.session_id,
-          block_id = blk_id,
-        })
-        if ok_focus then
+        record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
+        if focus_block(ctx.session_id, t.blk_id) then
           return
         end
       end
     end
 
-    record_source_pane(cwd, git_dir, ctx, active_win)
+    record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
     pcall(rex.session.new_layer, {
       session_id = ctx.session_id,
-      bounds = adaptive_float_bounds(ctx, config, active_win),
+      bounds = adaptive_float_bounds(ctx, config, t.active_win),
       focus = true,
-      layout = rexlens_block(cwd, ctx, active_win),
+      layout = rexlens_block(t.cwd, ctx, t.active_win),
     })
   end
 
   local function open_right_split(ctx)
-    if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    local t = resolve_target_context(ctx)
+    if not t then
       return
     end
-    local cwd, git_dir = resolve_focused_cwd(ctx)
-    local target_label = make_label(cwd)
-    local active_win = get_active_window(ctx)
-    local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
 
-    if blk_id then
-      local is_focused = (blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id)
-      if is_floating then
-        if layer and layer.state == "minimized" then
-          record_source_pane(cwd, git_dir, ctx, active_win)
-          local anchor_id = find_dock_anchor_block(active_win, blk_id)
-          if anchor_id then
-            local sw = clamp_fraction(config.split_width, 0.58)
-            local before_ratio = math.max(0.20, math.min(0.80, 1.0 - sw))
-            local ok_mv = pcall(rex.session.move_block, {
-              session_id = ctx.session_id,
-              block_id = blk_id,
-              anchor_block_id = anchor_id,
-              direction = "horizontal",
-              side = "after",
-              ratio = before_ratio,
-            })
-            if ok_mv then
-              pcall(rex.session.focus_block, {
-                session_id = ctx.session_id,
-                block_id = blk_id,
-              })
-              return
-            end
-          end
-          if layer.layer_id then
-            local ok_set = pcall(rex.session.set_layer_state, {
-              session_id = ctx.session_id,
-              layer_id = layer.layer_id,
-              state = "normal",
-              focus = true,
-            })
-            if ok_set then
-              return
-            end
-          end
-        else
-          if is_focused and layer and layer.layer_id then
-            pcall(rex.session.set_layer_state, {
-              session_id = ctx.session_id,
-              layer_id = layer.layer_id,
-              state = "minimized",
-            })
+    if t.blk_id then
+      if t.is_floating then
+        if t.layer and t.layer.state == "minimized" then
+          record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
+          if dock_to_split(ctx, t.active_win, t.blk_id) then
             return
           end
-          record_source_pane(cwd, git_dir, ctx, active_win)
-          if layer and layer.layer_id then
-            local ok_set = pcall(rex.session.set_layer_state, {
-              session_id = ctx.session_id,
-              layer_id = layer.layer_id,
-              state = "normal",
-              focus = true,
-            })
-            if ok_set then
-              return
-            end
+          if t.layer.layer_id and set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true) then
+            return
+          end
+        else
+          if t.is_focused and t.layer and t.layer.layer_id then
+            set_layer_state(ctx.session_id, t.layer.layer_id, "minimized")
+            return
+          end
+          record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
+          if t.layer and t.layer.layer_id and set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true) then
+            return
           end
         end
       else
-        if is_focused then
-          local ok_f, res_f = pcall(rex.session.float_block, {
-            session_id = ctx.session_id,
-            block_id = blk_id,
-            bounds = adaptive_float_bounds(ctx, config, active_win),
-          })
+        if t.is_focused then
+          local ok_f, res_f = float_block_with_bounds(ctx, t.active_win, t.blk_id, false)
           if ok_f and type(res_f) == "table" and res_f.layer_id then
-            pcall(rex.session.set_layer_state, {
-              session_id = ctx.session_id,
-              layer_id = res_f.layer_id,
-              state = "minimized",
-            })
+            set_layer_state(ctx.session_id, res_f.layer_id, "minimized")
             return
           end
         end
-        record_source_pane(cwd, git_dir, ctx, active_win)
-        local ok_focus = pcall(rex.session.focus_block, {
-          session_id = ctx.session_id,
-          block_id = blk_id,
-        })
-        if ok_focus then
+        record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
+        if focus_block(ctx.session_id, t.blk_id) then
           return
         end
       end
     end
 
-    record_source_pane(cwd, git_dir, ctx, active_win)
+    record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
     local anchor_id = ctx.block_id
     if type(anchor_id) ~= "string" or anchor_id == "" then
-      anchor_id = find_dock_anchor_block(active_win, nil)
+      anchor_id = find_dock_anchor_block(t.active_win, nil)
     end
     if type(anchor_id) ~= "string" or anchor_id == "" then
       return
     end
-    local sw = clamp_fraction(config.split_width, 0.58)
-    local before_ratio = math.max(0.20, math.min(0.80, 1.0 - sw))
     pcall(rex.session.new_split, {
       session_id = ctx.session_id,
       anchor_id = anchor_id,
       direction = "horizontal",
       side = "after",
-      ratio = before_ratio,
+      ratio = split_before_ratio(),
       focus = true,
-      layout = rexlens_block(cwd, ctx, active_win),
+      layout = rexlens_block(t.cwd, ctx, t.active_win),
     })
   end
 
   -- Toggle seamlessly between floating layer and right split without restarting the rexlens process.
   local function toggle_float_split(ctx)
-    if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    local t = resolve_target_context(ctx)
+    if not t then
       return
     end
-    local cwd, git_dir = resolve_focused_cwd(ctx)
-    local target_label = make_label(cwd)
-    local active_win = get_active_window(ctx)
-    local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
 
-    if not blk_id then
+    if not t.blk_id then
       if config.default_mode == "float" then
         open_or_toggle_float(ctx)
       else
@@ -776,46 +768,16 @@ function M.setup(user_opts)
       return
     end
 
-    record_source_pane(cwd, git_dir, ctx, active_win)
+    record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
 
-    if is_floating then
-      local anchor_id = find_dock_anchor_block(active_win, blk_id)
-      if anchor_id then
-        local sw = clamp_fraction(config.split_width, 0.58)
-        local before_ratio = math.max(0.20, math.min(0.80, 1.0 - sw))
-        pcall(rex.session.move_block, {
-          session_id = ctx.session_id,
-          block_id = blk_id,
-          anchor_block_id = anchor_id,
-          direction = "horizontal",
-          side = "after",
-          ratio = before_ratio,
-        })
-        pcall(rex.session.focus_block, {
-          session_id = ctx.session_id,
-          block_id = blk_id,
-        })
-      elseif layer and layer.layer_id and layer.state == "minimized" then
-        pcall(rex.session.set_layer_state, {
-          session_id = ctx.session_id,
-          layer_id = layer.layer_id,
-          state = "normal",
-          focus = true,
-        })
+    if t.is_floating then
+      if not dock_to_split(ctx, t.active_win, t.blk_id) and t.layer and t.layer.layer_id and t.layer.state == "minimized" then
+        set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true)
       end
       return
     end
 
-    local bounds = adaptive_float_bounds(ctx, config, active_win)
-    pcall(rex.session.float_block, {
-      session_id = ctx.session_id,
-      block_id = blk_id,
-      bounds = bounds,
-    })
-    pcall(rex.session.focus_block, {
-      session_id = ctx.session_id,
-      block_id = blk_id,
-    })
+    float_block_with_bounds(ctx, t.active_win, t.blk_id, true)
   end
 
   -- Rex requires custom action names in init.lua to have NO dots.

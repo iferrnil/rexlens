@@ -16,6 +16,15 @@ import (
 // RevertHunk applies the reverse patch of a single hunk to the working tree file
 // and writes the resulting content atomically through fsatomic.WriteFile.
 func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx int) error {
+	if file.Kind == KindSymlink || file.Kind == KindSubmodule || file.Status == "T" || (file.OldKind != "" && file.OldKind != file.Kind) {
+		return errors.New("cannot revert individual hunk on symlink, submodule, or typechange; revert entire file instead")
+	}
+	if file.Status == "A" {
+		return errors.New("cannot revert individual hunk on newly added file; revert entire file instead")
+	}
+	if file.Status == "D" {
+		return errors.New("cannot revert individual hunk on deleted file; revert entire file instead")
+	}
 	if file.Binary || file.Truncated {
 		return errors.New("cannot revert hunk on binary or truncated file")
 	}
@@ -78,8 +87,11 @@ func isPredominantlyCRLF(data []byte) bool {
 // RevertFile restores a file to its BaseRef state via fsatomic.WriteFile,
 // or removes it if it was newly added relative to BaseRef.
 func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) error {
-	followLeaf := file.Status != "A" && file.Kind != KindSymlink
-	targetPath, err := ResolveSafeRepoPath(repoDir, file.Path, followLeaf)
+	if file.Kind == KindSubmodule {
+		return fmt.Errorf("cannot revert submodule %q automatically", file.Path)
+	}
+
+	targetPath, err := ResolveSafeRepoPath(repoDir, file.Path, false)
 	if err != nil {
 		return fmt.Errorf("resolving %q for file revert: %w", file.Path, err)
 	}
@@ -102,7 +114,7 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 	restorePath := targetPath
 	if file.Status == "R" && file.OldPath != "" {
 		srcPath = file.OldPath
-		oldTarget, oldErr := ResolveSafeRepoPath(repoDir, file.OldPath, file.Kind != KindSymlink)
+		oldTarget, oldErr := ResolveSafeRepoPath(repoDir, file.OldPath, false)
 		if oldErr != nil {
 			return fmt.Errorf("resolving %q for rename revert: %w", file.OldPath, oldErr)
 		}
@@ -110,6 +122,17 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 	}
 	if _, err := ValidateRelPath(srcPath); err != nil {
 		return err
+	}
+
+	baseMode := ""
+	if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", filepath.ToSlash(srcPath)); modeErr == nil {
+		fields := strings.Fields(string(modeOut))
+		if len(fields) > 0 {
+			baseMode = fields[0]
+		}
+	}
+	if baseMode == "160000" {
+		return fmt.Errorf("cannot revert submodule %q automatically", srcPath)
 	}
 
 	content, err := runGitBytes(ctx, repoDir, nil, "cat-file", "blob", "--end-of-options", baseRef+":"+filepath.ToSlash(srcPath))
@@ -121,14 +144,17 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		return fmt.Errorf("creating parent directory for %q: %w", srcPath, err)
 	}
 
-	if file.Kind == KindSymlink {
-		if err := os.Remove(restorePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removing existing symlink %q: %w", srcPath, err)
-		}
-		if err := os.Symlink(string(content), restorePath); err != nil {
+	baseIsSymlink := baseMode == "120000" || (baseMode == "" && (file.OldKind == KindSymlink || (file.OldKind == "" && file.Kind == KindSymlink)))
+	if baseIsSymlink {
+		if err := atomicWriteSymlink(restorePath, string(content)); err != nil {
 			return fmt.Errorf("restoring symlink %q: %w", srcPath, err)
 		}
 	} else {
+		if info, lerr := os.Lstat(restorePath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if rmErr := os.Remove(restorePath); rmErr != nil {
+				return fmt.Errorf("removing symlink %q before restoring regular file: %w", srcPath, rmErr)
+			}
+		}
 		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
 			Path:    restorePath,
 			Content: content,
@@ -137,17 +163,14 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		if err != nil {
 			return fmt.Errorf("restoring %q: %w", srcPath, err)
 		}
-		if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", filepath.ToSlash(srcPath)); modeErr == nil {
-			outStr := string(modeOut)
-			switch {
-			case strings.HasPrefix(outStr, "100755 "):
-				if chmodErr := os.Chmod(restorePath, 0o755); chmodErr != nil {
-					return fmt.Errorf("restoring executable permission on %q: %w", srcPath, chmodErr)
-				}
-			case strings.HasPrefix(outStr, "100644 "):
-				if chmodErr := os.Chmod(restorePath, 0o644); chmodErr != nil {
-					return fmt.Errorf("restoring regular permission on %q: %w", srcPath, chmodErr)
-				}
+		switch baseMode {
+		case "100755":
+			if chmodErr := os.Chmod(restorePath, 0o755); chmodErr != nil {
+				return fmt.Errorf("restoring executable permission on %q: %w", srcPath, chmodErr)
+			}
+		case "100644":
+			if chmodErr := os.Chmod(restorePath, 0o644); chmodErr != nil {
+				return fmt.Errorf("restoring regular permission on %q: %w", srcPath, chmodErr)
 			}
 		}
 	}
@@ -158,6 +181,33 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		}
 	}
 
+	return nil
+}
+
+func atomicWriteSymlink(targetPath, linkTarget string) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".rexlens-sym-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(tmpPath)
+
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := os.Symlink(linkTarget, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -285,22 +335,4 @@ func isolatedGitApplyEnv(tmpDir string) []string {
 	}
 	out = append(out, "GIT_OPTIONAL_LOCKS=0", "GIT_CEILING_DIRECTORIES="+filepath.Dir(tmpDir))
 	return out
-}
-
-func runGitBytes(ctx context.Context, repoDir string, env []string, args ...string) ([]byte, error) {
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", repoDir)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(env)
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), err)
-	}
-	return stdout.Bytes(), nil
 }
