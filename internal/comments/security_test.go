@@ -55,4 +55,23 @@ func TestCommentsNullJSONTraversalAndSafeFence(t *testing.T) {
 	if !strings.Contains(md, "   ````\n") {
 		t.Fatalf("expected 4-backtick fence in markdown output, got:\n%s", md)
 	}
+
+	// Oversized (>2MB) file is skipped rather than falsely marked stale.
+	bigPath := filepath.Join(repo, "big.txt")
+	if err := os.WriteFile(bigPath, []byte(strings.Repeat("a", 2*1024*1024+16)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bigItems := []Comment{{
+		ID:          "big",
+		Path:        "big.txt",
+		Side:        SideNew,
+		StartLine:   1,
+		EndLine:     1,
+		ContextHash: "anything",
+		Status:      StatusOpen,
+	}}
+	bigOut, bigChanged := ReconcileStale(repo, bigItems)
+	if bigChanged || bigOut[0].Status != StatusOpen {
+		t.Fatalf("expected >2MB file skipped without marking stale, got changed=%v status=%s", bigChanged, bigOut[0].Status)
+	}
 }

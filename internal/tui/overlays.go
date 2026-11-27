@@ -24,13 +24,36 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.filterQuery = ""
 		m.filterCursor = 0
 		m.rebuildTree()
+		m.syncTreeCursorToSelected()
+		if m.filterHasPrevState {
+			prevVis := m.sidebarVisible()
+			m.activePane = m.filterPrevPane
+			m.showSidebar = m.filterPrevSidebar
+			m.filterHasPrevState = false
+			if prevVis != m.sidebarVisible() {
+				m.rebuildDiffRows()
+			}
+		}
+		return m, nil
+	case "down", "ctrl+n":
+		m.moveTreeCursor(1)
+		return m, nil
+	case "up", "ctrl+p":
+		m.moveTreeCursor(-1)
+		return m, nil
+	case "pgdown":
+		m.moveTreeCursor(max(1, m.contentHeight()/2))
+		return m, nil
+	case "pgup":
+		m.moveTreeCursor(-max(1, m.contentHeight()/2))
 		return m, nil
 	case "enter":
 		m.filterMode = false
+		m.filterHasPrevState = false
 		targetIdx := -1
 		if m.treeCursor >= 0 && m.treeCursor < len(m.treeRows) {
 			r := m.treeRows[m.treeCursor]
-			if !r.isDir && r.groupKind == "" {
+			if !r.isDir || r.groupKind == "commit" || r.groupKind == "turn" {
 				targetIdx = m.treeCursor
 			}
 		}
@@ -42,71 +65,30 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+		if targetIdx < 0 && len(m.treeRows) > 0 {
+			targetIdx = clampIndex(m.treeCursor, len(m.treeRows))
+		}
 		var cmd tea.Cmd
-		if targetIdx >= 0 {
+		isFile := false
+		if targetIdx >= 0 && targetIdx < len(m.treeRows) {
+			r := m.treeRows[targetIdx]
+			isFile = !r.isDir && r.groupKind == ""
 			m.treeCursor = targetIdx
 			cmd = m.activateTreeRow(targetIdx)
-			m.activePane = focusDiff
+			if isFile {
+				m.activePane = focusDiff
+			}
 		}
 		m.filterQuery = ""
 		m.filterCursor = 0
 		m.rebuildTree()
+		if isFile {
+			m.syncTreeCursorToSelected()
+		}
 		return m, cmd
 	}
 	if editTextCursor(&m.filterQuery, &m.filterCursor, msg) {
 		m.rebuildTree()
-	}
-	return m, nil
-}
-
-func (m Model) filteredOutlineSymbols() []SymbolItem {
-	q := strings.ToLower(strings.TrimSpace(m.outlineQuery))
-	if q == "" {
-		return m.outlineSymbols
-	}
-	out := make([]SymbolItem, 0, len(m.outlineSymbols))
-	for _, s := range m.outlineSymbols {
-		if fuzzyMatch(strings.ToLower(s.Name), q) {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func (m Model) handleOutlineKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	items := m.filteredOutlineSymbols()
-	switch msg.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-	case "esc":
-		m.outlineMode = false
-		m.outlineQuery = ""
-		m.outlineCursorPos = 0
-		m.outlineLines = nil
-		return m, nil
-	case "up", "ctrl+p":
-		if m.outlineCursor > 0 {
-			m.outlineCursor--
-		}
-		return m, nil
-	case "down", "ctrl+n":
-		if m.outlineCursor < len(items)-1 {
-			m.outlineCursor++
-		}
-		return m, nil
-	case "enter":
-		m.outlineMode = false
-		m.outlineQuery = ""
-		m.outlineCursorPos = 0
-		m.outlineLines = nil
-		if m.outlineCursor >= 0 && m.outlineCursor < len(items) {
-			m.pushJumpPoint()
-			m.jumpToLineNumber(items[m.outlineCursor].Line)
-		}
-		return m, nil
-	}
-	if editTextCursor(&m.outlineQuery, &m.outlineCursorPos, msg) {
-		m.outlineCursor = 0
 	}
 	return m, nil
 }
@@ -127,6 +109,20 @@ func (m Model) handleGrepKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.grepInputFocused {
+		if len(m.grepHits) > 0 {
+			switch key {
+			case "down", "ctrl+n":
+				m.grepInputFocused = false
+				m.grepCursor = clampIndex(m.grepCursor, len(m.grepHits))
+				return m, nil
+			case "up", "ctrl+p":
+				m.grepInputFocused = false
+				if m.grepCursor > 0 {
+					m.grepCursor--
+				}
+				return m, nil
+			}
+		}
 		if key == "enter" {
 			q := strings.TrimSpace(m.grepQuery)
 			if q == "" {
@@ -139,28 +135,44 @@ func (m Model) handleGrepKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				searchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				hits, err := searchRepo(searchCtx, repoDir, q)
-				return globalSearchMsg{seq: seq, query: q, hits: hits, err: err}
+				return globalSearchMsg{hasSeq: true, seq: seq, query: q, hits: hits, err: err}
 			}
 		}
 		editTextCursor(&m.grepQuery, &m.grepCursorPos, msg)
 		return m, nil
 	}
 
-	switch key {
-	case "j", "down":
+	switch {
+	case key == "down" || key == "ctrl+n" || m.keymap.Matches(actDown, key):
 		if m.grepCursor < len(m.grepHits)-1 {
 			m.grepCursor++
 		}
 		return m, nil
-	case "k", "up":
+	case key == "up" || key == "ctrl+p" || m.keymap.Matches(actUp, key):
 		if m.grepCursor > 0 {
 			m.grepCursor--
 		}
 		return m, nil
-	case "/":
+	case key == "pgdown" || m.keymap.Matches(actHalfPageDown, key):
+		m.grepCursor = clampIndex(m.grepCursor+max(1, m.contentHeight()/2), len(m.grepHits))
+		return m, nil
+	case key == "pgup" || m.keymap.Matches(actHalfPageUp, key):
+		m.grepCursor = clampIndex(m.grepCursor-max(1, m.contentHeight()/2), len(m.grepHits))
+		return m, nil
+	case key == "home" || m.keymap.Matches(actTop, key):
+		m.grepCursor = 0
+		return m, nil
+	case key == "end" || m.keymap.Matches(actBottom, key):
+		m.grepCursor = max(0, len(m.grepHits)-1)
+		return m, nil
+	case key == "i" || m.keymap.Matches(actSearch, key):
 		m.grepInputFocused = true
 		return m, nil
-	case "enter":
+	case m.keymap.Matches(actQuit, key):
+		m.grepMode = false
+		m.grepInputFocused = false
+		return m, nil
+	case key == "enter":
 		if m.grepCursor >= 0 && m.grepCursor < len(m.grepHits) {
 			hit := m.grepHits[m.grepCursor]
 			m.grepMode = false
@@ -195,8 +207,13 @@ func (m Model) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.searchMatchIdx = 0
 		m.cursorRow = m.searchMatches[0]
+		contextAbove := min(4, max(1, m.contentHeight()/4))
+		m.diffScroll = max(0, m.cursorRow-contextAbove)
 		m.clampCursor()
-		m.statusMsg = fmt.Sprintf("Match 1/%d for %q (n/Enter next · N prev · Esc clear)", len(m.searchMatches), m.searchQuery)
+		m.statusMsg = fmt.Sprintf(
+			"Match 1/%d for %q (%s/Enter next · %s prev · Esc clear)",
+			len(m.searchMatches), m.searchQuery, m.keymap.Primary(actNextMatch), m.keymap.Primary(actPrevMatch),
+		)
 		return m, nil
 	}
 	editTextCursor(&m.searchQuery, &m.searchCursor, msg)
@@ -210,6 +227,16 @@ func (m *Model) computeSearchMatches() {
 		return
 	}
 	for i, r := range m.rows {
+		if r.lazy != nil && r.lazy.chunkIdx > 0 {
+			continue
+		}
+		if r.lazy != nil && r.lazy.kind == lazyRowSplit {
+			if (r.lazy.line != nil && strings.Contains(strings.ToLower(r.lazy.line.Text), q)) ||
+				(r.lazy.rightLine != nil && strings.Contains(strings.ToLower(r.lazy.rightLine.Text), q)) {
+				m.searchMatches = append(m.searchMatches, i)
+			}
+			continue
+		}
 		if r.line != nil && strings.Contains(strings.ToLower(r.line.Text), q) {
 			m.searchMatches = append(m.searchMatches, i)
 		}
@@ -222,8 +249,13 @@ func (m *Model) jumpSearchMatch(delta int) {
 	}
 	m.searchMatchIdx = (m.searchMatchIdx + delta + len(m.searchMatches)) % len(m.searchMatches)
 	m.cursorRow = m.searchMatches[m.searchMatchIdx]
+	contextAbove := min(4, max(1, m.contentHeight()/4))
+	m.diffScroll = max(0, m.cursorRow-contextAbove)
 	m.clampCursor()
-	m.statusMsg = fmt.Sprintf("Match %d/%d for %q (n/Enter next · N prev · Esc clear)", m.searchMatchIdx+1, len(m.searchMatches), m.searchQuery)
+	m.statusMsg = fmt.Sprintf(
+		"Match %d/%d for %q (%s/Enter next · %s prev · Esc clear)",
+		m.searchMatchIdx+1, len(m.searchMatches), m.searchQuery, m.keymap.Primary(actNextMatch), m.keymap.Primary(actPrevMatch),
+	)
 }
 
 func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -314,7 +346,8 @@ func (m Model) selectedCommentsList() []comments.Comment {
 
 func (m Model) handleCommentsListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	items := m.filteredComments()
-	switch msg.String() {
+	key := msg.String()
+	switch key {
 	case "esc":
 		if m.selectedCommentsCount() > 0 {
 			m.commentsSelected = map[string]bool{}
@@ -323,93 +356,17 @@ func (m Model) handleCommentsListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.commentsListMode = false
 		return m, nil
-	case "m", "q":
-		m.commentsSelected = map[string]bool{}
-		m.commentsListMode = false
-		return m, nil
 	case "ctrl+c":
 		return m, tea.Quit
-	case "j", "down":
-		if m.commentsCursor < len(items)-1 {
-			m.commentsCursor++
-		}
-		return m, nil
-	case "k", "up":
-		if m.commentsCursor > 0 {
-			m.commentsCursor--
-		}
-		return m, nil
-	case "space", " ":
-		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
-			if m.commentsSelected == nil {
-				m.commentsSelected = map[string]bool{}
-			}
-			id := items[m.commentsCursor].ID
-			if m.commentsSelected[id] {
-				delete(m.commentsSelected, id)
-			} else {
-				m.commentsSelected[id] = true
-			}
-			if m.commentsCursor < len(items)-1 {
-				m.commentsCursor++
-			}
-		}
-		return m, nil
-	case "f":
-		m.commentsOpenOnly = !m.commentsOpenOnly
-		nextItems := m.filteredComments()
-		if m.commentsCursor >= len(nextItems) {
-			m.commentsCursor = max(0, len(nextItems)-1)
-		}
-		return m, nil
-	case "tab":
-		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
-			c := items[m.commentsCursor]
-			return m, m.updateCommentBodyCmd(c.ID, comments.NextKind(c.Kind), c.Body)
-		}
-		return m, nil
-	case "y":
-		if sel := m.selectedCommentsList(); len(sel) > 0 {
-			return m.copyCommentsMarkdown(sel, "selected")
-		}
-		return m.copyOpenCommentsMarkdown()
-	case "s":
-		if sel := m.selectedCommentsList(); len(sel) > 0 {
-			m.commentsSelected = map[string]bool{}
-			return m.sendCommentsToPane(sel, "selected")
-		}
-		return m.sendOpenCommentsToPane()
-	case "S":
-		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
-			target := items[m.commentsCursor]
-			delete(m.commentsSelected, target.ID)
-			return m.sendCommentsToPane([]comments.Comment{target}, "selected")
-		}
-		return m, nil
-	case "a":
-		return m.startGeneralComment()
-	case "e":
-		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
-			return m.startEditComment(items[m.commentsCursor].ID)
-		}
-		return m, nil
-	case "t":
-		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
-			return m, m.toggleCommentStatusByID(items[m.commentsCursor].ID)
-		}
-		return m, nil
-	case "D":
-		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
-			return m, m.deleteCommentByID(items[m.commentsCursor].ID)
-		}
-		return m, nil
-	case "p":
-		return m, m.pruneCompletedCommentsCmd()
 	case "enter":
 		if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
 			c := items[m.commentsCursor]
 			if c.Path == "" {
-				m.statusMsg = "General comment has no file location — press e to edit or s to send"
+				m.statusMsg = fmt.Sprintf(
+					"General comment has no file location — press %s to edit or %s to send",
+					m.keymap.Primary(actCommentsEdit),
+					m.keymap.Primary(actCommentsSend),
+				)
 				return m, nil
 			}
 			m.commentsListMode = false
@@ -424,9 +381,109 @@ func (m Model) handleCommentsListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			m.statusMsg = fmt.Sprintf("Jumped to comment on %s:%d (Ctrl+O to return)", filepath.Base(c.Path), c.StartLine)
+			m.statusMsg = fmt.Sprintf("Jumped to comment on %s:%d (%s to return)", filepath.Base(c.Path), c.StartLine, m.keymap.Primary(actJumpBack))
 			return m, cmd
 		}
+		return m, nil
+	}
+
+	if act, ok := m.keymap.ResolveComments(key); ok {
+		switch act {
+		case actCommentsSelect:
+			if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
+				if m.commentsSelected == nil {
+					m.commentsSelected = map[string]bool{}
+				}
+				id := items[m.commentsCursor].ID
+				if m.commentsSelected[id] {
+					delete(m.commentsSelected, id)
+				} else {
+					m.commentsSelected[id] = true
+				}
+				if m.commentsCursor < len(items)-1 {
+					m.commentsCursor++
+				}
+			}
+			return m, nil
+		case actCommentsFilter:
+			m.commentsOpenOnly = !m.commentsOpenOnly
+			nextItems := m.filteredComments()
+			if m.commentsCursor >= len(nextItems) {
+				m.commentsCursor = max(0, len(nextItems)-1)
+			}
+			return m, nil
+		case actCommentsCycleKind:
+			if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
+				c := items[m.commentsCursor]
+				return m, m.updateCommentBodyCmd(c.ID, comments.NextKind(c.Kind), c.Body)
+			}
+			return m, nil
+		case actCommentsCopy:
+			if sel := m.selectedCommentsList(); len(sel) > 0 {
+				return m.copyCommentsMarkdown(sel, "selected")
+			}
+			return m.copyOpenCommentsMarkdown()
+		case actCommentsSend:
+			if sel := m.selectedCommentsList(); len(sel) > 0 {
+				m.commentsSelected = map[string]bool{}
+				return m.sendCommentsToPane(sel, "selected")
+			}
+			return m.sendOpenCommentsToPane()
+		case actCommentsSendOne:
+			if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
+				target := items[m.commentsCursor]
+				delete(m.commentsSelected, target.ID)
+				return m.sendCommentsToPane([]comments.Comment{target}, "selected")
+			}
+			return m, nil
+		case actCommentsAddGeneral:
+			return m.startGeneralComment()
+		case actCommentsEdit:
+			if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
+				return m.startEditComment(items[m.commentsCursor].ID)
+			}
+			return m, nil
+		case actCommentsToggleStatus:
+			if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
+				return m, m.toggleCommentStatusByID(items[m.commentsCursor].ID)
+			}
+			return m, nil
+		case actCommentsDelete:
+			if m.commentsCursor >= 0 && m.commentsCursor < len(items) {
+				return m, m.deleteCommentByID(items[m.commentsCursor].ID)
+			}
+			return m, nil
+		case actCommentsPrune:
+			return m, m.pruneCompletedCommentsCmd()
+		}
+	}
+
+	switch {
+	case key == "down" || key == "ctrl+n" || m.keymap.Matches(actDown, key):
+		if m.commentsCursor < len(items)-1 {
+			m.commentsCursor++
+		}
+		return m, nil
+	case key == "up" || key == "ctrl+p" || m.keymap.Matches(actUp, key):
+		if m.commentsCursor > 0 {
+			m.commentsCursor--
+		}
+		return m, nil
+	case key == "pgdown" || m.keymap.Matches(actHalfPageDown, key):
+		m.commentsCursor = clampIndex(m.commentsCursor+max(1, m.contentHeight()/2), len(items))
+		return m, nil
+	case key == "pgup" || m.keymap.Matches(actHalfPageUp, key):
+		m.commentsCursor = clampIndex(m.commentsCursor-max(1, m.contentHeight()/2), len(items))
+		return m, nil
+	case key == "home" || m.keymap.Matches(actTop, key):
+		m.commentsCursor = 0
+		return m, nil
+	case key == "end" || m.keymap.Matches(actBottom, key):
+		m.commentsCursor = max(0, len(items)-1)
+		return m, nil
+	case m.keymap.Matches(actCommentsPanel, key) || m.keymap.Matches(actQuit, key):
+		m.commentsSelected = map[string]bool{}
+		m.commentsListMode = false
 		return m, nil
 	}
 	return m, nil
@@ -443,90 +500,90 @@ func (m Model) availablePaletteActions() []paletteAction {
 	actions := make([]paletteAction, 0, 28)
 	if m.canComment() {
 		actions = append(actions,
-			paletteAction{id: "send-comments", label: "Send Open Comments to Source Pane", shortcut: "m → s", keywords: "send paste agy claude codex pane comments review submit"},
-			paletteAction{id: "comments", label: "Open Comments Panel", shortcut: "m", keywords: "comments list review preview jump"},
-			paletteAction{id: "add-general-comment", label: "Add General (Overall) Review Comment", shortcut: "m → a", keywords: "general overall architecture review comment"},
-			paletteAction{id: "copy-comments", label: "Copy All Open Comments as Markdown", shortcut: "m → y", keywords: "copy export markdown agent send comments"},
-			paletteAction{id: "clean-comments", label: "Prune Sent / Resolved / Stale Comments", shortcut: "m → p", keywords: "clean prune clear sent resolved stale comments"},
-			paletteAction{id: "add-comment", label: "Add Inline Comment on Current Line", shortcut: "c", keywords: "comment note review"},
+			paletteAction{id: "send-comments", label: "Send Open Comments to Source Pane", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsSend), keywords: "send paste agy claude codex pane comments review submit"},
+			paletteAction{id: "comments", label: "Open Comments Panel", shortcut: m.keymap.Primary(actCommentsPanel), keywords: "comments list review preview jump"},
+			paletteAction{id: "add-general-comment", label: "Add General (Overall) Review Comment", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsAddGeneral), keywords: "general overall architecture review comment"},
+			paletteAction{id: "copy-comments", label: "Copy All Open Comments as Markdown", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsCopy), keywords: "copy export markdown agent send comments"},
+			paletteAction{id: "clean-comments", label: "Prune Sent / Resolved / Stale Comments", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsPrune), keywords: "clean prune clear sent resolved stale comments"},
+			paletteAction{id: "add-comment", label: "Add Inline Comment on Current Line", shortcut: m.keymap.Primary(actAddComment), keywords: "comment note review"},
 		)
 	}
 	if m.canReviewMark() {
 		actions = append(actions,
-			paletteAction{id: "toggle-reviewed", label: "Toggle File Reviewed ✓", shortcut: "Space", keywords: "reviewed viewed check mark file done"},
+			paletteAction{id: "toggle-reviewed", label: "Toggle File Reviewed ✓", shortcut: m.keymap.Primary(actToggleReviewed), keywords: "reviewed viewed check mark file done"},
 		)
 	}
 	actions = append(actions,
-		paletteAction{id: "copy-code", label: "Copy Selected Code (Plain)", shortcut: "y", keywords: "copy code snippet plain text"},
-		paletteAction{id: "search-file", label: "Search in Current File", shortcut: "/", keywords: "find search file"},
+		paletteAction{id: "copy-code", label: "Copy Selected Code (Plain)", shortcut: m.keymap.Primary(actCopyCode), keywords: "copy code snippet plain text"},
+		paletteAction{id: "next-change", label: "Jump to Next Change Block", shortcut: m.keymap.Primary(actNextChange), keywords: "next change hunk diff jump"},
+		paletteAction{id: "prev-change", label: "Jump to Previous Change Block", shortcut: m.keymap.Primary(actPrevChange), keywords: "prev previous change hunk diff jump"},
+		paletteAction{id: "search-file", label: "Search in Current File", shortcut: m.keymap.Primary(actSearch), keywords: "find search file"},
 	)
 	if m.canUseSidebar() {
 		actions = append(actions,
-			paletteAction{id: "search-repo", label: "Search Across Repository", shortcut: "Ctrl+G", keywords: "grep rg find repo global"},
-			paletteAction{id: "filter-tree", label: "Filter File Tree (Quick Open)", shortcut: "Ctrl+P", keywords: "file tree filter quick open"},
+			paletteAction{id: "search-repo", label: "Search Across Repository", shortcut: m.keymap.Primary(actRepoSearch), keywords: "grep rg find repo global"},
+			paletteAction{id: "filter-tree", label: "Filter File Tree (Quick Open)", shortcut: m.keymap.Primary(actQuickOpen), keywords: "file tree filter quick open"},
 		)
 	}
-	actions = append(actions,
-		paletteAction{id: "outline", label: "Jump to Function / Type (Outline)", shortcut: "o", keywords: "outline symbol function struct"},
-	)
 	if m.canToggleSplit() {
 		actions = append(actions,
-			paletteAction{id: "split", label: "Toggle Split / Unified Diff", shortcut: "s", keywords: "split unified side view"},
+			paletteAction{id: "split", label: "Toggle Split / Unified Diff", shortcut: m.keymap.Primary(actToggleSplit), keywords: "split unified side view"},
 		)
 	}
 	if m.canToggleFullContext() {
 		actions = append(actions,
-			paletteAction{id: "full-context", label: "Toggle Full File / Changed Hunks Only", shortcut: "f", keywords: "full context hunks diff"},
+			paletteAction{id: "full-context", label: "Toggle Full File / Changed Hunks Only", shortcut: m.keymap.Primary(actToggleFullContext), keywords: "full context hunks diff"},
 		)
 	}
-	if !m.splitMode {
+	if !m.isSplitActive() {
 		actions = append(actions,
-			paletteAction{id: "wrap", label: "Toggle Soft Line Wrap", shortcut: "w", keywords: "wrap long lines"},
+			paletteAction{id: "wrap", label: "Toggle Soft Line Wrap", shortcut: m.keymap.Primary(actToggleWrap), keywords: "wrap long lines"},
 		)
 	}
 	if m.canToggleAllFiles() {
 		actions = append(actions,
-			paletteAction{id: "tree-mode", label: "Toggle Full Repo Tree / Changed Only", shortcut: "a", keywords: "all changed files tree"},
+			paletteAction{id: "tree-mode", label: "Toggle Full Repo Tree / Changed Only", shortcut: m.keymap.Primary(actToggleAllFiles), keywords: "all changed files tree"},
 		)
 	}
 	if m.canUseSidebar() {
 		actions = append(actions,
-			paletteAction{id: "sidebar", label: "Toggle Sidebar Visibility", shortcut: "b", keywords: "sidebar tree hide show"},
-			paletteAction{id: "flip-sidebar", label: "Flip Sidebar Left / Right", shortcut: "B", keywords: "flip sidebar left right"},
+			paletteAction{id: "sidebar", label: "Toggle Sidebar Visibility", shortcut: m.keymap.Primary(actToggleSidebar), keywords: "sidebar tree hide show"},
+			paletteAction{id: "flip-sidebar", label: "Flip Sidebar Left / Right", shortcut: m.keymap.Primary(actFlipSidebar), keywords: "flip sidebar left right"},
 		)
 	}
 	actions = append(actions,
-		paletteAction{id: "copy-loc", label: "Copy Current path:line", shortcut: "Y", keywords: "copy path line location"},
+		paletteAction{id: "copy-loc", label: "Copy Current path:line", shortcut: m.keymap.Primary(actCopyLocation), keywords: "copy path line location"},
 	)
 	if m.canOpenEditor() {
 		actions = append(actions,
-			paletteAction{id: "editor", label: "Open Current File in $EDITOR", shortcut: "e", keywords: "edit vim nvim editor"},
+			paletteAction{id: "editor", label: "Open Current File in $EDITOR", shortcut: m.keymap.Primary(actEdit), keywords: "edit vim nvim editor"},
 		)
 	}
 	if m.canRevert() {
 		actions = append(actions,
-			paletteAction{id: "revert-hunk", label: "Revert Current Hunk", shortcut: "x", keywords: "revert discard undo hunk"},
-			paletteAction{id: "revert-file", label: "Revert Entire File", shortcut: "X", keywords: "revert discard undo file"},
+			paletteAction{id: "revert-hunk", label: "Revert Current Hunk", shortcut: m.keymap.Primary(actRevertHunk), keywords: "revert discard undo hunk"},
+			paletteAction{id: "revert-file", label: "Revert Entire File", shortcut: m.keymap.Primary(actRevertFile), keywords: "revert discard undo file"},
 		)
 	}
 	actions = append(actions,
-		paletteAction{id: "reload", label: "Reload Git Diff", shortcut: "r", keywords: "reload refresh git diff"},
+		paletteAction{id: "reload", label: "Reload Git Diff", shortcut: m.keymap.Primary(actReload), keywords: "reload refresh git diff"},
 	)
 	if m.reviewFile == "" {
 		actions = append(actions,
-			paletteAction{id: "scope-uncommitted", label: "Switch Scope: Changes", shortcut: "1", keywords: "uncommitted changes working tree scope"},
-			paletteAction{id: "scope-commit", label: "Switch Scope: Commits (Read-Only)", shortcut: "2", keywords: "commit history log scope"},
-			paletteAction{id: "scope-branch", label: "Switch Scope: Branch Diff (vs main)", shortcut: "3", keywords: "branch main master pr review scope"},
+			paletteAction{id: "scope-uncommitted", label: "Switch Scope: Changes", shortcut: m.keymap.Primary(actScopeChanges), keywords: "uncommitted changes working tree scope"},
+			paletteAction{id: "scope-commit", label: "Switch Scope: Commits (Read-Only)", shortcut: m.keymap.Primary(actScopeCommits), keywords: "commit history log scope"},
+			paletteAction{id: "scope-branch", label: "Switch Scope: Branch Diff (vs main)", shortcut: m.keymap.Primary(actScopeBranch), keywords: "branch main master pr review scope"},
 		)
 		if len(m.turns) > 0 {
 			actions = append(actions,
-				paletteAction{id: "scope-last-turn", label: "Switch Scope: Turns", shortcut: "4", keywords: "turn snapshot agent scope"},
+				paletteAction{id: "scope-last-turn", label: "Switch Scope: Turns", shortcut: m.keymap.Primary(actScopeTurns), keywords: "turn snapshot agent scope"},
 			)
 		}
 	}
 	actions = append(actions,
-		paletteAction{id: "cycle-diff-theme", label: "Cycle Diff Color Theme", shortcut: ":", keywords: "theme color palette diff github catppuccin tokyo nord minimal"},
-		paletteAction{id: "help", label: "Show All Shortcuts", shortcut: "?", keywords: "help shortcuts keys"},
+		paletteAction{id: "cycle-diff-theme", label: "Cycle Diff Color Theme", shortcut: m.keymap.Primary(actCommandPalette), keywords: "theme color palette diff github catppuccin tokyo nord minimal"},
+		paletteAction{id: "cycle-icons", label: "Cycle Sidebar Icons (unicode/nerd/none)", keywords: "icons sidebar tree nerd unicode none"},
+		paletteAction{id: "help", label: "Show All Shortcuts", shortcut: m.keymap.Primary(actHelp), keywords: "help shortcuts keys"},
 	)
 	return actions
 }
@@ -570,6 +627,12 @@ func (m Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.paletteCursor++
 		}
 		return m, nil
+	case "pgdown":
+		m.paletteCursor = clampIndex(m.paletteCursor+max(1, m.contentHeight()/2), len(items))
+		return m, nil
+	case "pgup":
+		m.paletteCursor = clampIndex(m.paletteCursor-max(1, m.contentHeight()/2), len(items))
+		return m, nil
 	case "enter":
 		m.paletteMode = false
 		m.paletteQuery = ""
@@ -590,7 +653,7 @@ func (m Model) executePaletteAction(id string) (tea.Model, tea.Cmd) {
 	case "send-comments":
 		return m.sendOpenCommentsToPane()
 	case "comments":
-		return m.handleKey(tea.KeyPressMsg{Text: "m"})
+		return m.dispatchMainAction(actCommentsPanel)
 	case "add-general-comment":
 		return m.startGeneralComment()
 	case "toggle-reviewed":
@@ -603,6 +666,10 @@ func (m Model) executePaletteAction(id string) (tea.Model, tea.Cmd) {
 		return m.startComment()
 	case "copy-code":
 		return m.copySelectedCode()
+	case "next-change":
+		return m.dispatchMainAction(actNextChange)
+	case "prev-change":
+		return m.dispatchMainAction(actPrevChange)
 	case "search-file":
 		m.searchMode = true
 		m.searchCursor = runeLen(m.searchQuery)
@@ -614,25 +681,26 @@ func (m Model) executePaletteAction(id string) (tea.Model, tea.Cmd) {
 		m.grepCursorPos = runeLen(m.grepQuery)
 		return m, nil
 	case "filter-tree":
+		m.filterPrevPane = m.activePane
+		m.filterPrevSidebar = m.showSidebar
+		m.filterHasPrevState = true
 		m.filterMode = true
 		m.filterCursor = runeLen(m.filterQuery)
 		m.showSidebar = true
 		m.activePane = focusFiles
 		return m, nil
-	case "outline":
-		return m.handleKey(tea.KeyPressMsg{Text: "o"})
 	case "split":
-		return m.handleKey(tea.KeyPressMsg{Text: "s"})
+		return m.dispatchMainAction(actToggleSplit)
 	case "full-context":
-		return m.handleKey(tea.KeyPressMsg{Text: "f"})
+		return m.dispatchMainAction(actToggleFullContext)
 	case "wrap":
-		return m.handleKey(tea.KeyPressMsg{Text: "w"})
+		return m.dispatchMainAction(actToggleWrap)
 	case "tree-mode":
-		return m.handleKey(tea.KeyPressMsg{Text: "a"})
+		return m.dispatchMainAction(actToggleAllFiles)
 	case "sidebar":
-		return m.handleKey(tea.KeyPressMsg{Text: "b"})
+		return m.dispatchMainAction(actToggleSidebar)
 	case "flip-sidebar":
-		return m.handleKey(tea.KeyPressMsg{Text: "B"})
+		return m.dispatchMainAction(actFlipSidebar)
 	case "copy-loc":
 		return m.copyCurrentLocation()
 	case "editor":
@@ -642,7 +710,7 @@ func (m Model) executePaletteAction(id string) (tea.Model, tea.Cmd) {
 	case "revert-file":
 		return m.revertCurrentFile()
 	case "reload":
-		return m.handleKey(tea.KeyPressMsg{Text: "r"})
+		return m.dispatchMainAction(actReload)
 	case "scope-uncommitted":
 		return m.switchScope(snapshot.ScopeUncommitted)
 	case "scope-last-turn":
@@ -656,6 +724,10 @@ func (m Model) executePaletteAction(id string) (tea.Model, tea.Cmd) {
 		m.theme = newThemeWithConfig(m.theme.IsDark, m.themeCfg)
 		m.rebuildDiffRows()
 		m.statusMsg = fmt.Sprintf("Diff color theme: %s", m.theme.DiffThemeName)
+		return m, nil
+	case "cycle-icons":
+		m.iconMode = NextIconMode(m.iconMode)
+		m.statusMsg = fmt.Sprintf("Sidebar icons: %s", m.iconMode)
 		return m, nil
 	case "help":
 		m.showHelp = true
@@ -689,12 +761,12 @@ func (m Model) renderOverlayBox(lines []string, h int) string {
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(m.theme.BorderActive).
-		Width(max(20, m.width-2)).
+		Width(max(20, m.width)).
 		Height(h).
 		Render(content)
 }
 
-func (m Model) handleOverlayClick(x, y int) (tea.Model, tea.Cmd) {
+func (m Model) handleOverlayClick(_, y int) (tea.Model, tea.Cmd) {
 	listTop := 6
 	if m.isCompact() {
 		listTop = 4
@@ -705,7 +777,6 @@ func (m Model) handleOverlayClick(x, y int) (tea.Model, tea.Cmd) {
 	}
 
 	h := m.contentHeight()
-	innerW := max(20, m.width-4)
 	switch {
 	case m.commentsListMode:
 		items := m.filteredComments()
@@ -725,24 +796,6 @@ func (m Model) handleOverlayClick(x, y int) (tea.Model, tea.Cmd) {
 				return m.handleCommentsListKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 			}
 			m.commentsCursor = idx
-		}
-	case m.outlineMode:
-		items := m.filteredOutlineSymbols()
-		sideBySide, listW, listH, _, _ := outlineLayoutMetrics(innerW, h)
-		borderPad := 1
-		if m.isCompact() {
-			borderPad = 0
-		}
-		if sideBySide && x >= borderPad+listW+1 {
-			return m, nil
-		}
-		start, _ := overlayScrollWindow(m.outlineCursor, len(items), listH)
-		idx := start + rel
-		if idx >= 0 && idx < len(items) && rel < listH {
-			if idx == m.outlineCursor {
-				return m.handleOutlineKey(tea.KeyPressMsg{Code: tea.KeyEnter})
-			}
-			m.outlineCursor = idx
 		}
 	case m.grepMode:
 		listH := max(1, h-3)
@@ -783,207 +836,36 @@ func clampIndex(idx, n int) int {
 	return idx
 }
 
-func outlineLayoutMetrics(innerW, h int) (sideBySide bool, listW, listH, previewW, previewH int) {
-	bodyH := max(1, h-3)
-	if innerW >= 78 {
-		sideBySide = true
-		listW = max(28, min(42, innerW*36/100))
-		previewW = max(20, innerW-listW-3)
-		listH = bodyH
-		previewH = bodyH
-		return sideBySide, listW, listH, previewW, previewH
-	}
-	if bodyH >= 11 {
-		previewH = min(8, max(5, bodyH/2))
-		listH = max(2, bodyH-previewH-1)
-		return false, innerW, listH, innerW, previewH
-	}
-	return false, innerW, bodyH, 0, 0
-}
-
-func isDocCommentLine(trimmed string) bool {
-	if trimmed == "" {
-		return false
-	}
-	prefixes := []string{"//", "#", "/*", "*", "*/", "--", `"""`, `'''`}
-	for _, p := range prefixes {
-		if strings.HasPrefix(trimmed, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func outlinePreviewStartLine(lines []string, symLine int) int {
-	if len(lines) == 0 {
-		return 0
-	}
-	idx := clampIndex(symLine-1, len(lines))
-	start := idx
-	for step := 1; step <= 3 && idx-step >= 0; step++ {
-		if !isDocCommentLine(strings.TrimSpace(lines[idx-step])) {
-			break
-		}
-		start = idx - step
-	}
-	return start
-}
-
-func (m Model) addedLinesForSelectedFile() map[int]bool {
-	out := map[int]bool{}
-	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
-		return out
-	}
-	for _, hk := range m.summary.Files[m.selectedIdx].Hunks {
-		for _, l := range hk.Lines {
-			if l.Kind == snapshot.LineAdd && l.NewLine > 0 {
-				out[l.NewLine] = true
-			}
-		}
-	}
-	return out
-}
-
-func (m Model) renderOutlinePreviewLines(sym SymbolItem, width, height int) []string {
-	out := make([]string, 0, height)
-	if height <= 0 || width <= 0 {
-		return out
-	}
-
-	hdr := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		fmt.Sprintf("%s:%d", sanitizeSingleLine(filepath.Base(m.selectedPath)), sym.Line),
-	) + lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(" · "+sanitizeSingleLine(sym.Kind)+" "+sanitizeSingleLine(sym.Name))
-	out = append(out, ansi.Truncate(hdr, width, "…"))
-
-	if len(m.outlineLines) == 0 {
-		if len(out) < height {
-			out = append(out, ansi.Truncate(" "+lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("No preview available"), width, "…"))
-		}
-		for len(out) < height {
-			out = append(out, "")
-		}
-		return out
-	}
-
-	addedLines := m.addedLinesForSelectedFile()
-	startIdx := outlinePreviewStartLine(m.outlineLines, sym.Line)
-	codeW := max(4, width-7)
-
-	for i := startIdx; i < len(m.outlineLines) && len(out) < height; i++ {
-		lineNo := i + 1
-		rawText := m.outlineLines[i]
-		isDef := lineNo == sym.Line
-		numStr := fmt.Sprintf("%4d", lineNo)
-
-		if isDef {
-			gutterStyle := lipgloss.NewStyle().
-				Background(m.theme.SelectBg).
-				Foreground(m.theme.Accent).
-				Bold(true)
-			prefix := gutterStyle.Render("▸ " + numStr + " ")
-			code := m.hl.renderSegment(m.selectedPath, rawText, m.theme, m.theme.SelectBg, "")
-			code = ansi.Truncate(code, codeW, "…")
-			if vis := ansi.StringWidth(code); vis < codeW {
-				code += lipgloss.NewStyle().Background(m.theme.SelectBg).Render(strings.Repeat(" ", codeW-vis))
-			}
-			out = append(out, prefix+code)
-			continue
-		}
-
-		mark := lipgloss.NewStyle().Foreground(m.theme.LineNumFg).Render("  ")
-		if addedLines[lineNo] {
-			mark = lipgloss.NewStyle().Foreground(m.theme.AddSignFg).Bold(true).Render("+ ")
-		}
-		num := lipgloss.NewStyle().Foreground(m.theme.LineNumFg).Render(numStr + " ")
-		code := m.hl.renderSegment(m.selectedPath, rawText, m.theme, nil, "")
-		code = ansi.Truncate(code, codeW, "…")
-		out = append(out, mark+num+code)
-	}
-
-	for len(out) < height {
-		out = append(out, "")
-	}
-	return out
-}
-
-func (m Model) renderOutlineOverlay(h int) string {
-	items := m.filteredOutlineSymbols()
+func (m Model) renderGrepOverlay(h int) (string, *tea.Cursor) {
 	innerW := max(20, m.width-4)
+	closeHint := "Esc close"
+	if m.keymap.IsEnabled(actQuit) {
+		closeHint = fmt.Sprintf("Esc/%s close", m.keymap.Primary(actQuit))
+	}
 	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		fmt.Sprintf(" Outline · %s  (type to filter · Enter jump · Esc close)", filepath.Base(m.selectedPath)),
+		fmt.Sprintf(" Repo Search (%s)  (Enter search/open · Tab toggle input/list · ↑/↓/%s move · %s)", m.keymap.Primary(actRepoSearch), m.keymap.PairSlash(actDown, actUp), closeHint),
 	)
-	filterLine := " " + lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("Filter: ") +
-		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(renderTextWithCursor(m.outlineQuery, m.outlineCursorPos))
-
-	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(filterLine, innerW, "…"), ""}
-	sideBySide, listW, listH, previewW, previewH := outlineLayoutMetrics(innerW, h)
-
-	start, end := overlayScrollWindow(m.outlineCursor, len(items), listH)
-
-	listRows := make([]string, 0, listH)
-	for i := start; i < end; i++ {
-		s := items[i]
-		kind := lipgloss.NewStyle().Foreground(m.theme.HunkHeader).Width(6).Render(sanitizeSingleLine(s.Kind))
-		lineNo := lipgloss.NewStyle().Foreground(m.theme.LineNumFg).Render(fmt.Sprintf(":%d", s.Line))
-		row := "  " + kind + " " + sanitizeSingleLine(s.Name) + " " + lineNo
-		row = ansi.Truncate(row, listW, "…")
-		if i == m.outlineCursor {
-			if vis := ansi.StringWidth(row); vis < listW {
-				row += strings.Repeat(" ", listW-vis)
-			}
-			row = lipgloss.NewStyle().Background(m.theme.SelectBg).Foreground(m.theme.TextPrimary).Bold(true).Render(row)
-		}
-		listRows = append(listRows, row)
-	}
-	for len(listRows) < listH {
-		listRows = append(listRows, "")
-	}
-
-	var previewRows []string
-	if previewH > 0 && m.outlineCursor >= 0 && m.outlineCursor < len(items) {
-		previewRows = m.renderOutlinePreviewLines(items[m.outlineCursor], previewW, previewH)
-	}
-
-	if sideBySide {
-		div := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render("│")
-		for i := range listH {
-			left := listRows[i]
-			if vis := ansi.StringWidth(left); vis < listW {
-				left += strings.Repeat(" ", listW-vis)
-			}
-			right := ""
-			if i < len(previewRows) {
-				right = previewRows[i]
-			}
-			lines = append(lines, left+" "+div+" "+right)
-		}
-	} else {
-		lines = append(lines, listRows...)
-		if previewH > 0 {
-			divider := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render(strings.Repeat("─", innerW))
-			lines = append(lines, divider)
-			for len(previewRows) < previewH {
-				previewRows = append(previewRows, "")
-			}
-			lines = append(lines, previewRows[:previewH]...)
-		}
-	}
-
-	return m.renderOverlayBox(lines, h)
-}
-
-func (m Model) renderGrepOverlay(h int) string {
-	innerW := max(20, m.width-4)
-	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		" Repo Search (Ctrl+G)  (Enter search/open · Tab toggle input/list · j/k move · Esc close)",
-	)
+	countSuffix := fmt.Sprintf("   (%d matches)", len(m.grepHits))
+	promptPrefix := " Query > "
+	availQueryW := max(8, innerW-ansi.StringWidth(promptPrefix)-ansi.StringWidth(countSuffix))
 	queryRendered := m.grepQuery
+	var cursor *tea.Cursor
 	if m.grepInputFocused {
-		queryRendered = renderTextWithCursor(m.grepQuery, m.grepCursorPos)
+		visible, cursorCol := sliceTextWindow(m.grepQuery, m.grepCursorPos, availQueryW)
+		queryRendered = visible
+		borderX, borderY := 1, 1
+		if m.isCompact() {
+			borderX, borderY = 0, 0
+		}
+		x := borderX + ansi.StringWidth(promptPrefix) + cursorCol
+		if m.width > 0 {
+			x = min(max(0, m.width-1), x)
+		}
+		cursor = newBarCursor(x, borderY+1)
 	}
 	prompt := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("Query > ") +
 		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(queryRendered) +
-		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(fmt.Sprintf("   (%d matches)", len(m.grepHits)))
+		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(countSuffix)
 
 	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(prompt, innerW, "…"), ""}
 	listH := max(1, h-3)
@@ -1002,7 +884,7 @@ func (m Model) renderGrepOverlay(h int) string {
 		}
 		lines = append(lines, row)
 	}
-	return m.renderOverlayBox(lines, h)
+	return m.renderOverlayBox(lines, h), cursor
 }
 
 func formatCommentLoc(c comments.Comment) string {
@@ -1030,14 +912,34 @@ func (m Model) renderCommentsOverlay(h int) string {
 	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
 		fmt.Sprintf(" Comments · %d open / %d total  ", m.openCommentCount(), len(m.comments)),
 	) +
-		lipgloss.NewStyle().Background(m.theme.AccentBg).Foreground(m.theme.TextPrimary).Render(fmt.Sprintf(" Filter: %s (f) ", filterLabel))
+		lipgloss.NewStyle().Background(m.theme.AccentBg).Foreground(m.theme.TextPrimary).Render(fmt.Sprintf(" Filter: %s (%s) ", filterLabel, m.keymap.Primary(actCommentsFilter)))
 	if selCnt > 0 {
 		title += " " + lipgloss.NewStyle().Background(m.theme.StatusAdd).Foreground(m.theme.TextPrimary).Bold(true).
 			Render(fmt.Sprintf(" Selected: %d ", selCnt))
 	}
-	hintText := "  Enter jump · s send all open · S send one · Space select · a general · Tab type · e edit · t toggle · D del · p prune · y copy · Esc"
+	hintText := "  " + joinEnabledHints(
+		footerHintPart{true, "Enter jump"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsSend), m.keymap.Primary(actCommentsSend) + " send all open"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsSendOne), m.keymap.Primary(actCommentsSendOne) + " send one"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsSelect), m.keymap.Primary(actCommentsSelect) + " select"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsAddGeneral), m.keymap.Primary(actCommentsAddGeneral) + " general"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsCycleKind), m.keymap.Primary(actCommentsCycleKind) + " type"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsEdit), m.keymap.Primary(actCommentsEdit) + " edit"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsToggleStatus), m.keymap.Primary(actCommentsToggleStatus) + " toggle"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsDelete), m.keymap.Primary(actCommentsDelete) + " del"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsPrune), m.keymap.Primary(actCommentsPrune) + " prune"},
+		footerHintPart{m.keymap.IsEnabled(actCommentsCopy), m.keymap.Primary(actCommentsCopy) + " copy"},
+		footerHintPart{true, "Esc"},
+	)
 	if selCnt > 0 {
-		hintText = fmt.Sprintf("  s send %d selected · y copy %d selected · Space toggle · Esc clear · S send one · Enter jump", selCnt, selCnt)
+		hintText = "  " + joinEnabledHints(
+			footerHintPart{m.keymap.IsEnabled(actCommentsSend), fmt.Sprintf("%s send %d selected", m.keymap.Primary(actCommentsSend), selCnt)},
+			footerHintPart{m.keymap.IsEnabled(actCommentsCopy), fmt.Sprintf("%s copy %d selected", m.keymap.Primary(actCommentsCopy), selCnt)},
+			footerHintPart{m.keymap.IsEnabled(actCommentsSelect), m.keymap.Primary(actCommentsSelect) + " toggle"},
+			footerHintPart{true, "Esc clear"},
+			footerHintPart{m.keymap.IsEnabled(actCommentsSendOne), m.keymap.Primary(actCommentsSendOne) + " send one"},
+			footerHintPart{true, "Enter jump"},
+		)
 	}
 	hint := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(hintText)
 
@@ -1069,9 +971,9 @@ func (m Model) renderCommentsOverlay(h int) string {
 	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(hint, innerW, "…"), ""}
 	listH := max(1, h-len(lines)-len(previewLines))
 	if len(items) == 0 {
-		emptyMsg := "No open comments — press 'f' to show all or 'a' to add a general comment"
+		emptyMsg := fmt.Sprintf("No open comments — press '%s' to show all or '%s' to add a general comment", m.keymap.Primary(actCommentsFilter), m.keymap.Primary(actCommentsAddGeneral))
 		if len(m.comments) == 0 {
-			emptyMsg = "No comments yet — press 'a' to add a general comment, or 'c' on any code line"
+			emptyMsg = fmt.Sprintf("No comments yet — press '%s' to add a general comment, or '%s' on any code line", m.keymap.Primary(actCommentsAddGeneral), m.keymap.Primary(actAddComment))
 		}
 		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(emptyMsg))
 	} else {
@@ -1116,14 +1018,26 @@ func (m Model) renderCommentsOverlay(h int) string {
 	return m.renderOverlayBox(lines, h)
 }
 
-func (m Model) renderPaletteOverlay(h int) string {
+func (m Model) renderPaletteOverlay(h int) (string, *tea.Cursor) {
 	items := m.filteredPaletteActions()
 	innerW := max(20, m.width-4)
 	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		" Command Palette (:)  (type to filter · ↑/↓ move · Enter run · Esc close)",
+		fmt.Sprintf(" Command Palette (%s)  (type to filter · ↑/↓ move · Enter run · Esc close)", m.keymap.Primary(actCommandPalette)),
 	)
+	availPromptW := max(8, innerW-3)
+	visible, cursorCol := sliceTextWindow(m.paletteQuery, m.paletteCursorPos, availPromptW)
 	prompt := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("> ") +
-		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(renderTextWithCursor(m.paletteQuery, m.paletteCursorPos))
+		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(visible)
+
+	borderX, borderY := 1, 1
+	if m.isCompact() {
+		borderX, borderY = 0, 0
+	}
+	x := borderX + 3 + cursorCol
+	if m.width > 0 {
+		x = min(max(0, m.width-1), x)
+	}
+	cursor := newBarCursor(x, borderY+1)
 
 	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(prompt, innerW, "…"), ""}
 	listH := max(1, h-3)
@@ -1142,13 +1056,14 @@ func (m Model) renderPaletteOverlay(h int) string {
 		}
 		lines = append(lines, row)
 	}
-	return m.renderOverlayBox(lines, h)
+	return m.renderOverlayBox(lines, h), cursor
 }
 
 func (m Model) helpBodyLines() []string {
 	keyStyle := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Width(14)
 	descStyle := lipgloss.NewStyle().Foreground(m.theme.TextPrimary)
 	secStyle := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Bold(true)
+	km := m.keymap
 
 	row := func(k, d string) string {
 		return "  " + keyStyle.Render(k) + descStyle.Render(d)
@@ -1156,45 +1071,45 @@ func (m Model) helpBodyLines() []string {
 
 	return []string{
 		" " + secStyle.Render("Command Palette & Help"),
-		row(":", "Open Command Palette (search any action)"),
-		row("?", "Toggle this help (j/k or ↑/↓ or wheel to scroll)"),
-		row("q", "Quit"),
+		row(km.Primary(actCommandPalette), "Open Command Palette (search any action)"),
+		row(km.Primary(actHelp), fmt.Sprintf("Toggle this help (%s or ↑/↓ or wheel to scroll)", km.PairSlash(actDown, actUp))),
+		row(km.Primary(actQuit), "Quit (Ctrl+C always force-quits)"),
 		"",
 		" " + secStyle.Render("Navigation"),
-		row("j/k, ↑/↓", "Move cursor / scroll (click or drag to select lines)"),
-		row("h/l, ←/→", "Fold dir / scroll left & expand / scroll right"),
-		row("0", "Reset horizontal scroll"),
-		row("d / u", "Half-page down / up (also Ctrl+D/U, PgDn/Up)"),
-		row("g / G", "Jump to top / bottom"),
-		row("n / N", "Next / prev search match (or hunk when not searching)"),
-		row("[ / ]", "Previous / next changed file"),
-		row("Tab", "Switch focus (diff ↔ file tree)"),
-		row("/", "Search in current file (/ in tree filters files)"),
-		row("Ctrl+P", "Filter file tree (Quick Open)"),
-		row("Ctrl+G", "Search across entire repository (rg / git grep)"),
-		row("o", "Jump to function / type in current file (Outline)"),
-		row("Ctrl+O", "Jump back to previous file/line"),
+		row(km.PairSlash(actDown, actUp)+", ↑/↓", "Move cursor / scroll (click or drag to select lines)"),
+		row(km.PairSlash(actLeft, actRight)+", ←/→", "Fold/parent or scroll left · expand/open or scroll right"),
+		row(km.Primary(actResetHScroll), "Reset horizontal scroll"),
+		row(km.PairSpaced(actHalfPageDown, actHalfPageUp), fmt.Sprintf("Half-page down / up (%s · %s · PgDn/Up)", km.Label(actHalfPageDown), km.Label(actHalfPageUp))),
+		row(km.PairSpaced(actTop, actBottom), "Jump to top / bottom (or Home / End)"),
+		row(km.PairSpaced(actNextMatch, actPrevMatch), "Next / prev search match (or change when not searching)"),
+		row(km.PairSpaced(actPrevChange, actNextChange), "Previous / next change block in current file"),
+		row(km.PairSpaced(actPrevFile, actNextFile), "Previous / next changed file"),
+		row(km.Primary(actSwitchPane), "Switch focus (diff ↔ file tree)"),
+		row(km.Primary(actSearch), fmt.Sprintf("Search in current file (%s in tree filters files)", km.Primary(actSearch))),
+		row(km.Primary(actQuickOpen), "Filter file tree (Quick Open)"),
+		row(km.Primary(actRepoSearch), "Search across entire repository (rg / git grep)"),
+		row(km.Primary(actJumpBack), "Jump back to previous file/line"),
 		row("Enter", "Open file / expand collapsed lockfile"),
 		"",
 		" " + secStyle.Render("View & Layout"),
-		row("1 / 2 / 3", "Scope: Changes / Commits (read-only) / Branch (PR) [4:Turns if hooks active]"),
-		row(", / .", "Step previous / next Turn or Commit"),
-		row("s", "Toggle unified / split diff"),
-		row("f", "Toggle full file context / changed hunks only"),
-		row("w", "Toggle long-line soft wrap"),
-		row("a", "Toggle full repo tree / changed files only"),
-		row("b / B", "Toggle sidebar visibility / flip left ↔ right"),
-		row("r", "Reload diff"),
+		row(fmt.Sprintf("%s / %s / %s", km.Primary(actScopeChanges), km.Primary(actScopeCommits), km.Primary(actScopeBranch)), fmt.Sprintf("Scope: Changes / Commits (read-only) / Branch [%s:Turns if hooks active]", km.Primary(actScopeTurns))),
+		row(km.PairSpaced(actPrevHistory, actNextHistory), "Step previous / next Turn or Commit"),
+		row(km.Primary(actToggleSplit), "Toggle unified / split diff"),
+		row(km.Primary(actToggleFullContext), "Toggle full file context / changed hunks only"),
+		row(km.Primary(actToggleWrap), "Toggle long-line soft wrap"),
+		row(km.Primary(actToggleAllFiles), "Toggle full repo tree / changed files only"),
+		row(km.Label(actToggleSidebar)+" / "+km.Primary(actFlipSidebar), "Hide/show sidebar / flip left ↔ right"),
+		row(km.Primary(actReload), "Reload diff"),
 		"",
 		" " + secStyle.Render("Review & Actions"),
-		row("v", "Visual multi-line selection (s send to agent · c comment · y copy)"),
-		row("Space", "Mark/unmark current changed file reviewed ✓"),
-		row("c", "Add inline comment (Tab cycles issue/question/suggestion/nit)"),
-		row("m", "Open comments panel (s send all/selected · S send one · Space select · a general · p prune)"),
-		row("t / D", "Toggle comment open↔resolved / delete comment"),
-		row("y / Y", "Copy code lines (plain; or right-click) / copy path:line"),
-		row("x / X", "Revert current hunk / revert entire file (2-step confirm)"),
-		row("e", "Edit comment in-place (on comment row) / open $EDITOR (on code)"),
+		row(km.Primary(actVisualSelect), fmt.Sprintf("Visual multi-line selection (%s send to agent · %s comment · %s copy)", km.Primary(actVisualSend), km.Primary(actAddComment), km.Primary(actCopyCode))),
+		row(km.Primary(actToggleReviewed), "Mark/unmark current changed file reviewed ✓"),
+		row(km.Primary(actAddComment), "Add inline comment (Tab cycles issue/question/suggestion/nit)"),
+		row(km.Primary(actCommentsPanel), fmt.Sprintf("Open comments panel (%s send open · %s send one · %s select · %s general · %s prune)", km.Primary(actCommentsSend), km.Primary(actCommentsSendOne), km.Primary(actCommentsSelect), km.Primary(actCommentsAddGeneral), km.Primary(actCommentsPrune))),
+		row(km.PairSpaced(actToggleCommentStatus, actDeleteComment), "Toggle comment open↔resolved / delete comment"),
+		row(km.PairSpaced(actCopyCode, actCopyLocation), "Copy code lines (plain; or right-click) / copy path:line"),
+		row(km.PairSpaced(actRevertHunk, actRevertFile), "Revert current hunk / revert entire file (2-step confirm)"),
+		row(km.Primary(actEdit), "Edit comment in-place (on comment row) / open $EDITOR (on code)"),
 	}
 }
 
@@ -1229,7 +1144,7 @@ func (m Model) renderHelpOverlay(h int) string {
 		scrollBadge = fmt.Sprintf("  [%d-%d/%d]", start+1, end, len(body))
 	}
 	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		" Shortcuts  (j/k or ↑/↓ scroll · ? or Esc close)" + scrollBadge,
+		fmt.Sprintf(" Shortcuts  (%s or ↑/↓ scroll · %s or Esc close)", m.keymap.PairSlash(actDown, actUp), m.keymap.Primary(actHelp)) + scrollBadge,
 	)
 
 	lines := make([]string, 0, h)

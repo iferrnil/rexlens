@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lang/rexeditor/internal/fsatomic"
@@ -305,6 +306,22 @@ func HashContext(snippet string) string {
 	return fsatomic.HashBytes([]byte(snippet))
 }
 
+var errReconcileSkip = errors.New("reconcile skipped for oversized file")
+
+type reconcileFileState struct {
+	lines   []string
+	missing bool
+	skip    bool
+}
+
+func isTransientReconcileErr(err error) bool {
+	return errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.EIO) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EINTR)
+}
+
 // ReconcileStale verifies each open new-side comment against current disk content
 // using ContextHash, marking drifted comments as StatusStale without deleting them.
 func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
@@ -314,11 +331,12 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 
 	const maxReconcileBytes = 2 * 1024 * 1024
 	root, rootErr := os.OpenRoot(repoDir)
-	if rootErr == nil {
-		defer func() { _ = root.Close() }()
+	if rootErr != nil {
+		return items, false
 	}
+	defer func() { _ = root.Close() }()
 
-	fileCache := map[string][]string{}
+	fileCache := map[string]reconcileFileState{}
 	changed := false
 	now := time.Now().UTC()
 
@@ -328,34 +346,40 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 			continue
 		}
 
-		lines, ok := fileCache[c.Path]
+		state, ok := fileCache[c.Path]
 		if !ok {
-			if root == nil || strings.ContainsAny(c.Path, "\x00\r\n") {
-				fileCache[c.Path] = nil
-				lines = nil
+			if strings.ContainsAny(c.Path, "\x00\r\n") {
+				state = reconcileFileState{missing: true}
 			} else {
 				local := filepath.FromSlash(c.Path)
 				if !filepath.IsLocal(local) {
-					fileCache[c.Path] = nil
-					lines = nil
+					state = reconcileFileState{missing: true}
 				} else if data, readErr := readRegularFileRoot(root, local, maxReconcileBytes); readErr != nil {
-					fileCache[c.Path] = nil
-					lines = nil
+					if errors.Is(readErr, errReconcileSkip) || isTransientReconcileErr(readErr) {
+						state = reconcileFileState{skip: true}
+					} else {
+						state = reconcileFileState{missing: true}
+					}
 				} else {
-					lines = strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-					fileCache[c.Path] = lines
+					state = reconcileFileState{
+						lines: strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"),
+					}
 				}
 			}
+			fileCache[c.Path] = state
 		}
 
-		if len(lines) == 0 || c.StartLine < 1 || c.EndLine < c.StartLine || c.EndLine > len(lines) {
+		if state.skip {
+			continue
+		}
+		if state.missing || len(state.lines) == 0 || c.StartLine < 1 || c.EndLine < c.StartLine || c.EndLine > len(state.lines) {
 			c.Status = StatusStale
 			c.UpdatedAt = now
 			changed = true
 			continue
 		}
 
-		currentSnippet := strings.Join(lines[c.StartLine-1:c.EndLine], "\n")
+		currentSnippet := strings.Join(state.lines[c.StartLine-1:c.EndLine], "\n")
 		if HashContext(currentSnippet) != c.ContextHash {
 			c.Status = StatusStale
 			c.UpdatedAt = now
@@ -442,15 +466,18 @@ func readRegularFileRoot(root *os.Root, local string, maxBytes int64) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxBytes {
-		return nil, errors.New("not a regular file within size limit")
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, errReconcileSkip
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, errors.New("file exceeds size limit")
+		return nil, errReconcileSkip
 	}
 	return data, nil
 }

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -27,11 +28,20 @@ func (m Model) selectedRowBounds() (int, int) {
 }
 
 func (m Model) rowLineForAction(r renderedRow) *snapshot.DiffLine {
-	if m.splitMode && r.lazy != nil && r.lazy.kind == lazyRowSplit {
-		if m.splitSelectLeft {
+	if m.isSplitActive() && r.lazy != nil && r.lazy.kind == lazyRowSplit {
+		if m.visualMode {
+			if m.splitSelectLeft {
+				return r.lazy.line
+			}
+			return r.lazy.rightLine
+		}
+		if m.splitSelectLeft && r.lazy.line != nil {
 			return r.lazy.line
 		}
-		return r.lazy.rightLine
+		if r.lazy.rightLine != nil {
+			return r.lazy.rightLine
+		}
+		return r.line
 	}
 	return r.line
 }
@@ -136,6 +146,14 @@ func (m Model) startEditComment(id string) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) copyCurrentLocation() (tea.Model, tea.Cmd) {
+	if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor >= 0 && m.treeCursor < len(m.treeRows) {
+		tr := m.treeRows[m.treeCursor]
+		if tr.groupKind == "" && tr.path != "" {
+			return m, copyAsyncCmd(tr.path, "Copied "+tr.path)
+		}
+		m.statusMsg = "Select a file or directory to copy its path"
+		return m, nil
+	}
 	if m.selectedPath == "" || len(m.rows) == 0 {
 		return m, nil
 	}
@@ -148,7 +166,7 @@ func (m Model) copyCurrentLocation() (tea.Model, tea.Cmd) {
 			continue
 		}
 		ln := l.NewLine
-		if m.splitMode && m.splitSelectLeft && l.OldLine > 0 {
+		if m.isSplitActive() && m.splitSelectLeft && l.OldLine > 0 {
 			ln = l.OldLine
 		} else if ln == 0 {
 			ln = l.OldLine
@@ -194,7 +212,7 @@ func (m Model) extractSelectedCode() (string, int) {
 		selected = append(selected, l)
 	}
 	lines := make([]string, 0, len(selected))
-	skipDel := hasNonDel && !(m.splitMode && m.splitSelectLeft)
+	skipDel := hasNonDel && (!m.isSplitActive() || !m.splitSelectLeft)
 	for _, l := range selected {
 		if skipDel && l.Kind == snapshot.LineDel {
 			continue
@@ -215,14 +233,23 @@ func (m Model) copySelectedCode() (tea.Model, tea.Cmd) {
 }
 
 func copyAsyncCmd(text, successMsg string) tea.Cmd {
-	return func() tea.Msg {
+	if text == "" {
+		return func() tea.Msg {
+			return actionDoneMsg{status: "Nothing to copy"}
+		}
+	}
+	localCmd := func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := copyToClipboard(ctx, text); err != nil {
+			if supportsOSC52Clipboard() {
+				return actionDoneMsg{status: successMsg}
+			}
 			return actionDoneMsg{status: "Copy failed: " + err.Error()}
 		}
 		return actionDoneMsg{status: successMsg}
 	}
+	return tea.Batch(tea.SetClipboard(text), localCmd)
 }
 
 func (m Model) commentsStore() *comments.Store {
@@ -260,7 +287,12 @@ func (m Model) sendOpenCommentsToPane() (tea.Model, tea.Cmd) {
 	}
 	if len(open) == 0 {
 		if len(m.comments) > 0 {
-			m.statusMsg = "No unsent open comments (press t to re-open, Space to select, or S to send current)"
+			m.statusMsg = fmt.Sprintf(
+				"No unsent open comments (press %s to re-open, %s to select, or %s to send current)",
+				m.keymap.Primary(actCommentsToggleStatus),
+				m.keymap.Primary(actCommentsSelect),
+				m.keymap.Primary(actCommentsSendOne),
+			)
 		} else {
 			m.statusMsg = "No open comments to send"
 		}
@@ -269,7 +301,25 @@ func (m Model) sendOpenCommentsToPane() (tea.Model, tea.Cmd) {
 	return m.sendCommentsToPane(open, "open")
 }
 
-func codeFenceLang(path string) string {
+func codeFenceLangForFile(path, firstLine string) string {
+	baseLower := strings.ToLower(filepath.Base(path))
+	switch {
+	case baseLower == "dockerfile" || strings.HasPrefix(baseLower, "dockerfile.") || strings.HasSuffix(baseLower, ".dockerfile"):
+		return "dockerfile"
+	case baseLower == "makefile" || baseLower == "gnumakefile" || strings.HasPrefix(baseLower, "makefile.") || strings.HasSuffix(baseLower, ".mk"):
+		return "makefile"
+	case baseLower == ".env" || strings.HasPrefix(baseLower, ".env."):
+		return "dotenv"
+	case baseLower == "jenkinsfile" || strings.HasPrefix(baseLower, "jenkinsfile."):
+		return "groovy"
+	case baseLower == ".zshrc" || baseLower == ".zprofile" || baseLower == ".zshenv" ||
+		baseLower == ".bashrc" || baseLower == ".bash_profile" || baseLower == ".profile":
+		return "bash"
+	case baseLower == "podfile" || baseLower == "fastfile" || baseLower == "gemfile" ||
+		baseLower == "rakefile" || baseLower == "vagrantfile" || baseLower == "brewfile":
+		return "ruby"
+	}
+
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".go":
 		return "go"
@@ -281,15 +331,31 @@ func codeFenceLang(path string) string {
 		return "js"
 	case ".jsx":
 		return "jsx"
-	case ".py":
+	case ".py", ".pyi":
 		return "python"
 	case ".rs":
 		return "rust"
+	case ".java":
+		return "java"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".swift":
+		return "swift"
+	case ".c", ".h":
+		return "c"
+	case ".cc", ".cpp", ".cxx", ".hpp", ".hh":
+		return "cpp"
+	case ".cs":
+		return "csharp"
+	case ".rb":
+		return "ruby"
+	case ".php":
+		return "php"
 	case ".lua":
 		return "lua"
 	case ".sh", ".zsh", ".bash":
 		return "bash"
-	case ".json":
+	case ".json", ".jsonc":
 		return "json"
 	case ".yaml", ".yml":
 		return "yaml"
@@ -299,13 +365,42 @@ func codeFenceLang(path string) string {
 		return "sql"
 	case ".css":
 		return "css"
+	case ".scss":
+		return "scss"
+	case ".less":
+		return "less"
 	case ".html", ".htm":
 		return "html"
+	case ".xml":
+		return "xml"
+	case ".vue":
+		return "vue"
+	case ".svelte":
+		return "svelte"
 	case ".toml":
 		return "toml"
-	default:
-		return ""
+	case ".proto":
+		return "protobuf"
+	case ".graphql", ".gql":
+		return "graphql"
+	case ".tf", ".hcl":
+		return "hcl"
+	case ".dart":
+		return "dart"
+	case ".zig":
+		return "zig"
+	case ".ex", ".exs":
+		return "elixir"
+	case ".scala":
+		return "scala"
 	}
+
+	if lex := matchLexerByPath(path, firstLine); lex != nil {
+		if cfg := lex.Config(); cfg != nil && len(cfg.Aliases) > 0 {
+			return strings.ToLower(cfg.Aliases[0])
+		}
+	}
+	return ""
 }
 
 func (m Model) formatSelectedCodeForAgent() (string, int) {
@@ -382,7 +477,7 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 		} else {
 			loc = fmt.Sprintf("%s:old L%d (deleted)", m.selectedPath, minOld)
 		}
-	case m.splitMode && m.splitSelectLeft && !isMixedDiff && minOld > 0:
+	case m.isSplitActive() && m.splitSelectLeft && !isMixedDiff && minOld > 0:
 		if maxOld > minOld {
 			loc = fmt.Sprintf("%s:old L%d-%d", m.selectedPath, minOld, maxOld)
 		} else {
@@ -411,7 +506,11 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 		truncatedExtra = len(lines) - previewKeep
 	}
 
-	lang := codeFenceLang(m.selectedPath)
+	firstLine := ""
+	if m.hl != nil {
+		firstLine = m.hl.cachedFirstLine(m.selectedPath)
+	}
+	lang := codeFenceLangForFile(m.selectedPath, firstLine)
 	if isMixedDiff {
 		lang = "diff"
 	}
@@ -454,34 +553,74 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 	// 1. Prefer Rex native terminal block.
 	sessionID, blockID := loadSourcePane(ctx, req.repoDir, req.fallbackSession, req.fallbackBlock)
 	if sessionID != "" && blockID != "" {
-		if shellName, idle := isRexPaneIdleShell(ctx, sessionID, blockID); idle {
+		var (
+			shellName  string
+			idle       bool
+			bpEnabled  = true
+			bpKnown    bool
+			progState  string
+			progApp    string
+			progStatus bool
+		)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			shellName, idle = isRexPaneIdleShell(probeCtx, sessionID, blockID)
+		}()
+		go func() {
+			defer wg.Done()
+			bpEnabled, bpKnown = rexPaneBracketedPaste(probeCtx, sessionID, blockID)
+		}()
+		go func() {
+			defer wg.Done()
+			progState, progApp, progStatus = rexPaneProgramStatus(probeCtx, sessionID, blockID)
+		}()
+		wg.Wait()
+		probeCancel()
+
+		if idle {
 			if clipErr == nil {
 				return actionDoneMsg{
-					status: fmt.Sprintf("Source pane is at idle %s prompt — copied %s to clipboard instead", shellName, req.itemDesc),
+					status:   fmt.Sprintf("Source pane is at idle %s prompt — copied %s to clipboard instead", shellName, req.itemDesc),
+					fromSend: true,
 				}
 			}
 			return actionDoneMsg{
-				err: fmt.Errorf("source pane is at idle %s prompt and clipboard copy failed: %w", shellName, clipErr),
+				err:      fmt.Errorf("source pane is at idle %s prompt and clipboard copy failed: %w", shellName, clipErr),
+				fromSend: true,
 			}
 		}
-		if err := sendToRexPane(ctx, sessionID, blockID, req.text); err != nil {
+
+		useBP := true
+		if bpKnown && !bpEnabled {
+			useBP = false
+		}
+		if err := sendToRexPaneWithMode(ctx, sessionID, blockID, req.text, useBP); err != nil {
 			if clipErr == nil {
 				return actionDoneMsg{
-					status: fmt.Sprintf("Rex send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
+					status:   fmt.Sprintf("Rex send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
+					fromSend: true,
 				}
 			}
-			return actionDoneMsg{err: err}
+			return actionDoneMsg{err: err, fromSend: true}
 		}
 
 		minimized := minimizeSelfAndFocusSource(ctx, sessionID, blockID)
 		status := fmt.Sprintf("Pasted %s into source pane — press Cmd+Shift+F & Enter", req.itemDesc)
-		if minimized {
+		switch {
+		case progStatus && progState == "working" && progApp != "":
+			status = fmt.Sprintf("Pasted %s into busy %s pane (working) — wait or press Enter", req.itemDesc, progApp)
+		case progStatus && progState == "working":
+			status = fmt.Sprintf("Pasted %s into busy source pane (working) — wait or press Enter", req.itemDesc)
+		case minimized:
 			status = fmt.Sprintf("Pasted %s into source pane — press Enter to send", req.itemDesc)
 		}
 		if req.afterPaste != nil {
 			return req.afterPaste(status)
 		}
-		return actionDoneMsg{status: status}
+		return actionDoneMsg{status: status, fromSend: true}
 	}
 
 	// 2. Fallback to tmux pane if running in a tmux popup or split.
@@ -489,34 +628,38 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 		if shellName, idle := isTmuxPaneIdleShell(ctx, tmuxPane); idle {
 			if clipErr == nil {
 				return actionDoneMsg{
-					status: fmt.Sprintf("tmux pane %s is at idle %s prompt — copied %s to clipboard instead", tmuxPane, shellName, req.itemDesc),
+					status:   fmt.Sprintf("tmux pane %s is at idle %s prompt — copied %s to clipboard instead", tmuxPane, shellName, req.itemDesc),
+					fromSend: true,
 				}
 			}
 			return actionDoneMsg{
-				err: fmt.Errorf("tmux pane %s is at idle %s prompt and clipboard copy failed: %w", tmuxPane, shellName, clipErr),
+				err:      fmt.Errorf("tmux pane %s is at idle %s prompt and clipboard copy failed: %w", tmuxPane, shellName, clipErr),
+				fromSend: true,
 			}
 		}
 		if err := sendToTmuxPane(ctx, tmuxPane, req.text); err != nil {
 			if clipErr == nil {
 				return actionDoneMsg{
-					status: fmt.Sprintf("tmux send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
+					status:   fmt.Sprintf("tmux send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
+					fromSend: true,
 				}
 			}
-			return actionDoneMsg{err: err}
+			return actionDoneMsg{err: err, fromSend: true}
 		}
 		status := fmt.Sprintf("Pasted %s into tmux pane %s — press Enter to send", req.itemDesc, tmuxPane)
 		if req.afterPaste != nil {
 			return req.afterPaste(status)
 		}
-		return actionDoneMsg{status: status}
+		return actionDoneMsg{status: status, fromSend: true}
 	}
 
 	// 3. Plain terminal fallback: clipboard.
 	if clipErr != nil {
-		return actionDoneMsg{err: clipErr}
+		return actionDoneMsg{err: clipErr, fromSend: true}
 	}
 	return actionDoneMsg{
-		status: fmt.Sprintf("Copied %s to clipboard (no Rex/tmux source pane)", req.itemDesc),
+		status:   fmt.Sprintf("Copied %s to clipboard (no Rex/tmux source pane)", req.itemDesc),
+		fromSend: true,
 	}
 }
 
@@ -542,11 +685,12 @@ func (m Model) sendSelectedCodeToPane() (tea.Model, tea.Cmd) {
 		itemDesc:        fmt.Sprintf("%d line(s) of code", count),
 	}
 	m.statusMsg = fmt.Sprintf("Sending %d line(s) of code to source pane...", count)
-	return m, func() tea.Msg {
+	deliverCmd := func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return deliverTextToSourcePane(ctx, req)
 	}
+	return m, tea.Batch(tea.SetClipboard(payload), deliverCmd)
 }
 
 func (m Model) sendCommentsToPane(targets []comments.Comment, label string) (tea.Model, tea.Cmd) {
@@ -579,11 +723,12 @@ func (m Model) sendCommentsToPane(targets []comments.Comment, label string) (tea
 	}
 
 	m.statusMsg = fmt.Sprintf("Sending %d %s comment(s) to source pane...", cnt, label)
-	return m, func() tea.Msg {
+	deliverCmd := func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return deliverTextToSourcePane(ctx, req)
 	}
+	return m, tea.Batch(tea.SetClipboard(md), deliverCmd)
 }
 
 func markCommentsSent(store *comments.Store, sentIDs []string, status string) tea.Msg {
@@ -605,9 +750,9 @@ func markCommentsSent(store *comments.Store, sentIDs []string, status string) te
 		}
 		return list, changed, nil
 	}); err != nil {
-		return actionDoneMsg{status: fmt.Sprintf("%s (warn: failed to mark sent: %v)", status, err)}
+		return actionDoneMsg{status: fmt.Sprintf("%s (warn: failed to mark sent: %v)", status, err), fromSend: true}
 	}
-	return actionDoneMsg{status: status, reload: true, keepCursor: true}
+	return actionDoneMsg{status: status, reload: true, keepCursor: true, fromSend: true}
 }
 
 func (m Model) saveGeneralCommentCmd(kind comments.Kind, body string) tea.Cmd {
@@ -826,16 +971,17 @@ func (m Model) revertCurrentHunk() (tea.Model, tea.Cmd) {
 		m.statusMsg = "Revert is unavailable in single-file review mode"
 		return m, nil
 	}
+	changesKey := m.keymap.Primary(actScopeChanges)
 	if m.scope == snapshot.ScopeCommit {
-		m.statusMsg = "Commits view is read-only — switch to 1:Changes to revert"
+		m.statusMsg = fmt.Sprintf("Commits view is read-only — switch to %s:Changes to revert", changesKey)
 		return m, nil
 	}
 	if m.scope == snapshot.ScopeBranch {
-		m.statusMsg = "Branch diff is read-only — switch to 1:Changes to revert"
+		m.statusMsg = fmt.Sprintf("Branch diff is read-only — switch to %s:Changes to revert", changesKey)
 		return m, nil
 	}
 	if !m.canRevert() {
-		m.statusMsg = "Historical turn is read-only — switch to 1:Changes to revert"
+		m.statusMsg = fmt.Sprintf("Historical turn is read-only — switch to %s:Changes to revert", changesKey)
 		return m, nil
 	}
 	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) || len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
@@ -867,16 +1013,17 @@ func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
 		m.statusMsg = "Revert is unavailable in single-file review mode"
 		return m, nil
 	}
+	changesKey := m.keymap.Primary(actScopeChanges)
 	if m.scope == snapshot.ScopeCommit {
-		m.statusMsg = "Commits view is read-only — switch to 1:Changes to revert"
+		m.statusMsg = fmt.Sprintf("Commits view is read-only — switch to %s:Changes to revert", changesKey)
 		return m, nil
 	}
 	if m.scope == snapshot.ScopeBranch {
-		m.statusMsg = "Branch diff is read-only — switch to 1:Changes to revert"
+		m.statusMsg = fmt.Sprintf("Branch diff is read-only — switch to %s:Changes to revert", changesKey)
 		return m, nil
 	}
 	if !m.canRevert() {
-		m.statusMsg = "Historical turn is read-only — switch to 1:Changes to revert"
+		m.statusMsg = fmt.Sprintf("Historical turn is read-only — switch to %s:Changes to revert", changesKey)
 		return m, nil
 	}
 	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
@@ -885,7 +1032,7 @@ func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
 	file := m.summary.Files[m.selectedIdx]
 	if m.revertConfirmPath != file.Path {
 		m.revertConfirmPath = file.Path
-		m.statusMsg = fmt.Sprintf("Press X again to revert entire file %s, Esc to cancel", filepath.Base(file.Path))
+		m.statusMsg = fmt.Sprintf("Press %s again to revert entire file %s, Esc to cancel", m.keymap.Primary(actRevertFile), filepath.Base(file.Path))
 		return m, nil
 	}
 	m.revertConfirmPath = ""

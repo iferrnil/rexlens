@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"strings"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // editTextCursor applies rune-safe single-line editing (left/right, Home/End, Ctrl+A/E/U/K,
@@ -82,8 +84,41 @@ func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 	}
 }
 
-// renderTextWithCursor renders a visible block/bar cursor inside text at rune index cursor.
-func renderTextWithCursor(text string, cursor int) string {
+// insertTextAtCursor collapses newlines/control characters and inserts sanitized text at *cursor.
+func insertTextAtCursor(text *string, cursor *int, raw string) bool {
+	if raw == "" {
+		return false
+	}
+	collapsed := strings.ReplaceAll(raw, "\r\n", " ")
+	collapsed = strings.ReplaceAll(collapsed, "\n", " ")
+	collapsed = strings.ReplaceAll(collapsed, "\r", " ")
+	san := sanitizeSingleLine(collapsed)
+	if san == "" {
+		return false
+	}
+
+	runes := []rune(*text)
+	pos := *cursor
+	if pos < 0 {
+		pos = 0
+	}
+	if pos > len(runes) {
+		pos = len(runes)
+	}
+	ins := []rune(san)
+	next := make([]rune, 0, len(runes)+len(ins))
+	next = append(next, runes[:pos]...)
+	next = append(next, ins...)
+	next = append(next, runes[pos:]...)
+	*text = string(next)
+	*cursor = pos + len(ins)
+	return true
+}
+
+// sliceTextWindow slices text into a horizontal window keeping rune index cursor visible
+// within maxWidth terminal columns, and returns the visible string alongside the cursor's
+// 0-based display-column offset within visible.
+func sliceTextWindow(text string, cursor, maxWidth int) (string, int) {
 	runes := []rune(text)
 	if cursor < 0 {
 		cursor = 0
@@ -91,10 +126,50 @@ func renderTextWithCursor(text string, cursor int) string {
 	if cursor > len(runes) {
 		cursor = len(runes)
 	}
-	if cursor == len(runes) {
-		return text + "█"
+
+	if maxWidth <= 0 || ansi.StringWidth(text)+1 <= maxWidth {
+		return text, ansi.StringWidth(string(runes[:cursor]))
 	}
-	return string(runes[:cursor]) + "▏" + string(runes[cursor:])
+
+	budget := max(4, maxWidth)
+	start := 0
+	prefixReserve := 0
+	for ansi.StringWidth(string(runes[start:cursor]))+prefixReserve+1 > budget && start < cursor {
+		start++
+		prefixReserve = 1 // reserve 1 col for leading "…"
+	}
+
+	avail := budget - prefixReserve
+	end := cursor
+	for end < len(runes) {
+		nextW := ansi.StringWidth(string(runes[start : end+1]))
+		suffixNeed := 0
+		if end+1 < len(runes) {
+			suffixNeed = 1
+		}
+		if nextW+suffixNeed > avail {
+			break
+		}
+		end++
+	}
+
+	var sb strings.Builder
+	if start > 0 {
+		sb.WriteRune('…')
+	}
+	sb.WriteString(string(runes[start:end]))
+	if end < len(runes) {
+		sb.WriteRune('…')
+	}
+	cursorCol := prefixReserve + ansi.StringWidth(string(runes[start:cursor]))
+	return sb.String(), cursorCol
+}
+
+func newBarCursor(x, y int) *tea.Cursor {
+	cur := tea.NewCursor(max(0, x), max(0, y))
+	cur.Shape = tea.CursorBar
+	cur.Blink = true
+	return cur
 }
 
 func runeLen(s string) int {

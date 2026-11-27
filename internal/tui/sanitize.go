@@ -20,7 +20,7 @@ func sanitizeSingleLine(s string) string {
 		switch {
 		case r == '\t':
 			sb.WriteString("    ")
-		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+		case r == '\uFEFF' || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
 			continue
 		default:
 			sb.WriteRune(r)

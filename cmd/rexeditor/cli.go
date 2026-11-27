@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lang/rexeditor/internal/hook"
@@ -40,8 +41,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "hook":
 		return runHook(ctx, rest, stdout, stderr)
 	case "install":
-		return runInstall(rest, stdout, stderr)
+		return runInstall(ctx, rest, stdout, stderr)
 	default:
+		if strings.HasPrefix(subcmd, "-") {
+			return runUI(ctx, args, stderr)
+		}
 		printUsage(stderr)
 		return fmt.Errorf("%w: %q", errUnknownCommand, subcmd)
 	}
@@ -97,27 +101,49 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) error {
 	repoDir := fs.String("repo", ".", "path to git repository")
 	treeSide := fs.String("tree", string(tui.TreeRight), "file tree position: left|right")
 	treeMode := fs.String("tree-mode", "all", "file tree content: all|changed")
+	iconsFlag := fs.String("icons", os.Getenv("REXEDITOR_ICONS"), "sidebar icon style: unicode|nerd|none")
 	sourceSession := fs.String("source-session", os.Getenv("REXEDITOR_SOURCE_SESSION"), "Rex session ID of the invoking pane")
 	sourceBlock := fs.String("source-block", os.Getenv("REXEDITOR_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
 	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXEDITOR_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
 	cliTheme := bindThemeFlags(fs)
 	cliWatch := bindWatchFlags(fs)
+	cliKeys := fs.String("keybindings", "", "optional JSON object overriding TUI keybindings")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return fmt.Errorf("parsing ui flags: %w", err)
 	}
 
 	userCfg := tui.LoadUserConfig()
+	iconMode := userCfg.Icons
+	if v := strings.TrimSpace(*iconsFlag); v != "" {
+		iconMode = v
+	}
+	iconMode = tui.NormalizeIconMode(iconMode)
+
+	keyBindings := userCfg.KeyBindings
+	if strings.TrimSpace(*cliKeys) != "" {
+		overrideKeys, err := tui.ParseKeyBindingsJSON(*cliKeys)
+		if err != nil {
+			return err
+		}
+		keyBindings = tui.MergeKeyBindingsConfig(keyBindings, overrideKeys)
+	}
+
 	return tui.Run(ctx, tui.Options{
 		RepoDir:        *repoDir,
 		Scope:          snapshot.Scope(*scope),
 		TreeSide:       tui.TreeSide(*treeSide),
 		TreeMode:       *treeMode,
+		Icons:          iconMode,
 		SourceSession:  *sourceSession,
 		SourceBlock:    *sourceBlock,
 		SourceTmuxPane: *sourceTmuxPane,
 		Theme:          tui.MergeThemeConfig(userCfg.Theme(), *cliTheme),
 		Watch:          resolveWatchConfig(fs, userCfg.Watch(), cliWatch),
+		KeyBindings:    keyBindings,
 	})
 }
 
@@ -130,8 +156,12 @@ func runReview(ctx context.Context, args []string, stderr io.Writer) error {
 	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXEDITOR_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
 	cliTheme := bindThemeFlags(fs)
 	cliWatch := bindWatchFlags(fs)
+	cliKeys := fs.String("keybindings", "", "optional JSON object overriding TUI keybindings")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return fmt.Errorf("parsing review flags: %w", err)
 	}
 	if fs.NArg() < 1 {
@@ -157,12 +187,22 @@ func runReview(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 
 	userCfg := tui.LoadUserConfig()
+	keyBindings := userCfg.KeyBindings
+	if strings.TrimSpace(*cliKeys) != "" {
+		overrideKeys, err := tui.ParseKeyBindingsJSON(*cliKeys)
+		if err != nil {
+			return err
+		}
+		keyBindings = tui.MergeKeyBindingsConfig(keyBindings, overrideKeys)
+	}
+
 	opts := tui.Options{
 		SourceSession:  *sourceSession,
 		SourceBlock:    *sourceBlock,
 		SourceTmuxPane: *sourceTmuxPane,
 		Theme:          tui.MergeThemeConfig(userCfg.Theme(), *cliTheme),
 		Watch:          resolveWatchConfig(fs, userCfg.Watch(), cliWatch),
+		KeyBindings:    keyBindings,
 	}
 	fileDir := filepath.Dir(absFile)
 	root := snapshot.ResolveRepoRoot(ctx, fileDir)
@@ -225,7 +265,7 @@ func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	return nil
 }
 
-func runInstall(args []string, stdout, stderr io.Writer) error {
+func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -234,15 +274,19 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 	dryRun := fs.Bool("dry-run", false, "preview files to be modified without writing")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return fmt.Errorf("parsing install flags: %w", err)
 	}
 
+	resolvedRepo := snapshot.ResolveRepoRoot(ctx, *repoDir)
 	exePath, err := os.Executable()
 	if err != nil {
 		exePath = "rexeditor"
 	}
 
-	targets := []hook.Agent{}
+	var targets []hook.Agent
 	if *agent == "all" {
 		targets = []hook.Agent{hook.AgentAgy, hook.AgentClaude, hook.AgentCodex}
 	} else {
@@ -252,7 +296,7 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 	results := make([]hook.InstallResult, 0, len(targets))
 	for _, a := range targets {
 		res, err := hook.Install(hook.InstallOptions{
-			RepoDir:    *repoDir,
+			RepoDir:    resolvedRepo,
 			Agent:      a,
 			BinaryPath: exePath,
 			DryRun:     *dryRun,

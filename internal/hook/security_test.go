@@ -77,4 +77,15 @@ func TestInstallHandlesJSONNullCoLocatedHooksAndQuotedPaths(t *testing.T) {
 	if _, err := Install(InstallOptions{RepoDir: repo, Agent: AgentAgy, BinaryPath: binWithSpace}); err != nil {
 		t.Fatalf("install agy on null JSON failed: %v", err)
 	}
+
+	// Edge 4: Install never leaves *.lock files inside the working tree config dirs.
+	for _, lockPath := range []string{
+		claudeCfg + ".lock",
+		filepath.Join(repo, ".codex", "hooks.json.lock"),
+		agyCfg + ".lock",
+	} {
+		if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected zero .lock pollution in repo working tree, found %q", lockPath)
+		}
+	}
 }

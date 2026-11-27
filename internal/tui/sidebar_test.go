@@ -1,0 +1,343 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/lang/rexeditor/internal/comments"
+	"github.com/lang/rexeditor/internal/snapshot"
+)
+
+func TestSidebarExactGeometryAndZeroWrapping(t *testing.T) {
+	t.Parallel()
+
+	files := []snapshot.FileChange{
+		{Path: "internal/tui/侧边栏样式_测试.go", Status: "M", Kind: snapshot.KindFile, Additions: 42, Deletions: 7},
+		{Path: "internal/deep/a/b/c/d/e/long_filename_component_here.ts", Status: "A", Kind: snapshot.KindFile, Additions: 1200, Deletions: 0},
+		{Path: "README.md", Status: "D", Kind: snapshot.KindFile, Additions: 0, Deletions: 15},
+	}
+
+	for _, w := range []int{100, 120, 160} {
+		m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeBranch, TreeSide: TreeLeft})
+		next, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: 26})
+		m = next.(Model)
+		next, _ = m.Update(diffLoadedMsg{
+			summary: snapshot.DiffSummary{
+				Scope:      snapshot.ScopeBranch,
+				Label:      "feature/sidebar-redesign..main",
+				TotalFiles: len(files),
+				Files:      files,
+			},
+			comments: []comments.Comment{
+				{ID: "c1", Path: "internal/tui/侧边栏样式_测试.go", Status: comments.StatusOpen, StartLine: 1, Body: "check width"},
+				{ID: "c2", Path: "internal/tui/侧边栏样式_测试.go", Status: comments.StatusOpen, StartLine: 2, Body: "check align"},
+			},
+		})
+		m = next.(Model)
+		m.activePane = focusFiles
+
+		out := m.renderSidebar(m.contentHeight())
+		lines := strings.Split(ansi.Strip(out), "\n")
+		wantLines := m.contentHeight() + 2
+		if len(lines) != wantLines {
+			t.Fatalf("width=%d: expected %d lines, got %d:\n%s", w, wantLines, len(lines), strings.Join(lines, "\n"))
+		}
+		wantW := m.sidebarWidth()
+		for idx, line := range lines {
+			if gw := ansi.StringWidth(line); gw != wantW {
+				t.Fatalf("width=%d line %d: expected visual width %d, got %d (%q)", w, idx, wantW, gw, line)
+			}
+		}
+	}
+}
+
+func TestSidebarSemanticStatusColorsAndDirRollup(t *testing.T) {
+	t.Parallel()
+
+	files := []snapshot.FileChange{
+		{Path: "pkg/onlyadd/new.go", Status: "A", Additions: 10},
+		{Path: "pkg/moddir/edit.go", Status: "M", Additions: 3, Deletions: 1},
+		{Path: "pkg/deldir/gone.go", Status: "D", Deletions: 8},
+		{Path: "pkg/deldir/added.go", Status: "A", Additions: 2},
+		{Path: "pkg/renamed/move.go", Status: "R", Additions: 1, Deletions: 1},
+	}
+
+	rows := buildTreeRows(files, nil, false, map[string]bool{}, "")
+	dirStatus := map[string]string{}
+	for _, r := range rows {
+		if r.isDir {
+			dirStatus[r.path] = r.status
+		}
+	}
+	if dirStatus["pkg"] != "D" {
+		t.Fatalf("expected root dir 'pkg' highest-priority status D, got %q", dirStatus["pkg"])
+	}
+	if dirStatus["pkg/onlyadd"] != "A" || dirStatus["pkg/moddir"] != "M" || dirStatus["pkg/deldir"] != "D" || dirStatus["pkg/renamed"] != "R" {
+		t.Fatalf("unexpected rolled-up dir statuses: %+v", dirStatus)
+	}
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	if m.statusColor("A") == m.statusColor("D") || m.statusColor("M") == m.statusColor("D") || m.statusColor("R") == m.statusColor("M") {
+		t.Fatalf("expected distinct semantic colors for A/M/D/R")
+	}
+
+	// Changed filenames render with distinct semantic status colors rather than muted/plain text,
+	// and dim back to TextMuted once marked reviewed.
+	unchangedLbl, _ := m.renderSidebarRowLabel(treeRow{path: "plain.go", label: "plain.go", hasChanges: false}, "", "plain.go", 30, nil, false)
+	modLbl, _ := m.renderSidebarRowLabel(treeRow{path: "mod.go", label: "mod.go", hasChanges: true, status: "M"}, "", "mod.go", 30, nil, false)
+	addLbl, _ := m.renderSidebarRowLabel(treeRow{path: "add.go", label: "add.go", hasChanges: true, status: "A"}, "", "add.go", 30, nil, false)
+	delLbl, _ := m.renderSidebarRowLabel(treeRow{path: "del.go", label: "del.go", hasChanges: true, status: "D"}, "", "del.go", 30, nil, false)
+	if modLbl == renderStyledSeg("mod.go", m.theme.TextPrimary, nil, false, false) ||
+		modLbl == renderStyledSeg("mod.go", m.theme.TextMuted, nil, false, false) ||
+		addLbl == renderStyledSeg("add.go", m.theme.TextMuted, nil, false, false) ||
+		delLbl == renderStyledSeg("del.go", m.theme.TextMuted, nil, false, false) ||
+		unchangedLbl != renderStyledSeg("plain.go", m.theme.TextMuted, nil, false, false) {
+		t.Fatalf("expected changed filenames to use semantic status colors and unchanged to stay muted")
+	}
+
+	m.reviewedFiles["mod.go"] = fileChangeDigest(snapshot.FileChange{Path: "mod.go", Status: "M"})
+	m.summary = snapshot.DiffSummary{Files: []snapshot.FileChange{{Path: "mod.go", Status: "M"}}}
+	revLbl, _ := m.renderSidebarRowLabel(treeRow{path: "mod.go", label: "mod.go", hasChanges: true, status: "M"}, "", "mod.go", 30, nil, false)
+	if revLbl != renderStyledSeg("mod.go", m.theme.TextMuted, nil, false, false) {
+		t.Fatalf("expected reviewed changed filename to dim to TextMuted")
+	}
+
+	// Path-aware filter highlighting highlights basename segment from "dir/sub".
+	hits := matchFilterPositions("sidebar.go", "tui/side")
+	if len(hits) != 4 || !hits[0] || !hits[1] || !hits[2] || !hits[3] {
+		t.Fatalf("expected path query 'tui/side' to highlight 'side' in sidebar.go, got %v", hits)
+	}
+}
+
+func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
+	t.Parallel()
+
+	files := []snapshot.FileChange{
+		{Path: "dir/model.go", Status: "M", Additions: 42, Deletions: 5},
+		{Path: "very_long_nested_component_name_exceeding_width.go", Status: "M", Additions: 99, Deletions: 11},
+	}
+
+	// Wide terminal: comment badge (2) renders on the right, file status M renders on the left of filename,
+	// unchanged files show aligned dot, and +N/-M diff stats are omitted (even on collapsed dirs).
+	mWide := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := mWide.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
+	mWide = next.(Model)
+	next, _ = mWide.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{
+			Scope:      snapshot.ScopeUncommitted,
+			Files:      files,
+			AllFiles:   []string{"dir/model.go", "dir/plain.go", "very_long_nested_component_name_exceeding_width.go"},
+			TotalFiles: len(files),
+		},
+		comments: []comments.Comment{
+			{ID: "c1", Path: "dir/model.go", Status: comments.StatusOpen, StartLine: 1, Body: "one"},
+			{ID: "c2", Path: "dir/model.go", Status: comments.StatusOpen, StartLine: 2, Body: "two"},
+		},
+	})
+	mWide = next.(Model)
+	mWide.dirExpanded["dir"] = false
+	mWide.rebuildTree()
+	widePlain := ansi.Strip(mWide.renderSidebar(mWide.contentHeight()))
+	if !strings.Contains(widePlain, "•") {
+		t.Fatalf("expected collapsed changed dir to show status dot, got:\n%s", widePlain)
+	}
+	if strings.Contains(widePlain, "+42") || strings.Contains(widePlain, "-5") {
+		t.Fatalf("expected wide sidebar to omit +42/-5 diff stats, got:\n%s", widePlain)
+	}
+
+	mWide.dirExpanded["dir"] = true
+	mWide.rebuildTree()
+	expandedPlain := ansi.Strip(mWide.renderSidebar(mWide.contentHeight()))
+	if !strings.Contains(expandedPlain, "M model.go") || !strings.Contains(expandedPlain, "· plain.go") || !strings.Contains(expandedPlain, "(2)") {
+		t.Fatalf("expected wide sidebar to show left status 'M model.go', aligned '· plain.go', and right '(2)', got:\n%s", expandedPlain)
+	}
+	if strings.Contains(expandedPlain, "(2) M") {
+		t.Fatalf("expected status badge moved to left of filename rather than right of comment badge, got:\n%s", expandedPlain)
+	}
+	if strings.Contains(expandedPlain, "+42") || strings.Contains(expandedPlain, "-5") ||
+		strings.Contains(expandedPlain, "+99") || strings.Contains(expandedPlain, "-11") {
+		t.Fatalf("expected wide sidebar to omit +N/-M diff stats, got:\n%s", expandedPlain)
+	}
+
+	// Reviewed file shows ✓ immediately to the left of the filename.
+	mWide.reviewedFiles["dir/model.go"] = fileChangeDigest(files[0])
+	reviewedPlain := ansi.Strip(mWide.renderSidebar(mWide.contentHeight()))
+	if !strings.Contains(reviewedPlain, "✓ model.go") {
+		t.Fatalf("expected reviewed file to show '✓ model.go' on the left, got:\n%s", reviewedPlain)
+	}
+
+	// Narrow terminal (sidebarWidth=22, innerW=20): long filename keeps left status M and right comment badge (1) without diffstat.
+	mNarrow := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ = mNarrow.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	mNarrow = next.(Model)
+	next, _ = mNarrow.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{Scope: snapshot.ScopeUncommitted, Files: files, TotalFiles: len(files)},
+		comments: []comments.Comment{
+			{ID: "c1", Path: "very_long_nested_component_name_exceeding_width.go", Status: comments.StatusOpen, StartLine: 1, Body: "one"},
+		},
+	})
+	mNarrow = next.(Model)
+	narrowPlain := ansi.Strip(mNarrow.renderSidebar(mNarrow.contentHeight()))
+	if !strings.Contains(narrowPlain, "(1)") || !strings.Contains(narrowPlain, "M very_long") {
+		t.Fatalf("expected narrow sidebar to preserve left 'M ' status and right comment badge (1), got:\n%s", narrowPlain)
+	}
+	if strings.Contains(narrowPlain, "+99") || strings.Contains(narrowPlain, "-11") {
+		t.Fatalf("expected narrow sidebar to omit +99/-11 diff stats, got:\n%s", narrowPlain)
+	}
+}
+
+func TestSidebarCursorVsActiveFileAndIconModes(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	if m.iconMode != "unicode" {
+		t.Fatalf("expected default iconMode unicode, got %q", m.iconMode)
+	}
+	if got := NormalizeIconMode("NERD"); got != "nerd" {
+		t.Fatalf("expected NormalizeIconMode(NERD)=nerd, got %q", got)
+	}
+	if got := NormalizeIconMode("plain"); got != "none" {
+		t.Fatalf("expected NormalizeIconMode(plain)=none, got %q", got)
+	}
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+	m = next.(Model)
+	next, _ = m.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{
+			Scope:      snapshot.ScopeUncommitted,
+			TotalFiles: 2,
+			Files: []snapshot.FileChange{
+				{Path: "alpha.go", Status: "M", Additions: 1},
+				{Path: "beta.go", Status: "A", Additions: 2},
+			},
+		},
+	})
+	m = next.(Model)
+
+	// Select alpha.go as active open file, move sidebar cursor to beta.go.
+	m.activePane = focusFiles
+	m.selectedPath = "alpha.go"
+	for i, r := range m.treeRows {
+		if r.path == "beta.go" {
+			m.treeCursor = i
+			break
+		}
+	}
+
+	rendered := m.renderSidebar(m.contentHeight())
+	plain := ansi.Strip(rendered)
+	if !strings.Contains(plain, "▎") || !strings.Contains(plain, "▏") {
+		t.Fatalf("expected distinct cursor (▎) and active-file (▏) indicators, got:\n%s", plain)
+	}
+	if strings.Contains(plain, "Changes · 2") == false || !strings.Contains(plain, " all ") {
+		t.Fatalf("expected embedded border title and mode badge, got:\n%s", plain)
+	}
+	for _, r := range plain {
+		if r >= 0xE000 && r <= 0xF8FF {
+			t.Fatalf("expected default unicode iconMode to emit zero Nerd Font PUA runes, found %U in:\n%s", r, plain)
+		}
+	}
+
+	// Cycle iconMode through palette: unicode -> nerd -> none -> unicode.
+	next, _ = m.executePaletteAction("cycle-icons")
+	m = next.(Model)
+	if m.iconMode != "nerd" {
+		t.Fatalf("expected iconMode nerd after cycle, got %q", m.iconMode)
+	}
+	nerdPlain := ansi.Strip(m.renderSidebar(m.contentHeight()))
+	hasPUA := false
+	for _, r := range nerdPlain {
+		if r >= 0xE000 && r <= 0xF8FF {
+			hasPUA = true
+			break
+		}
+	}
+	if !hasPUA {
+		t.Fatalf("expected nerd iconMode to emit PUA devicon glyph, got:\n%s", nerdPlain)
+	}
+
+	next, _ = m.executePaletteAction("cycle-icons")
+	m = next.(Model)
+	if m.iconMode != "none" {
+		t.Fatalf("expected iconMode none after second cycle, got %q", m.iconMode)
+	}
+	nonePlain := ansi.Strip(m.renderSidebar(m.contentHeight()))
+	if strings.Contains(nonePlain, "•") {
+		t.Fatalf("expected none iconMode to omit changed dot icons when no dir dot present, got:\n%s", nonePlain)
+	}
+}
+
+func TestSidebarScrollbarAndTurnsScopeTitle(t *testing.T) {
+	t.Parallel()
+
+	files := make([]snapshot.FileChange, 0, 30)
+	for i := 0; i < 30; i++ {
+		files = append(files, snapshot.FileChange{
+			Path:      fmt.Sprintf("dir/file_%02d.go", i),
+			Status:    "M",
+			Additions: i + 1,
+		})
+	}
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m = next.(Model)
+	next, _ = m.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{Scope: snapshot.ScopeUncommitted, Files: files, TotalFiles: len(files)},
+		turns:   []snapshot.TurnRecord{{Index: 1, Agent: "agy", StartedAt: time.Now()}},
+	})
+	m = next.(Model)
+
+	m.fileScroll = 0
+	topOut := ansi.Strip(m.renderSidebar(m.contentHeight()))
+	if !strings.Contains(topOut, "┃") {
+		t.Fatalf("expected scrollbar thumb '┃' when tree overflows height, got:\n%s", topOut)
+	}
+
+	m.fileScroll = 12
+	scrolledOut := ansi.Strip(m.renderSidebar(m.contentHeight()))
+	if topOut == scrolledOut {
+		t.Fatalf("expected scrollbar thumb and visible rows to shift when fileScroll advances")
+	}
+}
+
+func TestSidebarWidthRatioAndToggleShortcuts(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	for _, w := range []int{100, 120, 140, 160, 200} {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: 30})
+		m = next.(Model)
+		sw := m.sidebarWidth()
+		dw := m.diffWidth()
+		if sw < 22 || sw > 34 {
+			t.Fatalf("width=%d: expected sidebarWidth in [22, 34], got %d", w, sw)
+		}
+		if dw*100/w < 78 {
+			t.Fatalf("width=%d: expected code diff area >= 78%% (diffWidth=%d, sidebarWidth=%d)", w, dw, sw)
+		}
+	}
+
+	// Hide sidebar with 'b'.
+	m.activePane = focusFiles
+	next, _ := m.Update(tea.KeyPressMsg{Text: "b"})
+	m = next.(Model)
+	if m.sidebarVisible() || m.sidebarWidth() != 0 || m.diffWidth() != 200 || m.activePane != focusDiff {
+		t.Fatalf("expected 'b' to hide sidebar and focus diff, got visible=%v sw=%d dw=%d pane=%v", m.sidebarVisible(), m.sidebarWidth(), m.diffWidth(), m.activePane)
+	}
+	if !strings.Contains(m.statusMsg, "Sidebar hidden") || !strings.Contains(m.statusMsg, "Ctrl+B") {
+		t.Fatalf("expected status message showing restore hint, got %q", m.statusMsg)
+	}
+
+	// Restore sidebar with Ctrl+B.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if !m.sidebarVisible() || m.sidebarWidth() == 0 {
+		t.Fatalf("expected Ctrl+B to restore sidebar, got visible=%v sw=%d", m.sidebarVisible(), m.sidebarWidth())
+	}
+}

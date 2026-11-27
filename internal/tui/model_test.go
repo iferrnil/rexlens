@@ -744,7 +744,14 @@ func TestToggleFileReviewedAutoAdvancesAndInvalidatesOnEdit(t *testing.T) {
 		t.Fatalf("expected auto-advance to b.go, got %q", m.selectedPath)
 	}
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "✓ 1/2") || !strings.Contains(view, "✓ a.go") {
+	hasReviewedRow := false
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "a.go") && strings.Contains(line, "✓") {
+			hasReviewedRow = true
+			break
+		}
+	}
+	if !strings.Contains(view, "✓ 1/2") || !hasReviewedRow {
 		t.Fatalf("expected header badge and sidebar checkmark for a.go, got:\n%s", view)
 	}
 
@@ -962,15 +969,6 @@ func TestReviewSingleFileModeInMemoryZeroDiskIntrusion(t *testing.T) {
 		t.Fatalf("expected review header in view, got:\n%s", view)
 	}
 
-	// Open Outline ('o') and verify Markdown headings extracted.
-	next, _ = m.Update(tea.KeyPressMsg{Text: "o"})
-	m = next.(Model)
-	if !m.outlineMode || len(m.outlineSymbols) != 2 || m.outlineSymbols[1].Name != "Phase 1" {
-		t.Fatalf("expected 2 markdown headings in outline, got mode=%v syms=%+v", m.outlineMode, m.outlineSymbols)
-	}
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	m = next.(Model)
-
 	// Add an in-memory comment on line 1 and ensure .git is NEVER created on disk.
 	m.cursorRow = 0
 	next, _ = m.Update(tea.KeyPressMsg{Text: "c"})
@@ -1000,8 +998,8 @@ func TestReviewSingleFileModeInMemoryZeroDiskIntrusion(t *testing.T) {
 	}
 	m.statusMsg = ""
 	reviewFooter := ansi.Strip(m.renderFooter())
-	if !strings.Contains(reviewFooter, "o headings") {
-		t.Fatalf("expected dedicated review footer with 'o headings', got %q", reviewFooter)
+	if !strings.Contains(reviewFooter, "j/k move") || !strings.Contains(reviewFooter, "/ find") {
+		t.Fatalf("expected dedicated review footer with navigation/find hints, got %q", reviewFooter)
 	}
 }
 
@@ -1294,20 +1292,7 @@ func TestMouseDragSelectHeaderTabClickAndOverlayWheel(t *testing.T) {
 		t.Fatalf("expected clicking 3:Branch tab at X=38,Y=0 to switch to ScopeBranch, got scope=%s cmd=%v", m.scope, cmd)
 	}
 
-	// Mouse wheel scrolls outline overlay and grep overlay cursors.
-	m.outlineMode = true
-	m.outlineSymbols = []SymbolItem{
-		{Kind: "func", Name: "A", Line: 1},
-		{Kind: "func", Name: "B", Line: 5},
-		{Kind: "func", Name: "C", Line: 9},
-	}
-	next, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
-	m = next.(Model)
-	if m.outlineCursor != 1 {
-		t.Fatalf("expected mouse wheel down to advance outlineCursor to 1, got %d", m.outlineCursor)
-	}
-	m.outlineMode = false
-
+	// Mouse wheel scrolls grep overlay cursor.
 	m.grepMode = true
 	m.grepInputFocused = true
 	m.grepHits = []SearchHit{
@@ -1582,7 +1567,7 @@ func TestCommentsMultiSelectSingleSendAndSmartSend(t *testing.T) {
 	if dupCmd != nil || m.statusMsg != "Already sending to source pane..." {
 		t.Fatalf("expected in-flight send to block duplicate 's', status=%q cmd=%v", m.statusMsg, dupCmd)
 	}
-	next, _ = m.Update(actionDoneMsg{status: "ok"})
+	next, _ = m.Update(actionDoneMsg{status: "ok", fromSend: true})
 	m = next.(Model)
 	if m.sending {
 		t.Fatalf("expected actionDoneMsg to clear sending flag")
@@ -1602,7 +1587,7 @@ func TestCommentsMultiSelectSingleSendAndSmartSend(t *testing.T) {
 	if cmd == nil || m.statusMsg != "Sending 1 open comment(s) to source pane..." {
 		t.Fatalf("expected 's' with empty selection to send remaining open comment, status=%q cmd=%v", m.statusMsg, cmd)
 	}
-	next, _ = m.Update(actionDoneMsg{status: "ok"})
+	next, _ = m.Update(actionDoneMsg{status: "ok", fromSend: true})
 	m = next.(Model)
 
 	// 'S' (Shift+s) sends only the highlighted single item (including [sent] c3).
@@ -1664,89 +1649,6 @@ func TestUnifiedDiffSingleNewLineGutterAndBlankDeletedNumbers(t *testing.T) {
 	}
 	if !strings.HasPrefix(addRow, "   43 + newAdded()") {
 		t.Fatalf("expected added row to show single new line 43, got %q", addRow)
-	}
-}
-
-func TestOutlineResponsiveLiveCodePreviewAndClickGuard(t *testing.T) {
-	t.Parallel()
-
-	repo := t.TempDir()
-	src := strings.Join([]string{
-		"package demo",
-		"",
-		"// FirstDoc explains FirstType.",
-		"type FirstType struct {",
-		"	ID string",
-		"}",
-		"",
-		"// SecondDoc explains SecondFn.",
-		"func SecondFn() int {",
-		"	return 42",
-		"}",
-	}, "\n")
-	if err := os.WriteFile(filepath.Join(repo, "demo.go"), []byte(src), 0o644); err != nil {
-		t.Fatalf("write demo.go: %v", err)
-	}
-
-	m := newModel(Options{RepoDir: repo, Scope: snapshot.ScopeUncommitted})
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
-	m = next.(Model)
-	next, _ = m.Update(diffLoadedMsg{
-		summary: snapshot.DiffSummary{
-			Scope:    snapshot.ScopeUncommitted,
-			AllFiles: []string{"demo.go"},
-		},
-	})
-	m = next.(Model)
-
-	// Open Outline ('o'): populates outlineLines and shows side-by-side preview for FirstType.
-	next, _ = m.Update(tea.KeyPressMsg{Text: "o"})
-	m = next.(Model)
-	if !m.outlineMode || len(m.outlineSymbols) != 2 || len(m.outlineLines) == 0 {
-		t.Fatalf("expected outline opened with symbols and cached lines, mode=%v syms=%d lines=%d", m.outlineMode, len(m.outlineSymbols), len(m.outlineLines))
-	}
-
-	wideView := ansi.Strip(m.View().Content)
-	if !strings.Contains(wideView, "│") ||
-		!strings.Contains(wideView, "// FirstDoc explains FirstType.") ||
-		!strings.Contains(wideView, "▸    4 type FirstType struct {") ||
-		!strings.Contains(wideView, "ID string") {
-		t.Fatalf("expected wide side-by-side outline preview with doc comment & definition highlight, got:\n%s", wideView)
-	}
-
-	// Clicking inside right preview pane must not move cursor or close outline.
-	next, _ = m.Update(tea.MouseClickMsg{X: 70, Y: 7, Button: tea.MouseLeft})
-	m = next.(Model)
-	if !m.outlineMode || m.outlineCursor != 0 {
-		t.Fatalf("expected right preview click ignored, mode=%v cursor=%d", m.outlineMode, m.outlineCursor)
-	}
-
-	// Move cursor down to SecondFn updates preview immediately.
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
-	m = next.(Model)
-	if m.outlineCursor != 1 {
-		t.Fatalf("expected outlineCursor=1, got %d", m.outlineCursor)
-	}
-	secondView := ansi.Strip(m.View().Content)
-	if !strings.Contains(secondView, "// SecondDoc explains SecondFn.") ||
-		!strings.Contains(secondView, "▸    9 func SecondFn() int {") ||
-		!strings.Contains(secondView, "return 42") {
-		t.Fatalf("expected updated preview for SecondFn, got:\n%s", secondView)
-	}
-
-	// Narrow terminal switches to stacked bottom preview layout without vertical divider.
-	next, _ = m.Update(tea.WindowSizeMsg{Width: 68, Height: 24})
-	m = next.(Model)
-	narrowView := ansi.Strip(m.View().Content)
-	if !strings.Contains(narrowView, "────") || !strings.Contains(narrowView, "return 42") {
-		t.Fatalf("expected stacked horizontal divider and preview in narrow mode, got:\n%s", narrowView)
-	}
-
-	// Esc closes Outline and frees outlineLines.
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	m = next.(Model)
-	if m.outlineMode || m.outlineLines != nil {
-		t.Fatalf("expected outline closed and outlineLines cleared, mode=%v lines=%v", m.outlineMode, m.outlineLines)
 	}
 }
 
@@ -2439,5 +2341,270 @@ func TestQuickOpenCtrlPEnterOpensFirstMatchedFile(t *testing.T) {
 	}
 	if len(m.treeRows) != fullCount {
 		t.Fatalf("expected tree restored to %d rows, got %d", fullCount, len(m.treeRows))
+	}
+}
+
+func TestFocusFilesNavigationAndPaneTransitions(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	m = next.(Model)
+
+	files := []snapshot.FileChange{
+		{
+			Path:   "dir/a.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,1 +1,1 @@",
+				NewStart: 1,
+				NewCount: 1,
+				Lines:    []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "a := 1"}},
+			}},
+		},
+		{
+			Path:   "dir/b.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{
+				{
+					Header:   "@@ -1,1 +1,1 @@",
+					NewStart: 1,
+					NewCount: 1,
+					Lines:    []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "b1 := 1"}},
+				},
+				{
+					Header:   "@@ -10,1 +10,1 @@",
+					NewStart: 10,
+					NewCount: 1,
+					Lines:    []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 10, Text: "b2 := 2"}},
+				},
+			},
+		},
+	}
+	next, _ = m.Update(diffLoadedMsg{summary: snapshot.DiffSummary{Scope: snapshot.ScopeUncommitted, TotalFiles: len(files), Files: files}})
+	m = next.(Model)
+
+	// Switch focus to sidebar on second file row (index 2: dir, dir/a.go, dir/b.go).
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	m.treeCursor = 2
+	if m.activePane != focusFiles || m.treeRows[2].path != "dir/b.go" {
+		t.Fatalf("unexpected setup: pane=%v row=%+v", m.activePane, m.treeRows[2])
+	}
+
+	// 'h' on child file jumps up to parent directory row; 'h' again collapses dir.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "h"})
+	m = next.(Model)
+	if m.treeCursor != 0 || !m.treeRows[0].isDir || !m.treeRows[0].expanded {
+		t.Fatalf("expected 'h' on file to jump to parent dir, cursor=%d row=%+v", m.treeCursor, m.treeRows[m.treeCursor])
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "h"})
+	m = next.(Model)
+	if m.treeRows[0].expanded {
+		t.Fatalf("expected second 'h' on dir to collapse it")
+	}
+
+	// 'l' expands collapsed dir; 'l' on expanded dir moves to first child; 'l' on file opens it and focuses diff.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "l"})
+	m = next.(Model)
+	if !m.treeRows[0].expanded {
+		t.Fatalf("expected 'l' on collapsed dir to expand it")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "l"})
+	m = next.(Model)
+	if m.treeCursor != 1 || m.treeRows[1].isDir {
+		t.Fatalf("expected 'l' on expanded dir to enter first child, cursor=%d", m.treeCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "l"})
+	m = next.(Model)
+	if m.activePane != focusDiff || m.selectedPath != "dir/a.go" {
+		t.Fatalf("expected 'l' on file to open dir/a.go in focusDiff, path=%q pane=%v", m.selectedPath, m.activePane)
+	}
+
+	// Esc in focusFiles returns focus to focusDiff.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if m.activePane != focusFiles {
+		t.Fatalf("expected focusFiles after Tab")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if m.activePane != focusDiff {
+		t.Fatalf("expected Esc in focusFiles to return to focusDiff, got %v", m.activePane)
+	}
+
+	// '}' / '{' while in focusFiles switches focus back to focusDiff.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	m.treeCursor = 2
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Text: "}"})
+	m = next.(Model)
+	if m.activePane != focusDiff {
+		t.Fatalf("expected '}' from focusFiles to switch focus to focusDiff")
+	}
+
+	// Diff-only keys in focusFiles explain why they didn't run instead of silent no-op.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	for _, k := range []string{"c", "v", "x", "y"} {
+		m.statusMsg = ""
+		next, cmd := m.Update(tea.KeyPressMsg{Text: k})
+		m = next.(Model)
+		if cmd != nil || m.commentMode || m.visualMode || !strings.Contains(m.statusMsg, "Switch to diff pane") {
+			t.Fatalf("expected %q in focusFiles to show focus hint without acting, cmd=%v status=%q", k, cmd, m.statusMsg)
+		}
+	}
+
+	// 'Y' in focusFiles copies tree row path rather than failing; 'e' on directory warns instead of touching diff.
+	m.treeCursor = 0
+	next, copyCmd := m.Update(tea.KeyPressMsg{Text: "Y"})
+	m = next.(Model)
+	if copyCmd == nil {
+		t.Fatalf("expected 'Y' on dir in focusFiles to invoke copy command")
+	}
+	next, editCmd := m.Update(tea.KeyPressMsg{Text: "e"})
+	m = next.(Model)
+	if editCmd != nil || !strings.Contains(m.statusMsg, "Select a file") {
+		t.Fatalf("expected 'e' on dir in focusFiles to prompt selecting a file, cmd=%v status=%q", editCmd, m.statusMsg)
+	}
+
+	// Footer when focused in sidebar reflects tree actions once transient statusMsg is cleared.
+	m.statusMsg = ""
+	if footer := m.renderFooter(); !strings.Contains(footer, "fold/open") || !strings.Contains(footer, "filter") {
+		t.Fatalf("expected sidebar-focused footer hints, got %q", footer)
+	}
+}
+
+func TestQuickOpenEscRestoresPaneAndSidebar(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: ".", Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 25})
+	m = next.(Model)
+	next, _ = m.Update(diffLoadedMsg{summary: snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files:      []snapshot.FileChange{{Path: "alpha.go", Status: "M", Kind: snapshot.KindFile}},
+	}})
+	m = next.(Model)
+
+	// Hide sidebar so we start in focusDiff with sidebar hidden.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "b"})
+	m = next.(Model)
+	if m.showSidebar || m.activePane != focusDiff {
+		t.Fatalf("expected sidebar hidden and focusDiff, show=%v pane=%v", m.showSidebar, m.activePane)
+	}
+
+	// Ctrl+P opens sidebar in filterMode, then Esc restores previous pane & hidden sidebar.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if !m.filterMode || !m.showSidebar || m.activePane != focusFiles {
+		t.Fatalf("expected Ctrl+P to show sidebar in filterMode, filter=%v show=%v pane=%v", m.filterMode, m.showSidebar, m.activePane)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if m.filterMode || m.showSidebar || m.activePane != focusDiff {
+		t.Fatalf("expected Esc to restore focusDiff & hidden sidebar, filter=%v show=%v pane=%v", m.filterMode, m.showSidebar, m.activePane)
+	}
+}
+
+func TestOverlayNavigationConsistency(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	m = next.(Model)
+
+	manyLines := make([]snapshot.DiffLine, 0, 30)
+	for i := 1; i <= 30; i++ {
+		text := fmt.Sprintf("line %02d", i)
+		if i == 25 {
+			text = "needle_target_row"
+		}
+		manyLines = append(manyLines, snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: i, Text: text})
+	}
+	next, _ = m.Update(diffLoadedMsg{summary: snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "main.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks:  []snapshot.Hunk{{Header: "@@ -1,0 +1,30 @@", NewStart: 1, NewCount: 30, Lines: manyLines}},
+		}},
+	}})
+	m = next.(Model)
+
+	// 1. In-file search centers target with context lines above.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "/"})
+	m = next.(Model)
+	for _, ch := range "needle_target_row" {
+		next, _ = m.Update(tea.KeyPressMsg{Text: string(ch)})
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.cursorRow == 0 || m.diffScroll >= m.cursorRow {
+		t.Fatalf("expected search jump with context above, cursorRow=%d diffScroll=%d", m.cursorRow, m.diffScroll)
+	}
+
+	// 2. Repo Search: down from focused input focuses list when hits exist; End/Home/q work cleanly.
+	m.grepMode = true
+	m.grepInputFocused = true
+	m.grepHits = []SearchHit{
+		{Path: "main.go", Line: 1, Text: "a"},
+		{Path: "main.go", Line: 2, Text: "b"},
+		{Path: "main.go", Line: 3, Text: "c"},
+	}
+	m.grepCursor = 0
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(Model)
+	if m.grepInputFocused {
+		t.Fatalf("expected Down in grep input with hits to focus result list")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "G"})
+	m = next.(Model)
+	if m.grepCursor != 2 {
+		t.Fatalf("expected 'G' in grep list to jump to last hit, got %d", m.grepCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "g"})
+	m = next.(Model)
+	if m.grepCursor != 0 {
+		t.Fatalf("expected 'g' in grep list to jump to first hit, got %d", m.grepCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "q"})
+	m = next.(Model)
+	if m.grepMode {
+		t.Fatalf("expected 'q' in grep result list to close overlay")
+	}
+
+	// 3. Comments Panel supports PgDn/End/Home/Ctrl+N navigation.
+	m.comments = []comments.Comment{
+		{ID: "c1", Path: "main.go", StartLine: 1, Body: "one", Status: comments.StatusOpen},
+		{ID: "c2", Path: "main.go", StartLine: 2, Body: "two", Status: comments.StatusOpen},
+		{ID: "c3", Path: "main.go", StartLine: 3, Body: "three", Status: comments.StatusOpen},
+	}
+	m.commentsListMode = true
+	m.commentsCursor = 0
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if m.commentsCursor != 1 {
+		t.Fatalf("expected Ctrl+N in comments panel to advance cursor to 1, got %d", m.commentsCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "G"})
+	m = next.(Model)
+	if m.commentsCursor != 2 {
+		t.Fatalf("expected 'G' in comments panel to jump to end, got %d", m.commentsCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "g"})
+	m = next.(Model)
+	if m.commentsCursor != 0 {
+		t.Fatalf("expected 'g' in comments panel to jump to top, got %d", m.commentsCursor)
 	}
 }

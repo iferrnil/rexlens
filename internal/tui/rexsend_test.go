@@ -1,193 +1,286 @@
 package tui
 
 import (
-	"context"
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/lang/rexeditor/internal/snapshot"
 )
 
-func TestFormatBracketedPasteWrapsAndSanitizes(t *testing.T) {
+func TestParseRexTerminalModesAndProgramStatus(t *testing.T) {
 	t.Parallel()
 
-	raw := "1. `a.go:10`: fix nil check\n   ```\n   x := y\n   ```"
-	got := formatBracketedPaste(raw)
-	if !strings.HasPrefix(got, bracketedPasteStart) || !strings.HasSuffix(got, bracketedPasteEnd) {
-		t.Fatalf("expected bracketed paste markers around payload, got %q", got)
+	on, known := parseRexTerminalModes([]byte(`{"screen":"primary","modes":[{"ansi":true,"number":2004,"name":"other","set":false},{"number":2004,"name":"bracketed_paste","set":true}]}`))
+	if !on || !known {
+		t.Fatalf("expected DEC mode 2004 on=true, known=true, got on=%v known=%v", on, known)
 	}
-	if !strings.Contains(got, "1. `a.go:10`: fix nil check") {
-		t.Fatalf("expected original content preserved")
+	off, known := parseRexTerminalModes([]byte(`{"screen":"primary","modes":[{"number":2004,"name":"bracketed_paste","set":false}]}`))
+	if off || !known {
+		t.Fatalf("expected bracketed_paste off=false, known=true, got off=%v known=%v", off, known)
+	}
+	defOn, defKnown := parseRexTerminalModes([]byte(`not-json`))
+	if !defOn || defKnown {
+		t.Fatalf("expected malformed modes fallback (true, false), got (%v, %v)", defOn, defKnown)
 	}
 
-	// Embedded end marker must be stripped so it cannot break out early.
-	injected := "before" + bracketedPasteEnd + "after"
-	sanitized := formatBracketedPaste(injected)
-	if strings.Count(sanitized, bracketedPasteEnd) != 1 {
-		t.Fatalf("expected exactly one end marker, got %q", sanitized)
+	state, app, ok := parseRexProgramStatus([]byte(`{"records":[{"state":"idle","app":"zsh"},{"id":"sub","state":"working","app":"node","effective_app":"claude-code"}]}`))
+	if !ok || state != "working" || app != "claude-code" {
+		t.Fatalf("expected working / claude-code, got state=%q app=%q ok=%v", state, app, ok)
+	}
+	if st, _, okEmpty := parseRexProgramStatus([]byte(`{"records":[]}`)); okEmpty || st != "" {
+		t.Fatalf("expected empty records to return ok=false, got state=%q ok=%v", st, okEmpty)
 	}
 }
 
-func TestFindSelfFloatLayerIDAndDynamicSourcePane(t *testing.T) {
-	t.Parallel()
-
-	sample := []byte(`{"windows":[{"layers":[{"layer_id":"L-tiled","kind":"tiled","blocks":[{"block_id":"B1"}]},{"layer_id":"L-float","kind":"floating","blocks":[{"block_id":"B2"}]}]}]}`)
-	if got := findSelfFloatLayerID(sample, "B2"); got != "L-float" {
-		t.Fatalf("expected L-float, got %q", got)
+func TestSendToRexPaneAdaptiveBracketedPaste(t *testing.T) {
+	binDir := t.TempDir()
+	capturePath := filepath.Join(binDir, "captured.bin")
+	rexScript := "#!/bin/sh\ncat > \"" + capturePath + "\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if got := findSelfFloatLayerID(sample, "B1"); got != "" {
-		t.Fatalf("tiled block must not return a float layer ID, got %q", got)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if err := sendToRexPaneWithMode(t.Context(), "sess-1", "blk-1", "hello\nworld", true); err != nil {
+		t.Fatalf("send buffered paste: %v", err)
 	}
-
-	dir := t.TempDir()
-	stateDir := filepath.Join(dir, ".git", "rexeditor")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatalf("mkdir stateDir: %v", err)
+	got, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stateDir, "source-pane.json"), []byte(`{"session_id":"S-new","block_id":"B-new"}`), 0o644); err != nil {
-		t.Fatalf("write source-pane.json: %v", err)
-	}
-
-	s, b := loadSourcePane(context.Background(), dir, "S-old", "B-old")
-	if s != "S-new" || b != "B-new" {
-		t.Fatalf("expected dynamic source pane (S-new, B-new), got (%q, %q)", s, b)
-	}
-}
-
-func TestEditTextCursorRuneSafe(t *testing.T) {
-	t.Parallel()
-
-	text := "你好世界"
-	cursor := runeLen(text)
-
-	// Move left 2 runes (between 好 and 世) and insert "Go".
-	editTextCursor(&text, &cursor, tea.KeyPressMsg{Code: tea.KeyLeft})
-	editTextCursor(&text, &cursor, tea.KeyPressMsg{Code: tea.KeyLeft})
-	editTextCursor(&text, &cursor, tea.KeyPressMsg{Text: "Go"})
-	if text != "你好Go世界" || cursor != 4 {
-		t.Fatalf("after insert: text=%q cursor=%d", text, cursor)
+	if !bytes.HasPrefix(got, []byte(bracketedPasteStart)) || !bytes.HasSuffix(got, []byte(bracketedPasteEnd)) {
+		t.Fatalf("expected bracketed paste framing, got %q", string(got))
 	}
 
-	// Ctrl+U clears everything before cursor.
-	editTextCursor(&text, &cursor, tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
-	if text != "世界" || cursor != 0 {
-		t.Fatalf("after ctrl+u: text=%q cursor=%d", text, cursor)
+	if err := sendToRexPaneWithMode(t.Context(), "sess-1", "blk-1", "hello\nworld", false); err != nil {
+		t.Fatalf("send plain paste: %v", err)
 	}
-
-	// End + Backspace deletes last rune.
-	editTextCursor(&text, &cursor, tea.KeyPressMsg{Code: tea.KeyEnd})
-	editTextCursor(&text, &cursor, tea.KeyPressMsg{Code: tea.KeyBackspace})
-	if text != "世" || cursor != 1 {
-		t.Fatalf("after end+backspace: text=%q cursor=%d", text, cursor)
+	gotPlain, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(gotPlain, []byte("\x1b[200~")) || string(gotPlain) != "hello\nworld" {
+		t.Fatalf("expected plain sanitized payload without ESC[200~, got %q", string(gotPlain))
 	}
 }
 
-func TestResolveTmuxTargetPaneAndValidation(t *testing.T) {
-	if got := resolveTmuxTargetPane(context.Background(), "%42"); got != "%42" {
-		t.Fatalf("expected explicit pane %%42, got %q", got)
+func TestDeliverTextToSourcePaneBusyAndPlainMode(t *testing.T) {
+	binDir := t.TempDir()
+	capturePath := filepath.Join(binDir, "sent.txt")
+	rexScript := fmt.Sprintf(`#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  api)
+    printf '{"windows":[{"layers":[{"kind":"tiled","blocks":[{"block_id":"blk-agent"}]}]}]}\n'
+    ;;
+  block)
+    method="$6"
+    case "$method" in
+      process)
+        printf '{"foreground":{"name":"claude"}}\n'
+        ;;
+      modes)
+        printf '{"screen":"primary","modes":[{"number":2004,"name":"bracketed_paste","set":false}]}\n'
+        ;;
+      program_status)
+        printf '{"records":[{"state":"working","app":"claude-code"}]}\n'
+        ;;
+    esac
+    ;;
+  send)
+    cat > %q
+    ;;
+esac
+`, capturePath)
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	t.Setenv("TMUX", "")
-	if got := resolveTmuxTargetPane(context.Background(), ""); got != "" {
-		t.Fatalf("expected empty tmux pane outside tmux, got %q", got)
+	msg := deliverTextToSourcePane(t.Context(), pasteDeliveryRequest{
+		repoDir:         t.TempDir(),
+		fallbackSession: "sess-1",
+		fallbackBlock:   "blk-agent",
+		text:            "fix this bug",
+		itemDesc:        "1 comment",
+	})
+	done, ok := msg.(actionDoneMsg)
+	if !ok || done.err != nil {
+		t.Fatalf("expected success actionDoneMsg, got %+v", msg)
 	}
-
-	if err := sendToTmuxPane(context.Background(), "", "hello"); err == nil {
-		t.Fatalf("expected error for empty tmux pane")
+	if !strings.Contains(done.status, "busy claude-code pane (working)") {
+		t.Fatalf("expected working agent notice in status, got %q", done.status)
 	}
-	if err := sendToTmuxPane(context.Background(), "%1", "   "); err == nil {
-		t.Fatalf("expected error for blank tmux payload")
+	sent, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(sent) != "fix this bug" {
+		t.Fatalf("expected plain text when bracketed_paste mode is false, got %q", string(sent))
 	}
 }
 
-func TestFindPeerBlockIDAndIdleShellDetection(t *testing.T) {
+func TestResolveRexBinFallsBackToRexBinDir(t *testing.T) {
+	binDir := t.TempDir()
+	fakeRex := filepath.Join(binDir, "rex")
+	if err := os.WriteFile(fakeRex, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("REX_BIN_DIR", binDir)
+
+	got, err := resolveRexBin()
+	if err != nil {
+		t.Fatalf("expected resolveRexBin fallback via REX_BIN_DIR, got err=%v", err)
+	}
+	if got != fakeRex {
+		t.Fatalf("expected %q, got %q", fakeRex, got)
+	}
+}
+
+func TestFindPeerBlockIDPrefersWindowFocusedTiledBlock(t *testing.T) {
 	t.Parallel()
 
-	viewJSON := []byte(`{
-		"active_window_id": "win-1",
-		"windows": [
-			{
-				"window_id": "win-1",
-				"layers": [
-					{
-						"layer_id": "float-1",
-						"kind": "floating",
-						"blocks": [{"block_id": "blk-self"}]
-					},
-					{
-						"layer_id": "tiled-1",
-						"kind": "tiled",
-						"focused_block_id": "blk-agent",
-						"blocks": [{"block_id": "blk-other"}, {"block_id": "blk-agent"}]
-					}
+	view := `{
+		"active_window_id": "w1",
+		"windows": [{
+			"window_id": "w1",
+			"focused_block_id": "blk-agent",
+			"layers": [{
+				"kind": "tiled",
+				"blocks": [
+					{"block_id": "blk-other"},
+					{"block_id": "blk-agent"},
+					{"block_id": "blk-self"}
 				]
+			}]
+		}]
+	}`
+	if got := findPeerBlockID([]byte(view), "blk-self"); got != "blk-agent" {
+		t.Fatalf("expected window.focused_block_id blk-agent, got %q", got)
+	}
+}
+
+func TestViewProgramStatusNativeBubbleTea(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = next.(Model)
+
+	if v := m.View(); v.ProgramStatus != nil {
+		t.Fatalf("expected nil ProgramStatus while idle, got %+v", v.ProgramStatus)
+	}
+
+	m.sending = true
+	v := m.View()
+	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateWorking || v.ProgramStatus.App != "rexeditor" {
+		t.Fatalf("expected native working ProgramStatus while sending, got %+v", v.ProgramStatus)
+	}
+}
+
+func TestViewNativeCursorAcrossInputModes(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = next.(Model)
+	next, _ = m.Update(diffLoadedMsg{summary: snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files:      []snapshot.FileChange{{Path: "main.go", Status: "M", Kind: snapshot.KindFile}},
+	}})
+	m = next.(Model)
+
+	if v := m.View(); v.Cursor != nil {
+		t.Fatalf("expected nil cursor in normal mode, got %+v", v.Cursor)
+	}
+
+	// 1. Search mode with CJK input tracks display width (4 cols for "你好", after " Find > " = 8 cols).
+	m.searchMode = true
+	m.searchQuery = "你好abc"
+	m.searchCursor = 2
+	vSearch := m.View()
+	if vSearch.Cursor == nil || vSearch.Cursor.Shape != tea.CursorBar {
+		t.Fatalf("expected CursorBar in searchMode, got %+v", vSearch.Cursor)
+	}
+	if vSearch.Cursor.X != ansi.StringWidth(" Find > ")+4 || vSearch.Cursor.Y != 23 {
+		t.Fatalf("unexpected search cursor pos: got (%d,%d), want (%d,23)", vSearch.Cursor.X, vSearch.Cursor.Y, ansi.StringWidth(" Find > ")+4)
+	}
+
+	// Unfocused hides cursor.
+	m.focused = false
+	if vBlur := m.View(); vBlur.Cursor != nil {
+		t.Fatalf("expected nil cursor when unfocused, got %+v", vBlur.Cursor)
+	}
+	m.focused = true
+	m.searchMode = false
+
+	// 2. Command Palette (border 1,1 + header 2 -> Y=4; prompt " > " -> X=4+len).
+	m.paletteMode = true
+	m.paletteQuery = "sp"
+	m.paletteCursorPos = 2
+	vPal := m.View()
+	if vPal.Cursor == nil || vPal.Cursor.Shape != tea.CursorBar || vPal.Cursor.X != 6 || vPal.Cursor.Y != 4 {
+		t.Fatalf("unexpected palette cursor: %+v", vPal.Cursor)
+	}
+	m.paletteMode = false
+
+	// 3. Repo Search: cursor shows while input focused and hides when navigating results list.
+	m.grepMode = true
+	m.grepInputFocused = true
+	m.grepQuery = "fn"
+	m.grepCursorPos = 2
+	vGrepIn := m.View()
+	if vGrepIn.Cursor == nil || vGrepIn.Cursor.X != 1+ansi.StringWidth(" Query > ")+2 || vGrepIn.Cursor.Y != 4 {
+		t.Fatalf("unexpected grep input cursor: %+v", vGrepIn.Cursor)
+	}
+	m.grepInputFocused = false
+	if vGrepList := m.View(); vGrepList.Cursor != nil {
+		t.Fatalf("expected nil cursor when grep list focused, got %+v", vGrepList.Cursor)
+	}
+}
+
+func TestCopyAsyncCmdUsesNativeOSC52AndFallback(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("REX_BLOCK", "blk-1")
+
+	cmd := copyAsyncCmd("copied snippet", "Copied to clipboard")
+	if cmd == nil {
+		t.Fatalf("expected non-nil copyAsyncCmd")
+	}
+	msg := cmd()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok || len(batch) != 2 {
+		t.Fatalf("expected tea.BatchMsg with 2 commands (OSC 52 + local fallback), got %T", msg)
+	}
+
+	hasClipboardMsg := false
+	hasDoneSuccess := false
+	for _, sub := range batch {
+		if sub == nil {
+			continue
+		}
+		res := sub()
+		if _, isDone := res.(actionDoneMsg); isDone {
+			if d := res.(actionDoneMsg); d.status == "Copied to clipboard" {
+				hasDoneSuccess = true
 			}
-		]
-	}`)
-
-	if got := findPeerBlockID(viewJSON, "blk-self"); got != "blk-agent" {
-		t.Fatalf("expected focused tiled peer blk-agent, got %q", got)
+			continue
+		}
+		if fmt.Sprintf("%T", res) == "tea.setClipboardMsg" {
+			hasClipboardMsg = true
+		}
 	}
-	if got := findPeerBlockID(viewJSON, "blk-agent"); got != "blk-other" {
-		t.Fatalf("expected non-self tiled peer blk-other when focused is self, got %q", got)
-	}
-	if got := findPeerBlockID([]byte("not json"), "blk-self"); got != "" {
-		t.Fatalf("expected empty peer for invalid JSON, got %q", got)
-	}
-
-	cases := []struct {
-		name     string
-		payload  string
-		wantName string
-		wantIdle bool
-	}{
-		{
-			name:     "foreground zsh",
-			payload:  `{"foreground":{"name":"zsh"}}`,
-			wantName: "zsh",
-			wantIdle: true,
-		},
-		{
-			name:     "login shell dash prefix and path",
-			payload:  `{"foreground":{"process_name":"-/opt/homebrew/bin/fish"}}`,
-			wantName: "fish",
-			wantIdle: true,
-		},
-		{
-			name:     "top-level bash fallback",
-			payload:  `{"foreground_process":"/bin/bash"}`,
-			wantName: "bash",
-			wantIdle: true,
-		},
-		{
-			name:     "running coding agent",
-			payload:  `{"foreground":{"name":"claude"}}`,
-			wantName: "claude",
-			wantIdle: false,
-		},
-		{
-			name:     "empty foreground object",
-			payload:  `{"foreground":null}`,
-			wantName: "",
-			wantIdle: false,
-		},
-		{
-			name:     "invalid json",
-			payload:  `{`,
-			wantName: "",
-			wantIdle: false,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			name, idle := parseIdleShellName([]byte(tc.payload))
-			if name != tc.wantName || idle != tc.wantIdle {
-				t.Fatalf("parseIdleShellName(%s) = (%q, %v), want (%q, %v)", tc.payload, name, idle, tc.wantName, tc.wantIdle)
-			}
-		})
+	if !hasClipboardMsg || !hasDoneSuccess {
+		t.Fatalf("expected OSC 52 setClipboardMsg=%v and fallback success=%v", hasClipboardMsg, hasDoneSuccess)
 	}
 }

@@ -44,7 +44,7 @@ func stitchFullFileDiff(file snapshot.FileChange, fullLines []string) []stitched
 			curNew++
 		}
 
-		markedChange := false
+		inChangeBlock := false
 		for _, l := range h.Lines {
 			// Skip overlapping context lines if adjacent hunks touch.
 			if l.Kind == snapshot.LineContext && l.NewLine > 0 && l.NewLine < curNew {
@@ -52,9 +52,11 @@ func stitchFullFileDiff(file snapshot.FileChange, fullLines []string) []stitched
 			}
 
 			isFirst := false
-			if !markedChange && l.Kind != snapshot.LineContext {
+			if l.Kind == snapshot.LineContext {
+				inChangeBlock = false
+			} else if !inChangeBlock {
 				isFirst = true
-				markedChange = true
+				inChangeBlock = true
 			}
 
 			out = append(out, stitchedLine{

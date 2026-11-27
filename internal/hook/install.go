@@ -76,8 +76,20 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	return res, nil
 }
 
+func installLockPath(cfgPath string) string {
+	abs, err := filepath.Abs(cfgPath)
+	if err != nil {
+		abs = filepath.Clean(cfgPath)
+	}
+	sum := fsatomic.HashBytes([]byte(abs))
+	if len(sum) > 16 {
+		sum = sum[:16]
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("rexeditor-install-%d-%s.lock", os.Getuid(), sum))
+}
+
 func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, includeMatcher bool) error {
-	return fsatomic.WithLock(cfgPath+".lock", func() error {
+	return fsatomic.WithLock(installLockPath(cfgPath), func() error {
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 			return fmt.Errorf("creating hook config dir: %w", err)
 		}
@@ -204,7 +216,7 @@ func shellQuote(s string) string {
 }
 
 func mergeAgyHooks(cfgPath, binaryPath string) error {
-	return fsatomic.WithLock(cfgPath+".lock", func() error {
+	return fsatomic.WithLock(installLockPath(cfgPath), func() error {
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 			return fmt.Errorf("creating agy hooks dir: %w", err)
 		}

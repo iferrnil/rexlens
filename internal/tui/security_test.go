@@ -27,8 +27,8 @@ func TestPasteAndTerminalSanitization(t *testing.T) {
 	}
 
 	// sanitizeSingleLine expands tabs and strips ESC/CR/LF/C1.
-	single := sanitizeSingleLine("a\tb\x1b]8;;https://evil\x07c\r\nd\x9b")
-	if strings.ContainsAny(single, "\x1b\r\n\x07\x9b") || !strings.Contains(single, "a    b") {
+	single := sanitizeSingleLine("a\tb\x1b]8;;https://evil\x07c\r\nd\x9b\u009b")
+	if strings.Contains(single, "\x9b") || strings.ContainsAny(single, "\x1b\r\n\x07\u009b") || !strings.Contains(single, "a    b") {
 		t.Fatalf("unexpected sanitizeSingleLine output: %q", single)
 	}
 

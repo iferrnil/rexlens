@@ -43,6 +43,20 @@ func copyToClipboard(ctx context.Context, text string) error {
 	return nil
 }
 
+// supportsOSC52Clipboard reports whether the outer terminal / multiplexer reliably
+// handles OSC 52 clipboard writes (including remote Rex Server / SSH sessions).
+func supportsOSC52Clipboard() bool {
+	if isInsideRex() || os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != "" || os.Getenv("KITTY_WINDOW_ID") != "" {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TERM_PROGRAM"))) {
+	case "rex", "ghostty", "iterm.app", "wezterm", "alacritty", "kitty", "vscode", "warpterminal":
+		return true
+	default:
+		return false
+	}
+}
+
 func findLinuxClipboardCmd(ctx context.Context) *exec.Cmd {
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if wl, err := exec.LookPath("wl-copy"); err == nil {

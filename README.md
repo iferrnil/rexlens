@@ -67,10 +67,18 @@ require("plugins.rexeditor").setup({
   --   del_line = "#2c161b", del_word = "#6e2736", del_gutter = "#3f1d25", del_sign = "#f85149",
   -- },
   keymap = "cmd+shift+f",   -- 唤起 / 最小化 / 恢复
+  -- dock_keymap = "cmd+shift+d", -- 可选：浮窗 <-> 右侧分屏不断进程无缝切换（或面板里调用 rexeditor_toggle_dock）
+  -- keybindings = {        -- 可选：自定义 TUI 内部快捷键（传 false/{} 即禁用）
+  --   quickOpen = { "ctrl+f" },
+  --   repoSearch = { "ctrl+g" },
+  --   toggleSplit = { "s" },
+  --   revertHunk = false,
+  --   revertFile = false,
+  -- },
 })
 ```
 
-非 Rex 环境或独立 CLI 使用也可在 `~/.config/rexeditor/config.json` 配置全局配色（`diffTheme` 与 `colors`）与实时监听（`liveWatch`、`watchDebounceMs`），并在 TUI 中随时按 `:` 执行 **`Cycle Diff Color Theme`** 实时切换预览预设。
+非 Rex 环境或独立 CLI 使用也可在 `~/.config/rexeditor/config.json` 配置全局配色（`diffTheme` 与 `colors`）、实时监听（`liveWatch`、`watchDebounceMs`）以及 TUI 快捷键映射（`keybindings`，同时保留 `ctrl+c`、`esc`、`enter` 与方向键作为安全兜底）；在 TUI 中也可随时按 `:` 执行 **`Cycle Diff Color Theme`** 实时切换预览预设。
 
 ### tmux 浮窗使用（非 Rex 环境）
 ```tmux
@@ -83,11 +91,11 @@ bind-key R display-popup -E -w 90% -h 90% -d "#{pane_current_path}" \
 
 ## 常用快捷键
 
-- **`Cmd+Shift+F`**：在任意 Rex 面板唤起 / 最小化 / 恢复 `rexeditor` 浮窗
+- **`Cmd+Shift+F`**：在任意 Rex 面板唤起 / 最小化 / 恢复 `rexeditor`（分屏与浮窗状态均可原地收起与拉回，支持可选 `rexeditor_toggle_dock` / `dock_keymap` 不断进程切换布局；回填 Agent 面板时自动自适应终端粘贴模式并提示忙态）
 - **`h/j/k/l`** 或方向键：移动、折叠/展开目录、左右滚动（`0` 重置横滚）；**`Enter`**：打开文件或展开自动折叠的大型锁文件 / 生成文件 Diff
-- **`/`**：文内搜索（`n`/`N` 跳下/上一个匹配或 Hunk；在目录树面板按 `/` 筛选文件）；**`Ctrl+P`**：快速筛选文件树；**`Ctrl+G`**：全仓搜索；**`o`**：当前文件大纲（支持 Go/JS/TS/Py/Rust/Markdown 标题）；**`Ctrl+O`**：返回上一跳
+- **`/`**：文内搜索（`n`/`N` 跳下/上一个匹配，非搜索态时跳改动段；在目录树面板按 `/` 筛选文件）；**`{` / `}`**：直接跳上/下一段改动（不受搜索词影响）；**`Ctrl+P`**：快速筛选文件树；**`Ctrl+G`**：全仓搜索；**`Ctrl+O`**：返回上一跳
 - **`1` / `2` / `3`**（或顶部标签鼠标点击）：切换 `Changes` / `Commits`（只读历史） / `Branch`（PR 终审，仅展示分支变更文件）；启用 Hook 时自动显示 **`4:Turns`**；**`,` / `.`**：切换上/下一条 Commit 或 Turn
-- **`a`**（`1:Changes` 页）：切换“全仓目录树 / 仅变更文件”
+- **`a`**（`1:Changes` 页）：切换“全仓目录树 / 仅变更文件”；**`b` / `Ctrl+B`**：隐藏/展开目录树；**`B`**：左右切换目录树位置
 - **`Space`**：标记/取消当前文件已审 **`✓`** 并自动跳到下一个待审文件（文件被重新编辑后自动失效）
 - **鼠标左键拖选 / `v`**：多行选中源码，配 **`s`** 直接发送到 `agy` 输入框、**`c`** 打多行评论、**`y` / 右键** 直接复制纯净源码（自动剥离行号与 `+/-`）、**`Y`** 复制 `path:line`（超长代码片段自动截断）
 - **`m`**：打开全局评论总览与跳转面板（面板内 **`Space`** 多选勾选、**`s`** 发送已勾选或全部 `[open]` 评论到来源 Rex/`tmux` 输入框、**`S`** 仅发送当前光标这一条，发送后标为 `[sent]` 防重复、**`a`** 添加全局总评、**`e`** 修改评论、**`y`** 复制 Markdown、**`Enter`** 跨文件跳转、**`t`** 切换 `open`/`resolved` 或重开 `[sent]`、**`D`** 删除、**`p`** 清理 `sent`/`resolved`/`stale`）
@@ -104,7 +112,7 @@ rexeditor review PLAN.md
 ```
 
 在不依赖 Git Diff 的情况下直接审阅任意文件或 Agent 生成的方案文档：
-- 支持用 **`o`** 浏览 Markdown 标题大纲（`#`–`####`）、**`/`** 文内搜索、**`v/c`** 逐行/多行打批注（`Tab` 切 `issue`/`question`/`suggestion`/`nit`）、**`m → s`** 一键导出发回 Agent（支持同窗口对端 Rex 面板自动探测）；
+- 支持用 **`/`** 文内搜索、**`v/c`** 逐行/多行打批注（`Tab` 切 `issue`/`question`/`suggestion`/`nit`）、**`m → s`** 一键导出发回 Agent（支持同窗口对端 Rex 面板自动探测）；
 - 在非 Git 目录中自动采用**纯内存评论模式**，不在磁盘新建 `.git` 或任何配置文件。
 
 ---

@@ -261,14 +261,29 @@ func parseDiffGitHeader(line string) (string, string) {
 		return "", ""
 	}
 
-	first, rest, ok := nextGitHeaderToken(trimmed)
-	if ok {
-		second, _, ok2 := nextGitHeaderToken(strings.TrimSpace(rest))
-		if ok2 {
+	if trimmed[0] == '"' {
+		first, rest, ok := nextGitHeaderToken(trimmed)
+		if ok {
+			restTrim := strings.TrimSpace(rest)
+			second := restTrim
+			if strings.HasPrefix(restTrim, `"`) {
+				if parsed, _, ok2 := nextGitHeaderToken(restTrim); ok2 {
+					second = parsed
+				}
+			}
 			oldPath := strings.TrimPrefix(unquoteGitPath(first), "a/")
 			newPath := strings.TrimPrefix(unquoteGitPath(second), "b/")
 			if oldPath != "" && newPath != "" {
 				return oldPath, newPath
+			}
+		}
+	} else if strings.HasPrefix(trimmed, "a/") {
+		// Fast-path symmetric unquoted non-rename paths (including paths containing " b/" or spaces).
+		if len(trimmed)%2 == 1 {
+			mid := len(trimmed) / 2
+			if trimmed[mid] == ' ' && strings.HasPrefix(trimmed[mid+1:], "b/") && trimmed[2:mid] == trimmed[mid+3:] {
+				p := trimmed[2:mid]
+				return p, p
 			}
 		}
 	}
@@ -277,9 +292,9 @@ func parseDiffGitHeader(line string) (string, string) {
 	if len(parts) != 2 {
 		return "", unquoteGitPath(trimmed)
 	}
-	oldPath := strings.TrimPrefix(parts[0], "a/")
-	newPath := parts[1]
-	return unquoteGitPath(oldPath), unquoteGitPath(newPath)
+	oldPath := strings.TrimPrefix(unquoteGitPath(strings.TrimSpace(parts[0])), "a/")
+	newPath := unquoteGitPath(strings.TrimSpace(parts[1]))
+	return oldPath, newPath
 }
 
 func nextGitHeaderToken(s string) (token string, rest string, ok bool) {
@@ -450,11 +465,12 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 			row := i * stride
 			nextRow := (i + 1) * stride
 			for j := n - 1; j >= 0; j-- {
-				if oldMid[i] == newMid[j] {
+				switch {
+				case oldMid[i] == newMid[j]:
 					dp[row+j] = dp[nextRow+j+1] + 1
-				} else if dp[nextRow+j] >= dp[row+j+1] {
+				case dp[nextRow+j] >= dp[row+j+1]:
 					dp[row+j] = dp[nextRow+j]
-				} else {
+				default:
 					dp[row+j] = dp[row+j+1]
 				}
 			}
@@ -561,6 +577,9 @@ func runeKind(r rune) int {
 	switch {
 	case unicode.IsSpace(r):
 		return 0
+	case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r):
+		// Split CJK characters individually so unspaced prose gets character-level word diffs.
+		return 2
 	case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_':
 		return 1
 	default:

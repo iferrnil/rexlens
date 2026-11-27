@@ -16,8 +16,6 @@ type treeNode struct {
 	fileIdx    int // >= 0 for changed files, -1 for unchanged files or directories
 	status     string
 	hasChanges bool
-	additions  int
-	deletions  int
 	children   map[string]*treeNode
 }
 
@@ -34,8 +32,6 @@ type treeRow struct {
 	fileIdx    int    // >= 0 for changed files, -1 for unchanged files or group/dir nodes
 	status     string
 	hasChanges bool
-	additions  int
-	deletions  int
 }
 
 // buildTreeRows builds a path-first collapsible tree from either all repository files
@@ -56,7 +52,7 @@ func buildTreeRows(
 
 	query := strings.ToLower(strings.TrimSpace(filterQuery))
 
-	insertPath := func(rawPath string, fileIdx int, status string, adds, dels int) {
+	insertPath := func(rawPath string, fileIdx int, status string) {
 		clean := path.Clean(strings.ReplaceAll(rawPath, "\\", "/"))
 		if clean == "." || clean == "" {
 			return
@@ -93,8 +89,6 @@ func buildTreeRows(
 					child.fileIdx = fileIdx
 					child.status = status
 					child.hasChanges = true
-					child.additions = adds
-					child.deletions = dels
 				}
 			}
 			cur = child
@@ -103,13 +97,13 @@ func buildTreeRows(
 
 	if showAll {
 		for _, p := range allFiles {
-			insertPath(p, -1, "", 0, 0)
+			insertPath(p, -1, "")
 		}
 	}
 
 	// Overlay changed files (including deleted files not present in ls-files).
 	for idx, f := range files {
-		insertPath(f.Path, idx, f.Status, f.Additions, f.Deletions)
+		insertPath(f.Path, idx, f.Status)
 	}
 
 	rollupStats(root)
@@ -119,25 +113,41 @@ func buildTreeRows(
 	return rows
 }
 
-func rollupStats(n *treeNode) (int, int, bool) {
-	if !n.isDir {
-		return n.additions, n.deletions, n.hasChanges
+func statusPriority(st string) int {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case "D":
+		return 4
+	case "M":
+		return 3
+	case "R":
+		return 2
+	case "A", "?":
+		return 1
+	default:
+		return 0
 	}
-	addSum := 0
-	delSum := 0
+}
+
+func rollupStats(n *treeNode) bool {
+	if !n.isDir {
+		return n.hasChanges
+	}
 	changed := false
+	bestStatus := ""
+	bestPrio := 0
 	for _, c := range n.children {
-		a, d, ch := rollupStats(c)
-		addSum += a
-		delSum += d
+		ch := rollupStats(c)
 		if ch {
 			changed = true
+			if p := statusPriority(c.status); p > bestPrio {
+				bestPrio = p
+				bestStatus = c.status
+			}
 		}
 	}
-	n.additions = addSum
-	n.deletions = delSum
 	n.hasChanges = changed
-	return addSum, delSum, changed
+	n.status = bestStatus
+	return changed
 }
 
 func flattenNode(
@@ -168,8 +178,6 @@ func flattenNode(
 				fileIdx:    c.fileIdx,
 				status:     c.status,
 				hasChanges: c.hasChanges,
-				additions:  c.additions,
-				deletions:  c.deletions,
 			})
 			continue
 		}
@@ -205,9 +213,8 @@ func flattenNode(
 			isDir:      true,
 			expanded:   isExpanded,
 			fileIdx:    -1,
+			status:     cur.status,
 			hasChanges: cur.hasChanges,
-			additions:  cur.additions,
-			deletions:  cur.deletions,
 		})
 
 		if isExpanded {
@@ -221,9 +228,8 @@ func fuzzyMatch(target, query string) bool {
 		return true
 	}
 	targetRunes := []rune(target)
-	queryRunes := []rune(query)
 	ti := 0
-	for _, qr := range queryRunes {
+	for _, qr := range query {
 		found := false
 		for ti < len(targetRunes) {
 			if targetRunes[ti] == qr {
@@ -263,8 +269,6 @@ func buildTurnTreeRows(
 				fileIdx:    idx,
 				status:     f.Status,
 				hasChanges: true,
-				additions:  f.Additions,
-				deletions:  f.Deletions,
 			})
 		}
 		return rows
@@ -310,8 +314,6 @@ func buildTurnTreeRows(
 					fileIdx:    idx,
 					status:     f.Status,
 					hasChanges: true,
-					additions:  f.Additions,
-					deletions:  f.Deletions,
 				})
 			}
 		}
@@ -371,8 +373,6 @@ func buildCommitTreeRows(
 					fileIdx:    idx,
 					status:     f.Status,
 					hasChanges: true,
-					additions:  f.Additions,
-					deletions:  f.Deletions,
 				})
 			}
 		}

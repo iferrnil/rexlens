@@ -26,29 +26,12 @@ func TestP2AMiscFixes(t *testing.T) {
 		t.Fatalf("expected valid CJK rune subsequence to match")
 	}
 
-	// 3. formatRecvType supports Go multi-type-param *ast.IndexListExpr.
-	syms := extractGoSymbols(`package p
-type Pair[K, V any] struct{}
-func (p *Pair[K, V]) Get() {}
-`)
-	foundGeneric := false
-	for _, s := range syms {
-		if s.Name == "*Pair.Get" {
-			foundGeneric = true
-		}
-	}
-	if !foundGeneric {
-		t.Fatalf("expected *Pair.Get from IndexListExpr receiver, got %+v", syms)
-	}
-
-	// 4. Ctrl+C returns tea.Quit across filter, outline, grep, search, and comment modes.
-	for _, mode := range []string{"filter", "outline", "grep", "search", "comment"} {
+	// 3. Ctrl+C returns tea.Quit across filter, grep, search, and comment modes.
+	for _, mode := range []string{"filter", "grep", "search", "comment"} {
 		tm := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
 		switch mode {
 		case "filter":
 			tm.filterMode = true
-		case "outline":
-			tm.outlineMode = true
 		case "grep":
 			tm.grepMode = true
 		case "search":

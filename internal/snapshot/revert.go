@@ -38,9 +38,18 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 		return fmt.Errorf("building reverse patch for %q: %w", file.Path, err)
 	}
 
-	patched, err := applyReversePatchInTemp(ctx, file.Path, original, patch)
+	isCRLF := isPredominantlyCRLF(original)
+	workContent := original
+	if isCRLF {
+		workContent = bytes.ReplaceAll(original, []byte("\r\n"), []byte("\n"))
+	}
+
+	patched, err := applyReversePatchInTemp(ctx, file.Path, workContent, patch)
 	if err != nil {
 		return fmt.Errorf("reverting hunk %d of %q: %w", hunkIdx, file.Path, err)
+	}
+	if isCRLF {
+		patched = bytes.ReplaceAll(patched, []byte("\n"), []byte("\r\n"))
 	}
 
 	_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
@@ -54,6 +63,16 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 	}
 
 	return nil
+}
+
+func isPredominantlyCRLF(data []byte) bool {
+	crlfCount := bytes.Count(data, []byte("\r\n"))
+	if crlfCount == 0 {
+		return false
+	}
+	totalLF := bytes.Count(data, []byte("\n"))
+	loneLF := totalLF - crlfCount
+	return crlfCount >= loneLF
 }
 
 // RevertFile restores a file to its BaseRef state via fsatomic.WriteFile,
@@ -119,9 +138,15 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 			return fmt.Errorf("restoring %q: %w", srcPath, err)
 		}
 		if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", filepath.ToSlash(srcPath)); modeErr == nil {
-			if strings.HasPrefix(string(modeOut), "100755 ") {
+			outStr := string(modeOut)
+			switch {
+			case strings.HasPrefix(outStr, "100755 "):
 				if chmodErr := os.Chmod(restorePath, 0o755); chmodErr != nil {
 					return fmt.Errorf("restoring executable permission on %q: %w", srcPath, chmodErr)
+				}
+			case strings.HasPrefix(outStr, "100644 "):
+				if chmodErr := os.Chmod(restorePath, 0o644); chmodErr != nil {
+					return fmt.Errorf("restoring regular permission on %q: %w", srcPath, chmodErr)
 				}
 			}
 		}

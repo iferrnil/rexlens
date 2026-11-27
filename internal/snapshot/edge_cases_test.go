@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -141,5 +142,144 @@ func TestComputeFingerprintDetectsNestedUntrackedFileEdit(t *testing.T) {
 	fp2 := ComputeFingerprint(context.Background(), repo)
 	if fp1 == "" || fp2 == "" || fp1 == fp2 {
 		t.Fatalf("expected nested untracked edit to change fingerprint: fp1=%q fp2=%q", fp1, fp2)
+	}
+}
+
+func TestComputeWordDiffCJKGranularity(t *testing.T) {
+	t.Parallel()
+
+	oldSpans, newSpans := computeWordDiff("修复登录超时问题", "修复注册超时问题")
+	if len(oldSpans) != 3 || oldSpans[0] != (WordSpan{Text: "修复", Changed: false}) ||
+		oldSpans[1] != (WordSpan{Text: "登录", Changed: true}) ||
+		oldSpans[2] != (WordSpan{Text: "超时问题", Changed: false}) {
+		t.Fatalf("unexpected old CJK spans: %+v", oldSpans)
+	}
+	if len(newSpans) != 3 || newSpans[0] != (WordSpan{Text: "修复", Changed: false}) ||
+		newSpans[1] != (WordSpan{Text: "注册", Changed: true}) ||
+		newSpans[2] != (WordSpan{Text: "超时问题", Changed: false}) {
+		t.Fatalf("unexpected new CJK spans: %+v", newSpans)
+	}
+}
+
+func TestParseDiffGitHeaderSpacesAndRevertCRLFAndExecClear(t *testing.T) {
+	t.Parallel()
+
+	// 1. Deleted and modified unquoted paths with spaces do not truncate.
+	raw := "diff --git a/my dir/old file.txt b/my dir/old file.txt\n" +
+		"deleted file mode 100644\n" +
+		"--- a/my dir/old file.txt\n" +
+		"+++ /dev/null\n" +
+		"@@ -1 +0,0 @@\n" +
+		"-bye\n" +
+		"diff --git a/sub dir/keep me.txt b/sub dir/keep me.txt\n" +
+		"--- a/sub dir/keep me.txt\n" +
+		"+++ b/sub dir/keep me.txt\n" +
+		"@@ -1 +1 @@\n" +
+		"-a\n+b\n"
+	files := ParseUnifiedDiff(raw)
+	if len(files) != 2 || files[0].Path != "my dir/old file.txt" || files[1].OldPath != "" || files[1].Path != "sub dir/keep me.txt" {
+		t.Fatalf("unexpected spaced diff paths: %+v", files)
+	}
+
+	// 2. RevertHunk succeeds on CRLF files and preserves CRLF line endings.
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "Test")
+
+	ctx := t.Context()
+	crlfPath := filepath.Join(repo, "win.txt")
+	if err := os.WriteFile(crlfPath, []byte("line1\r\nline2\r\nline3\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "win.txt")
+	git("commit", "-m", "add crlf file")
+
+	if err := os.WriteFile(crlfPath, []byte("line1\r\nchanged\r\nline3\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := ComputeDiff(ctx, repo, ScopeUncommitted)
+	if err != nil || len(sum.Files) != 1 {
+		t.Fatalf("ComputeDiff failed: %v %+v", err, sum)
+	}
+	if err := RevertHunk(ctx, repo, sum.Files[0], 0); err != nil {
+		t.Fatalf("RevertHunk on CRLF failed: %v", err)
+	}
+	reverted, err := os.ReadFile(crlfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(reverted) != "line1\r\nline2\r\nline3\r\n" {
+		t.Fatalf("expected CRLF content restored cleanly, got %q", string(reverted))
+	}
+
+	// 2b. RevertHunk preserves LF on predominantly LF file containing an isolated CRLF line.
+	mixedPath := filepath.Join(repo, "mixed.txt")
+	if err := os.WriteFile(mixedPath, []byte("a\nb\nc\nd\r\ne\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "mixed.txt")
+	git("commit", "-m", "add mixed lf file")
+	if err := os.WriteFile(mixedPath, []byte("a\nb_mod\nc\nd\r\ne\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mixSum, err := ComputeDiff(ctx, repo, ScopeUncommitted)
+	if err != nil || len(mixSum.Files) != 1 {
+		t.Fatalf("ComputeDiff mixed failed: %v %+v", err, mixSum)
+	}
+	if err := RevertHunk(ctx, repo, mixSum.Files[0], 0); err != nil {
+		t.Fatalf("RevertHunk on mixed LF failed: %v", err)
+	}
+	mixReverted, err := os.ReadFile(mixedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(mixReverted), "a\r\n") {
+		t.Fatalf("expected predominantly LF lines not converted to CRLF, got %q", string(mixReverted))
+	}
+
+	// 3. RevertFile clears executable bit back to 0644 when base is 100644.
+	script := filepath.Join(repo, "plain.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "plain.sh")
+	git("commit", "-m", "add 644 script")
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := RevertFile(ctx, repo, "HEAD", FileChange{Path: "plain.sh", Status: "M", Kind: KindFile}); err != nil {
+		t.Fatalf("RevertFile chmod failed: %v", err)
+	}
+	info, err := os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&0o111 != 0 {
+		t.Fatalf("expected executable bits cleared back to 0644, got mode %v", info.Mode())
+	}
+
+	// 4. Pruned turn StartTree falls back cleanly in latest-turn ComputeTurnDiff.
+	if _, err := RecordTurnStart(ctx, repo, "agy"); err != nil {
+		t.Fatal(err)
+	}
+	hist, err := LoadTurnHistory(repo)
+	if err != nil || len(hist.Turns) == 0 {
+		t.Fatalf("expected turn history, got err=%v len=%d", err, len(hist.Turns))
+	}
+	hist.Turns[len(hist.Turns)-1].StartTree = strings.Repeat("f", 40)
+	if err := saveTurnHistoryTo(StateDir(ctx, repo), hist); err != nil {
+		t.Fatal(err)
+	}
+	turnDiff, err := ComputeTurnDiff(ctx, repo, len(hist.Turns)-1)
+	if err != nil || !strings.Contains(turnDiff.Label, "pruned") {
+		t.Fatalf("expected graceful fallback when turn tree pruned, got err=%v label=%q", err, turnDiff.Label)
 	}
 }

@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"encoding/binary"
+	"hash/fnv"
 	"image/color"
 	"path/filepath"
 	"regexp"
@@ -36,6 +38,20 @@ type chromaStyleKey struct {
 	bg     rgbaKey
 }
 
+const (
+	maxWholeFileHighlightLines = 4000
+	maxWholeFileHighlightBytes = 512 * 1024
+)
+
+type fileTokenCache struct {
+	path        string
+	firstLine   string
+	lineCount   int
+	contentHash uint64
+	lineTokens  [][]syntaxTokenSpan
+	lineText    []string
+}
+
 type syntaxHighlighter struct {
 	lexerCache   map[string]chroma.Lexer
 	styleCache   map[chromaStyleKey]lipgloss.Style
@@ -43,6 +59,7 @@ type syntaxHighlighter struct {
 	lightStyle   *chroma.Style
 	cachedSearch string
 	cachedRegex  *regexp.Regexp
+	fileTokens   *fileTokenCache
 }
 
 func newSyntaxHighlighter() *syntaxHighlighter {
@@ -62,25 +79,242 @@ func newSyntaxHighlighter() *syntaxHighlighter {
 	}
 }
 
-func (h *syntaxHighlighter) lexerFor(path string) chroma.Lexer {
-	ext := strings.ToLower(filepath.Ext(path))
-	key := ext
-	if key == "" {
-		key = filepath.Base(path)
+func matchShebangLexer(firstLine string) chroma.Lexer {
+	trimmed := strings.TrimSpace(firstLine)
+	if !strings.HasPrefix(trimmed, "#!") {
+		return nil
 	}
-	if lex, ok := h.lexerCache[key]; ok {
+	if lex := lexers.Analyse(trimmed + "\n"); lex != nil && lex != lexers.Fallback {
+		return lex
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "#!"))
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return nil
+	}
+	interp := strings.ToLower(filepath.Base(fields[0]))
+	if interp == "env" {
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "-") {
+				continue
+			}
+			interp = strings.ToLower(filepath.Base(f))
+			break
+		}
+	}
+	var lang string
+	switch {
+	case strings.HasPrefix(interp, "python"):
+		lang = "python"
+	case interp == "bash", interp == "sh", interp == "zsh", interp == "ksh", interp == "ash", interp == "dash":
+		lang = "bash"
+	case interp == "node", interp == "nodejs", interp == "deno", interp == "bun":
+		lang = "javascript"
+	case interp == "ruby":
+		lang = "ruby"
+	case interp == "perl":
+		lang = "perl"
+	case interp == "php":
+		lang = "php"
+	case interp == "lua":
+		lang = "lua"
+	case interp == "pwsh", interp == "powershell":
+		lang = "powershell"
+	default:
+		return nil
+	}
+	return lexers.Get(lang)
+}
+
+func matchLexerByPathOnly(path string) chroma.Lexer {
+	baseLower := strings.ToLower(filepath.Base(path))
+	switch {
+	case baseLower == "dockerfile" || strings.HasPrefix(baseLower, "dockerfile.") || strings.HasSuffix(baseLower, ".dockerfile"):
+		if lex := lexers.Get("docker"); lex != nil {
+			return lex
+		}
+	case baseLower == "makefile" || baseLower == "gnumakefile" || strings.HasPrefix(baseLower, "makefile.") || strings.HasSuffix(baseLower, ".mk"):
+		if lex := lexers.Get("makefile"); lex != nil {
+			return lex
+		}
+	case baseLower == ".env" || strings.HasPrefix(baseLower, ".env."):
+		if lex := lexers.Get("dotenv"); lex != nil {
+			return lex
+		}
+		if lex := lexers.Get("bash"); lex != nil {
+			return lex
+		}
+	case baseLower == "jenkinsfile" || strings.HasPrefix(baseLower, "jenkinsfile."):
+		if lex := lexers.Get("groovy"); lex != nil {
+			return lex
+		}
+	case baseLower == ".zshrc" || baseLower == ".zprofile" || baseLower == ".zshenv" ||
+		baseLower == ".bashrc" || baseLower == ".bash_profile" || baseLower == ".profile":
+		if lex := lexers.Get("bash"); lex != nil {
+			return lex
+		}
+	case baseLower == "podfile" || baseLower == "fastfile" || baseLower == "gemfile" ||
+		baseLower == "rakefile" || baseLower == "vagrantfile" || baseLower == "brewfile":
+		if lex := lexers.Get("ruby"); lex != nil {
+			return lex
+		}
+	}
+
+	return lexers.Match(path)
+}
+
+func matchLexerByPath(path, firstLine string) chroma.Lexer {
+	if lex := matchLexerByPathOnly(path); lex != nil {
+		return lex
+	}
+	return matchShebangLexer(firstLine)
+}
+
+func (h *syntaxHighlighter) lexerFor(path, firstLine string) chroma.Lexer {
+	if lex := matchLexerByPathOnly(path); lex != nil {
+		key := "base:" + strings.ToLower(filepath.Base(path))
+		if cached, ok := h.lexerCache[key]; ok {
+			return cached
+		}
+		lex = chroma.Coalesce(lex)
+		if len(h.lexerCache) >= 512 {
+			clear(h.lexerCache)
+		}
+		h.lexerCache[key] = lex
 		return lex
 	}
 
-	lex := lexers.Match(path)
+	trimmedFirst := strings.TrimSpace(firstLine)
+	if trimmedFirst == "" {
+		return chroma.Coalesce(lexers.Fallback)
+	}
+
+	key := "shebang:" + strings.ToLower(filepath.Base(path)) + "\x00" + trimmedFirst
+	if cached, ok := h.lexerCache[key]; ok {
+		return cached
+	}
+	lex := matchShebangLexer(trimmedFirst)
 	if lex == nil {
 		lex = lexers.Fallback
 	}
 	lex = chroma.Coalesce(lex)
-	if len(h.lexerCache) < 256 {
-		h.lexerCache[key] = lex
+	if len(h.lexerCache) >= 512 {
+		clear(h.lexerCache)
 	}
+	h.lexerCache[key] = lex
 	return lex
+}
+
+func (h *syntaxHighlighter) invalidateFileTokens() {
+	if h != nil {
+		h.fileTokens = nil
+	}
+}
+
+func hashLinesContent(lines []string) uint64 {
+	hasher := fnv.New64a()
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(lines)))
+	_, _ = hasher.Write(lenBuf[:])
+	for _, l := range lines {
+		_, _ = hasher.Write([]byte(l))
+		_, _ = hasher.Write([]byte{'\n'})
+	}
+	return hasher.Sum64()
+}
+
+func (h *syntaxHighlighter) cachedFirstLine(path string) string {
+	if h == nil || h.fileTokens == nil || h.fileTokens.path != path {
+		return ""
+	}
+	return h.fileTokens.firstLine
+}
+
+func (h *syntaxHighlighter) prepareFileTokens(path string, rawLines []string) {
+	if h == nil || path == "" || len(rawLines) == 0 {
+		return
+	}
+	firstLine := rawLines[0]
+	contentHash := hashLinesContent(rawLines)
+	if h.fileTokens != nil &&
+		h.fileTokens.path == path &&
+		h.fileTokens.lineCount == len(rawLines) &&
+		h.fileTokens.contentHash == contentHash {
+		return
+	}
+
+	cache := &fileTokenCache{
+		path:        path,
+		firstLine:   firstLine,
+		lineCount:   len(rawLines),
+		contentHash: contentHash,
+	}
+	h.fileTokens = cache
+
+	if len(rawLines) > maxWholeFileHighlightLines {
+		return
+	}
+
+	sanitized := make([]string, len(rawLines))
+	totalBytes := 0
+	for i, raw := range rawLines {
+		s := sanitizeSingleLine(raw)
+		sanitized[i] = s
+		totalBytes += len(s) + 1
+		if totalBytes > maxWholeFileHighlightBytes {
+			return
+		}
+	}
+
+	lex := h.lexerFor(path, firstLine)
+	it, err := lex.Tokenise(nil, strings.Join(sanitized, "\n"))
+	if err != nil {
+		return
+	}
+
+	lineTokens := make([][]syntaxTokenSpan, len(sanitized))
+	lineNo := 1
+	col := 0
+	for tok := it(); tok != chroma.EOF; tok = it() {
+		val := tok.Value
+		start := 0
+		for start < len(val) {
+			nl := strings.IndexByte(val[start:], '\n')
+			if nl < 0 {
+				segLen := len(val) - start
+				if lineNo <= len(sanitized) {
+					maxLen := len(sanitized[lineNo-1])
+					end := min(col+segLen, maxLen)
+					if end > col {
+						lineTokens[lineNo-1] = append(lineTokens[lineNo-1], syntaxTokenSpan{
+							start: col,
+							end:   end,
+							tok:   tok.Type,
+						})
+					}
+					col += segLen
+				}
+				break
+			}
+			if nl > 0 && lineNo <= len(sanitized) {
+				maxLen := len(sanitized[lineNo-1])
+				end := min(col+nl, maxLen)
+				if end > col {
+					lineTokens[lineNo-1] = append(lineTokens[lineNo-1], syntaxTokenSpan{
+						start: col,
+						end:   end,
+						tok:   tok.Type,
+					})
+				}
+			}
+			lineNo++
+			col = 0
+			start += nl + 1
+		}
+	}
+
+	cache.lineTokens = lineTokens
+	cache.lineText = sanitized
 }
 
 func (h *syntaxHighlighter) searchRegexp(query string) *regexp.Regexp {
@@ -151,7 +385,7 @@ func (h *syntaxHighlighter) renderCodeLine(
 			appendSeg(core, wordBg)
 			appendSeg(trail, lineBg)
 		}
-		return h.renderTokenizedRanges(path, fullBuf.String(), ranges, theme, searchQuery)
+		return h.renderTokenizedRanges(path, line.NewLine, fullBuf.String(), ranges, theme, searchQuery)
 	}
 
 	san := sanitizeSingleLine(line.Text)
@@ -160,6 +394,7 @@ func (h *syntaxHighlighter) renderCodeLine(
 	}
 	return h.renderTokenizedRanges(
 		path,
+		line.NewLine,
 		san,
 		[]styledBgRange{{start: 0, end: len(san), bg: lineBg}},
 		theme,
@@ -178,28 +413,18 @@ func splitEdgeWhitespace(s string) (lead, core, trail string) {
 	return lead, core, trail
 }
 
-func (h *syntaxHighlighter) renderSegment(
-	path string,
-	text string,
-	theme Theme,
-	bg color.Color,
-	searchQuery string,
-) string {
-	san := sanitizeSingleLine(text)
-	if san == "" {
-		return ""
+func (h *syntaxHighlighter) tokensForLine(path string, lineNo int, text string) []syntaxTokenSpan {
+	if lineNo > 0 && h.fileTokens != nil && h.fileTokens.path == path && lineNo <= len(h.fileTokens.lineText) {
+		if h.fileTokens.lineText[lineNo-1] == text {
+			return h.fileTokens.lineTokens[lineNo-1]
+		}
 	}
-	return h.renderTokenizedRanges(
-		path,
-		san,
-		[]styledBgRange{{start: 0, end: len(san), bg: bg}},
-		theme,
-		searchQuery,
-	)
+	return h.tokenizeText(path, h.cachedFirstLine(path), text)
 }
 
 func (h *syntaxHighlighter) renderTokenizedRanges(
 	path string,
+	lineNo int,
 	text string,
 	bgRanges []styledBgRange,
 	theme Theme,
@@ -209,7 +434,7 @@ func (h *syntaxHighlighter) renderTokenizedRanges(
 		return ""
 	}
 
-	tokens := h.tokenizeText(path, text)
+	tokens := h.tokensForLine(path, lineNo, text)
 	var matches [][]int
 	if re := h.searchRegexp(searchQuery); re != nil {
 		matches = re.FindAllStringIndex(text, -1)
@@ -290,8 +515,8 @@ func (h *syntaxHighlighter) renderTokenizedRanges(
 	return out.String()
 }
 
-func (h *syntaxHighlighter) tokenizeText(path, text string) []syntaxTokenSpan {
-	lex := h.lexerFor(path)
+func (h *syntaxHighlighter) tokenizeText(path, firstLine, text string) []syntaxTokenSpan {
+	lex := h.lexerFor(path, firstLine)
 	it, err := lex.Tokenise(nil, text)
 	if err != nil {
 		return []syntaxTokenSpan{{start: 0, end: len(text), tok: chroma.Text}}

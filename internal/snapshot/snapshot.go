@@ -13,9 +13,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lang/rexeditor/internal/fsatomic"
@@ -274,13 +276,14 @@ func RecordTurnStart(ctx context.Context, repoDir string, agent ...string) (Turn
 		agentName = agent[0]
 	}
 
+	tree, err := captureTree(ctx, rc)
+	if err != nil {
+		return TurnRecord{}, err
+	}
+
 	var rec TurnRecord
 	lockPath := filepath.Join(rc.stateDir, "turns.json.lock")
-	err := fsatomic.WithLock(lockPath, func() error {
-		tree, err := captureTree(ctx, rc)
-		if err != nil {
-			return err
-		}
+	err = fsatomic.WithLockContext(ctx, lockPath, func() error {
 		hist, loadErr := loadTurnHistoryFrom(rc.stateDir)
 		if loadErr != nil {
 			return loadErr
@@ -324,13 +327,14 @@ func RecordTurnEnd(ctx context.Context, repoDir string, agent ...string) (TurnRe
 		agentName = agent[0]
 	}
 
+	endTree, err := captureTree(ctx, rc)
+	if err != nil {
+		return TurnRecord{}, err
+	}
+
 	var rec TurnRecord
 	lockPath := filepath.Join(rc.stateDir, "turns.json.lock")
-	err := fsatomic.WithLock(lockPath, func() error {
-		endTree, err := captureTree(ctx, rc)
-		if err != nil {
-			return err
-		}
+	err = fsatomic.WithLockContext(ctx, lockPath, func() error {
 		hist, loadErr := loadTurnHistoryFrom(rc.stateDir)
 		if loadErr != nil {
 			return loadErr
@@ -350,7 +354,7 @@ func RecordTurnEnd(ctx context.Context, repoDir string, agent ...string) (TurnRe
 		startTree := resolveHeadOrEmpty(ctx, rc.root)
 		nextIdx := 1
 		if n := len(hist.Turns); n > 0 {
-			if hist.Turns[n-1].EndTree != "" {
+			if hist.Turns[n-1].EndTree != "" && gitTreeExists(ctx, rc.root, hist.Turns[n-1].EndTree) {
 				startTree = hist.Turns[n-1].EndTree
 			}
 			nextIdx = hist.Turns[n-1].Index + 1
@@ -452,8 +456,16 @@ func ComputeTurnDiff(ctx context.Context, repoDir string, turnPos int) (DiffSumm
 	label := fmt.Sprintf("Turn %d/%d%s · %s", turnPos+1, len(hist.Turns), agentTag, turn.StartedAt.Local().Format("15:04"))
 
 	if turn.EndTree == "" || turnPos == len(hist.Turns)-1 {
+		baseRef := turn.StartTree
+		if !gitTreeExists(ctx, root, baseRef) {
+			baseRef = resolveHeadOrEmpty(ctx, root)
+			label += " (pruned, vs HEAD)"
+		}
 		// Compare directly against the live worktree without staging temp loose objects.
-		return diffWorktreeAgainstBase(ctx, root, ScopeLastTurn, turn.StartTree, label)
+		return diffWorktreeAgainstBase(ctx, root, ScopeLastTurn, baseRef, label)
+	}
+	if !gitTreeExists(ctx, root, turn.StartTree) || !gitTreeExists(ctx, root, turn.EndTree) {
+		return DiffSummary{}, fmt.Errorf("turn snapshot pruned by git gc")
 	}
 	return diffTrees(ctx, root, ScopeLastTurn, turn.StartTree, turn.EndTree, label)
 }
@@ -550,23 +562,54 @@ func diffWorktreeAgainstBase(ctx context.Context, root string, scope Scope, base
 		untrackedSet[u] = true
 	}
 
-	reconciled := make([]FileChange, 0, len(files))
+	reconciled := make([]FileChange, len(files))
+	keep := make([]bool, len(files))
+	pending := make([]int, 0)
 	seen := make(map[string]bool, len(files))
-	for _, f := range files {
+	for i, f := range files {
+		seen[f.Path] = true
 		// When diffing a tree snapshot against the live worktree, git diff reports a file that
 		// existed in baseRef but is untracked in the real index as Status "D" even though it still
 		// exists on disk. Reconcile those paths against baseRef blob vs live file content.
 		if f.Status == "D" && untrackedSet[f.Path] {
-			if merged, changed := diffBaseBlobVsWorktreeFile(ctx, root, baseRef, f.Path); changed {
-				reconciled = append(reconciled, merged)
-			}
-			seen[f.Path] = true
+			pending = append(pending, i)
 			continue
 		}
-		reconciled = append(reconciled, f)
-		seen[f.Path] = true
+		reconciled[i] = f
+		keep[i] = true
 	}
-	files = reconciled
+	if len(pending) == 1 {
+		idx := pending[0]
+		if merged, changed := diffBaseBlobVsWorktreeFile(ctx, root, baseRef, files[idx].Path); changed {
+			reconciled[idx] = merged
+			keep[idx] = true
+		}
+	} else if len(pending) > 1 {
+		workers := min(len(pending), min(8, max(2, runtime.GOMAXPROCS(0))))
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for _, idx := range pending {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(fileIdx int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if merged, changed := diffBaseBlobVsWorktreeFile(ctx, root, baseRef, files[fileIdx].Path); changed {
+					reconciled[fileIdx] = merged
+					keep[fileIdx] = true
+				}
+			}(idx)
+		}
+		wg.Wait()
+	}
+
+	compact := make([]FileChange, 0, len(files))
+	for i := range reconciled {
+		if keep[i] {
+			compact = append(compact, reconciled[i])
+		}
+	}
+	files = compact
 
 	for _, relPath := range untracked {
 		if seen[relPath] {
@@ -603,10 +646,43 @@ func diffWorktreeAgainstBase(ctx context.Context, root string, scope Scope, base
 }
 
 func diffBaseBlobVsWorktreeFile(ctx context.Context, root, baseRef, relPath string) (FileChange, bool) {
-	baseData, baseErr := runGitBytes(ctx, root, nil, "cat-file", "blob", "--end-of-options", baseRef+":"+filepath.ToSlash(relPath))
+	baseData, baseTrunc, baseErr := runGitBytesLimited(ctx, root, nil, maxFileBytes, "cat-file", "blob", "--end-of-options", baseRef+":"+filepath.ToSlash(relPath))
 	if baseErr != nil {
 		return buildUntrackedFileChange(root, relPath)
 	}
+	if baseTrunc {
+		return FileChange{
+			Path:      relPath,
+			Status:    "M",
+			Kind:      KindFile,
+			Truncated: true,
+			Hunks:     []Hunk{},
+		}, true
+	}
+
+	if fullPath, safeErr := ResolveSafeRepoPath(root, relPath, false); safeErr == nil {
+		if info, lstatErr := os.Lstat(fullPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, readErr := os.Readlink(fullPath)
+			if readErr != nil || string(baseData) == target {
+				return FileChange{}, false
+			}
+			return FileChange{
+				Path:   relPath,
+				Status: "M",
+				Kind:   KindSymlink,
+				Hunks: []Hunk{{
+					Header: "@@ -1 +1 @@",
+					Lines: []DiffLine{
+						{Kind: LineDel, OldLine: 1, Text: string(baseData)},
+						{Kind: LineAdd, NewLine: 1, Text: target},
+					},
+				}},
+				Additions: 1,
+				Deletions: 1,
+			}, true
+		}
+	}
+
 	liveData, truncated, liveErr := ReadRepoFileLimited(root, relPath, maxFileBytes)
 	if liveErr != nil {
 		return FileChange{}, false
@@ -1111,6 +1187,55 @@ func gitCommandEnv(env []string) []string {
 		copy(base, sysEnv)
 	}
 	return append(base, "GIT_OPTIONAL_LOCKS=0")
+}
+
+func gitTreeExists(ctx context.Context, repoDir, ref string) bool {
+	if ref == "" || validateGitRef(ref) != nil {
+		return false
+	}
+	if ref == emptyTreeHash {
+		return true
+	}
+	_, err := runGit(ctx, repoDir, nil, "cat-file", "-e", "--end-of-options", ref+"^{tree}")
+	return err == nil
+}
+
+func runGitBytesLimited(ctx context.Context, repoDir string, env []string, limitBytes int64, args ...string) ([]byte, bool, error) {
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", repoDir)
+	fullArgs = append(fullArgs, args...)
+
+	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
+	cmd.Env = gitCommandEnv(env)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, limitBytes+1))
+	_ = stdout.Close()
+	if int64(len(data)) > limitBytes {
+		cancel()
+		_ = cmd.Wait()
+		return nil, true, nil
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, false, readErr
+	}
+	if waitErr != nil {
+		return nil, false, fmt.Errorf("git %s (%s): %w", strings.Join(args, " "), strings.TrimSpace(stderr.String()), waitErr)
+	}
+	return data, false, nil
 }
 
 func runGit(ctx context.Context, repoDir string, env []string, args ...string) (string, error) {

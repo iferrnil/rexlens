@@ -49,11 +49,12 @@ func DefaultWatchConfig() WatchConfig {
 // NormalizeWatchConfig fills unset defaults and clamps debounce into [50ms, 5000ms].
 func NormalizeWatchConfig(cfg WatchConfig) WatchConfig {
 	cfg.Configured = true
-	if cfg.DebounceMs <= 0 {
+	switch {
+	case cfg.DebounceMs <= 0:
 		cfg.DebounceMs = 200
-	} else if cfg.DebounceMs < 50 {
+	case cfg.DebounceMs < 50:
 		cfg.DebounceMs = 50
-	} else if cfg.DebounceMs > 5000 {
+	case cfg.DebounceMs > 5000:
 		cfg.DebounceMs = 5000
 	}
 	return cfg
@@ -61,10 +62,12 @@ func NormalizeWatchConfig(cfg WatchConfig) WatchConfig {
 
 // UserConfig represents the optional JSON configuration loaded from ~/.config/rexeditor/config.json.
 type UserConfig struct {
-	DiffTheme       string          `json:"diffTheme,omitempty"`
-	Colors          DiffColorConfig `json:"colors,omitempty"`
-	LiveWatch       *bool           `json:"liveWatch,omitempty"`
-	WatchDebounceMs int             `json:"watchDebounceMs,omitempty"`
+	DiffTheme       string            `json:"diffTheme,omitempty"`
+	Icons           string            `json:"icons,omitempty"`
+	Colors          DiffColorConfig   `json:"colors,omitempty"`
+	LiveWatch       *bool             `json:"liveWatch,omitempty"`
+	WatchDebounceMs int               `json:"watchDebounceMs,omitempty"`
+	KeyBindings     KeyBindingsConfig `json:"keybindings,omitempty"`
 }
 
 // Theme returns the theme portion of UserConfig.
@@ -180,6 +183,31 @@ func NextDiffTheme(name string) string {
 	return presets[0]
 }
 
+// NormalizeIconMode canonicalizes a sidebar icon mode ("unicode"|"nerd"|"none"),
+// defaulting to "unicode" so terminals without Nerd Fonts never render missing glyphs.
+func NormalizeIconMode(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "nerd":
+		return "nerd"
+	case "none", "off", "plain":
+		return "none"
+	default:
+		return "unicode"
+	}
+}
+
+// NextIconMode cycles through "unicode" -> "nerd" -> "none" -> "unicode".
+func NextIconMode(name string) string {
+	switch NormalizeIconMode(name) {
+	case "unicode":
+		return "nerd"
+	case "nerd":
+		return "none"
+	default:
+		return "unicode"
+	}
+}
+
 // MergeThemeConfig layers override on top of base, letting non-empty override values win.
 func MergeThemeConfig(base, override ThemeConfig) ThemeConfig {
 	out := base
@@ -272,7 +300,7 @@ func isValidHexColor(s string) bool {
 	}
 	for i := 1; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -297,20 +325,108 @@ type Theme struct {
 	StatusMod    color.Color
 	StatusRename color.Color
 
-	AddLineBg   color.Color
-	AddWordBg   color.Color
-	AddGutterBg color.Color
-	AddGutterFg color.Color
-	AddSignFg   color.Color
-	DelLineBg   color.Color
-	DelWordBg   color.Color
-	DelGutterBg color.Color
-	DelGutterFg color.Color
-	DelSignFg   color.Color
-	HunkHeader  color.Color
-	LineNumFg   color.Color
-	SelectBg    color.Color
-	VisualBg    color.Color
+	AddLineBg    color.Color
+	AddWordBg    color.Color
+	AddGutterBg  color.Color
+	AddGutterFg  color.Color
+	AddSignFg    color.Color
+	DelLineBg    color.Color
+	DelWordBg    color.Color
+	DelGutterBg  color.Color
+	DelGutterFg  color.Color
+	DelSignFg    color.Color
+	HunkHeader   color.Color
+	LineNumFg    color.Color
+	SelectBg     color.Color
+	VisualBg     color.Color
+	TreeGuide    color.Color
+	TreeActiveBg color.Color
+	TreeDirFg    color.Color
+}
+
+type sidebarPaletteSpec struct {
+	borderActive   string
+	borderInactive string
+	accent         string
+	accentBg       string
+	selectBg       string
+	treeActiveBg   string
+	treeGuide      string
+	treeDirFg      string
+}
+
+var presetSidebarPalettes = map[string][2]sidebarPaletteSpec{
+	// [0] = light, [1] = dark
+	"github": {
+		{
+			borderActive: "#0969da", borderInactive: "#d0d7de",
+			accent: "#0969da", accentBg: "#ddf4ff",
+			selectBg: "#dfe7f0", treeActiveBg: "#eef3f8",
+			treeGuide: "#d8dee4", treeDirFg: "#1f2328",
+		},
+		{
+			borderActive: "#58a6ff", borderInactive: "#30363d",
+			accent: "#58a6ff", accentBg: "#1b2838",
+			selectBg: "#263344", treeActiveBg: "#19212c",
+			treeGuide: "#2d333b", treeDirFg: "#e6edf3",
+		},
+	},
+	"minimal": {
+		{
+			borderActive: "#0969da", borderInactive: "#d0d7de",
+			accent: "#0969da", accentBg: "#ddf4ff",
+			selectBg: "#dfe7f0", treeActiveBg: "#eef3f8",
+			treeGuide: "#d8dee4", treeDirFg: "#1f2328",
+		},
+		{
+			borderActive: "#58a6ff", borderInactive: "#30363d",
+			accent: "#58a6ff", accentBg: "#1b2838",
+			selectBg: "#263344", treeActiveBg: "#19212c",
+			treeGuide: "#2d333b", treeDirFg: "#e6edf3",
+		},
+	},
+	"catppuccin": {
+		{
+			borderActive: "#1e66f5", borderInactive: "#bcc0cc",
+			accent: "#1e66f5", accentBg: "#dce6f9",
+			selectBg: "#dce0e8", treeActiveBg: "#e6e9ef",
+			treeGuide: "#ccd0da", treeDirFg: "#4c4f69",
+		},
+		{
+			borderActive: "#89b4fa", borderInactive: "#45475a",
+			accent: "#89b4fa", accentBg: "#252b41",
+			selectBg: "#313244", treeActiveBg: "#232536",
+			treeGuide: "#3b3e52", treeDirFg: "#cdd6f4",
+		},
+	},
+	"tokyo": {
+		{
+			borderActive: "#2e7de9", borderInactive: "#c4c8da",
+			accent: "#2e7de9", accentBg: "#dce5f7",
+			selectBg: "#d9e1f2", treeActiveBg: "#e8ecf6",
+			treeGuide: "#cdd2e2", treeDirFg: "#3760bf",
+		},
+		{
+			borderActive: "#7aa2f7", borderInactive: "#3b4261",
+			accent: "#7aa2f7", accentBg: "#242b45",
+			selectBg: "#28304a", treeActiveBg: "#1f2438",
+			treeGuide: "#323854", treeDirFg: "#c0caf5",
+		},
+	},
+	"nord": {
+		{
+			borderActive: "#5e81ac", borderInactive: "#c8d0dc",
+			accent: "#5e81ac", accentBg: "#e1e8f2",
+			selectBg: "#dce3ec", treeActiveBg: "#e9edf4",
+			treeGuide: "#cfd6e0", treeDirFg: "#2e3440",
+		},
+		{
+			borderActive: "#88c0d0", borderInactive: "#434c5e",
+			accent: "#88c0d0", accentBg: "#2b3444",
+			selectBg: "#3b4252", treeActiveBg: "#2e3440",
+			treeGuide: "#3b4252", treeDirFg: "#eceff4",
+		},
+	},
 }
 
 func newTheme(isDark bool) Theme {
@@ -324,41 +440,48 @@ func newThemeWithConfig(isDark bool, cfg ThemeConfig) Theme {
 		idx = 1
 	}
 	spec := presetDiffPalettes[presetName][idx]
+	sideSpec := presetSidebarPalettes[presetName][idx]
 
 	var t Theme
 	if !isDark {
 		t = Theme{
 			IsDark:         false,
 			DiffThemeName:  presetName,
-			BorderActive:   lipgloss.Color("#0969da"),
-			BorderInactive: lipgloss.Color("#d0d7de"),
+			BorderActive:   lipgloss.Color(sideSpec.borderActive),
+			BorderInactive: lipgloss.Color(sideSpec.borderInactive),
 			TextPrimary:    lipgloss.Color("#1f2328"),
 			TextMuted:      lipgloss.Color("#656d76"),
-			Accent:         lipgloss.Color("#0969da"),
-			AccentBg:       lipgloss.Color("#ddf4ff"),
+			Accent:         lipgloss.Color(sideSpec.accent),
+			AccentBg:       lipgloss.Color(sideSpec.accentBg),
 			StatusMod:      lipgloss.Color("#9a6700"),
 			StatusRename:   lipgloss.Color("#8250df"),
-			HunkHeader:     lipgloss.Color("#0969da"),
+			HunkHeader:     lipgloss.Color(sideSpec.accent),
 			LineNumFg:      lipgloss.Color("#6e7781"),
-			SelectBg:       lipgloss.Color("#eaeef2"),
+			SelectBg:       lipgloss.Color(sideSpec.selectBg),
 			VisualBg:       lipgloss.Color("#d2e4ff"),
+			TreeGuide:      lipgloss.Color(sideSpec.treeGuide),
+			TreeActiveBg:   lipgloss.Color(sideSpec.treeActiveBg),
+			TreeDirFg:      lipgloss.Color(sideSpec.treeDirFg),
 		}
 	} else {
 		t = Theme{
 			IsDark:         true,
 			DiffThemeName:  presetName,
-			BorderActive:   lipgloss.Color("#7aa2f7"),
-			BorderInactive: lipgloss.Color("#3b4261"),
+			BorderActive:   lipgloss.Color(sideSpec.borderActive),
+			BorderInactive: lipgloss.Color(sideSpec.borderInactive),
 			TextPrimary:    lipgloss.Color("#c0caf5"),
 			TextMuted:      lipgloss.Color("#6b7394"),
-			Accent:         lipgloss.Color("#7aa2f7"),
-			AccentBg:       lipgloss.Color("#242b45"),
+			Accent:         lipgloss.Color(sideSpec.accent),
+			AccentBg:       lipgloss.Color(sideSpec.accentBg),
 			StatusMod:      lipgloss.Color("#e0af68"),
 			StatusRename:   lipgloss.Color("#bb9af7"),
 			HunkHeader:     lipgloss.Color("#7dcfff"),
 			LineNumFg:      lipgloss.Color("#565f89"),
-			SelectBg:       lipgloss.Color("#24283b"),
+			SelectBg:       lipgloss.Color(sideSpec.selectBg),
 			VisualBg:       lipgloss.Color("#263554"),
+			TreeGuide:      lipgloss.Color(sideSpec.treeGuide),
+			TreeActiveBg:   lipgloss.Color(sideSpec.treeActiveBg),
+			TreeDirFg:      lipgloss.Color(sideSpec.treeDirFg),
 		}
 	}
 

@@ -6,6 +6,7 @@
 --     default_mode = "float",   -- "float" (centered floating layer) | "split" (right pane)
 --     tree_side = "right",      -- "right" | "left" (can also flip live inside TUI with Shift+B)
 --     tree_mode = "all",        -- "all" (full repo tree; toggle live with 'a') | "changed" (changed files only)
+--     icons = nil,              -- "unicode" | "nerd" | "none" (nil = use config.json / $REXEDITOR_ICONS / "unicode")
 --     diff_theme = "github",    -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
 --     -- live_watch = true,     -- real-time ~200ms pane updates even while unfocused (default true)
 --     -- watch_debounce_ms = 200,
@@ -17,7 +18,13 @@
 --     float_width = 0.90,
 --     float_height = 0.90,
 --     split_width = 0.58,
---     keymap = "cmd+shift+f", -- set to false to disable default binding
+--     keymap = "cmd+shift+f",     -- set to false to disable default binding
+--     -- dock_keymap = "cmd+shift+d", -- optional binding to pin/unpin float <-> right split without restarting
+--     -- keybindings = {        -- optional per-action TUI key overrides (set false/{} to disable)
+--     --   repoSearch = { "ctrl+f", "ctrl+g" },
+--     --   revertHunk = false,
+--     --   revertFile = false,
+--     -- },
 --   })
 
 local M = {}
@@ -30,7 +37,8 @@ local defaults = {
   default_mode = "float", -- "float" | "split"
   tree_side = "right",    -- "right" | "left"
   tree_mode = "all",      -- "all" | "changed"
-  diff_theme = "github",  -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
+  icons = nil,            -- nil = use config.json / $REXEDITOR_ICONS / "unicode" ("unicode" | "nerd" | "none")
+  diff_theme = nil,       -- nil = use config.json / $REXEDITOR_DIFF_THEME / default ("github")
   live_watch = nil,       -- nil = use config.json / default (true); set false to disable live watching
   watch_debounce_ms = nil,-- nil = use config.json / default (200)
   colors = {},            -- optional overrides: add_line, add_word, add_gutter, add_sign, del_line, del_word, del_gutter, del_sign
@@ -39,6 +47,8 @@ local defaults = {
   float_height = 0.88,
   split_width = 0.58,
   keymap = "cmd+shift+f",
+  dock_keymap = nil,      -- optional keybinding (e.g. "cmd+shift+d") for float <-> right split toggle
+  keybindings = {},       -- optional TUI action overrides forwarded via --keybindings JSON
 }
 
 local function merge_tables(base, override)
@@ -81,36 +91,6 @@ local function short_repo_id(path)
   return cleaned:match("([^/]+)$") or cleaned
 end
 
-local function parse_file_url(url)
-  if type(url) ~= "string" then
-    return nil
-  end
-  local authority, path = url:match("^file://([^/]*)(/.*)$")
-  if not authority or not path then
-    return nil
-  end
-  if authority ~= "" and authority ~= "localhost" then
-    local host = os.getenv("HOSTNAME")
-    if not host or authority ~= host then
-      return nil
-    end
-  end
-  path = path:gsub("[?#].*$", "")
-  local has_bad_char = false
-  path = path:gsub("%%(%x%x)", function(hex)
-    local b = tonumber(hex, 16)
-    if b == 0 or b < 0x20 or b == 0x7f then
-      has_bad_char = true
-      return ""
-    end
-    return string.char(b)
-  end)
-  if has_bad_char or path:find("[%z\1-\31\127]") then
-    return nil
-  end
-  return path
-end
-
 local function exec_run(argv)
   if type(rex.exec) == "table" and type(rex.exec.run) == "function" then
     local ok, res = pcall(rex.exec.run, argv)
@@ -126,6 +106,68 @@ local function exec_run(argv)
     return nil
   end
   return nil
+end
+
+local cached_local_host = false
+
+local function get_local_host()
+  if cached_local_host ~= false then
+    return cached_local_host
+  end
+  local host = os.getenv("HOSTNAME") or os.getenv("HOST")
+  if type(host) ~= "string" or host == "" then
+    local res = exec_run({ "hostname" })
+    if type(res) == "table" and type(res.stdout) == "string" then
+      host = res.stdout:match("^%s*(.-)%s*$")
+    end
+  end
+  if type(host) == "string" and host ~= "" then
+    cached_local_host = host:lower()
+  else
+    cached_local_host = nil
+  end
+  return cached_local_host
+end
+
+local function is_local_file_authority(authority)
+  local auth = authority:lower()
+  if auth == "" or auth == "localhost" then
+    return true
+  end
+  local host = get_local_host()
+  if not host then
+    return false
+  end
+  local short_auth = auth:gsub("%.local$", "")
+  local short_host = host:gsub("%.local$", "")
+  return auth == host or short_auth == short_host
+end
+
+local function parse_file_url(url)
+  if type(url) ~= "string" then
+    return nil
+  end
+  local authority, path = url:match("^file://([^/]*)(/.*)$")
+  if not authority or not path then
+    return nil
+  end
+  if not is_local_file_authority(authority) then
+    return nil
+  end
+  path = path:gsub("[?#].*$", "")
+  local has_bad_char = false
+  path = path:gsub("%%(%x%x)", function(hex)
+    local b = tonumber(hex, 16)
+    if b == 0 or b < 0x20 or b == 0x7f then
+      has_bad_char = true
+      return ""
+    end
+    return string.char(b)
+  end)
+  if has_bad_char or path:find("[%z\1-\31\127]") then
+    return nil
+  end
+  return path
 end
 
 local function json_escape(s)
@@ -199,6 +241,17 @@ end
 
 local function is_rexeditor_label(label)
   return type(label) == "string" and (label == "rexeditor" or label:sub(1, #label_prefix) == label_prefix)
+end
+
+local function matches_repo_label(label, target_label)
+  if type(label) ~= "string" or type(target_label) ~= "string" or target_label == "" then
+    return false
+  end
+  if label == target_label then
+    return true
+  end
+  local suffix_prefix = target_label .. " ("
+  return label:sub(1, #suffix_prefix) == suffix_prefix
 end
 
 local function get_active_window(ctx)
@@ -313,46 +366,63 @@ local function is_rexeditor_block_in_win(active_win, block_id)
   return false
 end
 
--- Find an existing rexeditor floating layer in the active window:
--- 1) If currently focused on any rexeditor floating layer, return it (to toggle minimize).
--- 2) Otherwise strictly match THIS project's label.
-local function find_existing_float_layer(ctx, target_label, active_win)
+-- Locate an existing rexeditor block in the active window (either floating or tiled).
+local function find_rexeditor_block_anywhere(ctx, target_label, active_win)
   active_win = active_win or get_active_window(ctx)
   if not active_win or type(active_win.layers) ~= "table" then
-    return nil, false
+    return nil, false, nil
   end
 
-  local exact_layer = nil
+  local matched_id, matched_float, matched_layer = nil, false, nil
   for _, layer in ipairs(active_win.layers) do
-    if layer.kind ~= "tiled" and type(layer.blocks) == "table" then
+    if type(layer.blocks) == "table" then
+      local layer_float = layer.kind ~= "tiled"
       for _, blk in ipairs(layer.blocks) do
         if is_rexeditor_label(blk.label) then
           if blk.block_id == ctx.block_id or blk.block_id == active_win.focused_block_id then
-            return layer, true
+            return blk.block_id, layer_float, layer
           end
-          if target_label and blk.label == target_label then
-            exact_layer = layer
+          if not matched_id and matches_repo_label(blk.label, target_label) then
+            matched_id, matched_float, matched_layer = blk.block_id, layer_float, layer
+          end
+        end
+      end
+    end
+  end
+  return matched_id, matched_float, matched_layer
+end
+
+-- Pick a non-rexeditor tiled block in active_win to dock next to when moving float -> split.
+local function find_dock_anchor_block(active_win, exclude_block_id)
+  if not active_win or type(active_win.layers) ~= "table" then
+    return nil
+  end
+
+  local win_focused = active_win.focused_block_id
+  if type(win_focused) == "string" and win_focused ~= "" and
+     win_focused ~= exclude_block_id and not is_rexeditor_block_in_win(active_win, win_focused) then
+    for _, layer in ipairs(active_win.layers) do
+      if layer.kind == "tiled" and type(layer.blocks) == "table" then
+        for _, blk in ipairs(layer.blocks) do
+          if blk.block_id == win_focused then
+            return win_focused
           end
         end
       end
     end
   end
 
-  return exact_layer, false
-end
-
--- Find an existing tiled rexeditor block for THIS project (prevents duplicate splits).
-local function find_existing_tiled_block(ctx, target_label, active_win)
-  active_win = active_win or get_active_window(ctx)
-  if not active_win or type(active_win.layers) ~= "table" then
-    return nil
-  end
-
   for _, layer in ipairs(active_win.layers) do
-    if layer.kind == "tiled" and type(layer.blocks) == "table" then
-      for _, blk in ipairs(layer.blocks) do
-        if target_label and blk.label == target_label then
-          return blk.block_id
+    if layer.kind == "tiled" then
+      if type(layer.focused_block_id) == "string" and layer.focused_block_id ~= "" and
+         layer.focused_block_id ~= exclude_block_id and not is_rexeditor_block_in_win(active_win, layer.focused_block_id) then
+        return layer.focused_block_id
+      end
+      if type(layer.blocks) == "table" then
+        for _, blk in ipairs(layer.blocks) do
+          if blk.block_id and blk.block_id ~= exclude_block_id and not is_rexeditor_label(blk.label) then
+            return blk.block_id
+          end
         end
       end
     end
@@ -369,6 +439,40 @@ function M.setup(user_opts)
       return label_prefix .. id
     end
     return "rexeditor"
+  end
+
+  local function encode_keybindings_json(tbl)
+    if type(tbl) ~= "table" then
+      return nil
+    end
+    local keys = {}
+    for k in pairs(tbl) do
+      if type(k) == "string" and k ~= "" then
+        table.insert(keys, k)
+      end
+    end
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+      local v = tbl[k]
+      if v == false then
+        table.insert(parts, json_escape(k) .. ":false")
+      elseif type(v) == "string" then
+        table.insert(parts, json_escape(k) .. ":" .. json_escape(v))
+      elseif type(v) == "table" then
+        local arr = {}
+        for _, item in ipairs(v) do
+          if type(item) == "string" then
+            table.insert(arr, json_escape(item))
+          end
+        end
+        table.insert(parts, json_escape(k) .. ":[" .. table.concat(arr, ",") .. "]")
+      end
+    end
+    if #parts == 0 then
+      return nil
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
   end
 
   local function rexeditor_block(cwd, ctx, active_win)
@@ -389,6 +493,10 @@ function M.setup(user_opts)
       table.insert(cmd, ctx.block_id)
     end
 
+    if type(config.icons) == "string" and config.icons ~= "" then
+      table.insert(cmd, "--icons")
+      table.insert(cmd, config.icons)
+    end
     if type(config.diff_theme) == "string" and config.diff_theme ~= "" then
       table.insert(cmd, "--diff-theme")
       table.insert(cmd, config.diff_theme)
@@ -419,6 +527,11 @@ function M.setup(user_opts)
           table.insert(cmd, val)
         end
       end
+    end
+    local keybindings_json = encode_keybindings_json(config.keybindings)
+    if keybindings_json then
+      table.insert(cmd, "--keybindings")
+      table.insert(cmd, keybindings_json)
     end
 
     return rex.layout.block({
@@ -472,27 +585,51 @@ function M.setup(user_opts)
     local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
     local active_win = get_active_window(ctx)
-    local existing, is_focused = find_existing_float_layer(ctx, target_label, active_win)
+    local blk_id, is_floating, layer = find_rexeditor_block_anywhere(ctx, target_label, active_win)
 
-    if existing and existing.layer_id then
-      if is_focused and existing.state ~= "minimized" then
-        pcall(rex.session.set_layer_state, {
+    if blk_id then
+      local is_focused = (blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id)
+      if is_floating and layer and layer.layer_id then
+        if is_focused and layer.state ~= "minimized" then
+          pcall(rex.session.set_layer_state, {
+            session_id = ctx.session_id,
+            layer_id = layer.layer_id,
+            state = "minimized",
+          })
+          return
+        end
+
+        record_source_pane(cwd, git_dir, ctx, active_win)
+        local ok_set = pcall(rex.session.set_layer_state, {
           session_id = ctx.session_id,
-          layer_id = existing.layer_id,
-          state = "minimized",
+          layer_id = layer.layer_id,
+          state = "normal",
+          focus = true,
         })
-        return
-      end
-
-      record_source_pane(cwd, git_dir, ctx, active_win)
-      local ok_set = pcall(rex.session.set_layer_state, {
-        session_id = ctx.session_id,
-        layer_id = existing.layer_id,
-        state = "normal",
-        focus = true,
-      })
-      if ok_set then
-        return
+        if ok_set then
+          return
+        end
+      else
+        if is_focused then
+          pcall(rex.session.float_block, {
+            session_id = ctx.session_id,
+            block_id = blk_id,
+            bounds = adaptive_float_bounds(ctx, config, active_win),
+          })
+          pcall(rex.session.focus_block, {
+            session_id = ctx.session_id,
+            block_id = blk_id,
+          })
+          return
+        end
+        record_source_pane(cwd, git_dir, ctx, active_win)
+        local ok_focus = pcall(rex.session.focus_block, {
+          session_id = ctx.session_id,
+          block_id = blk_id,
+        })
+        if ok_focus then
+          return
+        end
       end
     end
 
@@ -512,30 +649,172 @@ function M.setup(user_opts)
     local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
     local active_win = get_active_window(ctx)
-    record_source_pane(cwd, git_dir, ctx, active_win)
-    local existing_block_id = find_existing_tiled_block(ctx, target_label, active_win)
-    if existing_block_id then
-      local ok_focus = pcall(rex.session.focus_block, {
-        session_id = ctx.session_id,
-        block_id = existing_block_id,
-      })
-      if ok_focus then
-        return
+    local blk_id, is_floating, layer = find_rexeditor_block_anywhere(ctx, target_label, active_win)
+
+    if blk_id then
+      local is_focused = (blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id)
+      if is_floating then
+        if layer and layer.state == "minimized" then
+          record_source_pane(cwd, git_dir, ctx, active_win)
+          local anchor_id = find_dock_anchor_block(active_win, blk_id)
+          if anchor_id then
+            local sw = clamp_fraction(config.split_width, 0.58)
+            local before_ratio = math.max(0.20, math.min(0.80, 1.0 - sw))
+            local ok_mv = pcall(rex.session.move_block, {
+              session_id = ctx.session_id,
+              block_id = blk_id,
+              anchor_block_id = anchor_id,
+              direction = "horizontal",
+              side = "after",
+              ratio = before_ratio,
+            })
+            if ok_mv then
+              pcall(rex.session.focus_block, {
+                session_id = ctx.session_id,
+                block_id = blk_id,
+              })
+              return
+            end
+          end
+          if layer.layer_id then
+            local ok_set = pcall(rex.session.set_layer_state, {
+              session_id = ctx.session_id,
+              layer_id = layer.layer_id,
+              state = "normal",
+              focus = true,
+            })
+            if ok_set then
+              return
+            end
+          end
+        else
+          if is_focused and layer and layer.layer_id then
+            pcall(rex.session.set_layer_state, {
+              session_id = ctx.session_id,
+              layer_id = layer.layer_id,
+              state = "minimized",
+            })
+            return
+          end
+          record_source_pane(cwd, git_dir, ctx, active_win)
+          if layer and layer.layer_id then
+            local ok_set = pcall(rex.session.set_layer_state, {
+              session_id = ctx.session_id,
+              layer_id = layer.layer_id,
+              state = "normal",
+              focus = true,
+            })
+            if ok_set then
+              return
+            end
+          end
+        end
+      else
+        if is_focused then
+          local ok_f, res_f = pcall(rex.session.float_block, {
+            session_id = ctx.session_id,
+            block_id = blk_id,
+            bounds = adaptive_float_bounds(ctx, config, active_win),
+          })
+          if ok_f and type(res_f) == "table" and res_f.layer_id then
+            pcall(rex.session.set_layer_state, {
+              session_id = ctx.session_id,
+              layer_id = res_f.layer_id,
+              state = "minimized",
+            })
+            return
+          end
+        end
+        record_source_pane(cwd, git_dir, ctx, active_win)
+        local ok_focus = pcall(rex.session.focus_block, {
+          session_id = ctx.session_id,
+          block_id = blk_id,
+        })
+        if ok_focus then
+          return
+        end
       end
     end
 
-    if type(ctx.block_id) ~= "string" or ctx.block_id == "" then
+    record_source_pane(cwd, git_dir, ctx, active_win)
+    local anchor_id = ctx.block_id
+    if type(anchor_id) ~= "string" or anchor_id == "" then
+      anchor_id = find_dock_anchor_block(active_win, nil)
+    end
+    if type(anchor_id) ~= "string" or anchor_id == "" then
       return
     end
-    local before_ratio = math.max(0.20, math.min(0.80, 1.0 - config.split_width))
+    local sw = clamp_fraction(config.split_width, 0.58)
+    local before_ratio = math.max(0.20, math.min(0.80, 1.0 - sw))
     pcall(rex.session.new_split, {
       session_id = ctx.session_id,
-      anchor_id = ctx.block_id,
+      anchor_id = anchor_id,
       direction = "horizontal",
       side = "after",
       ratio = before_ratio,
       focus = true,
       layout = rexeditor_block(cwd, ctx, active_win),
+    })
+  end
+
+  -- Toggle seamlessly between floating layer and right split without restarting the rexeditor process.
+  local function toggle_float_split(ctx)
+    if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+      return
+    end
+    local cwd, git_dir = resolve_focused_cwd(ctx)
+    local target_label = make_label(cwd)
+    local active_win = get_active_window(ctx)
+    local blk_id, is_floating, layer = find_rexeditor_block_anywhere(ctx, target_label, active_win)
+
+    if not blk_id then
+      if config.default_mode == "float" then
+        open_or_toggle_float(ctx)
+      else
+        open_right_split(ctx)
+      end
+      return
+    end
+
+    record_source_pane(cwd, git_dir, ctx, active_win)
+
+    if is_floating then
+      local anchor_id = find_dock_anchor_block(active_win, blk_id)
+      if anchor_id then
+        local sw = clamp_fraction(config.split_width, 0.58)
+        local before_ratio = math.max(0.20, math.min(0.80, 1.0 - sw))
+        pcall(rex.session.move_block, {
+          session_id = ctx.session_id,
+          block_id = blk_id,
+          anchor_block_id = anchor_id,
+          direction = "horizontal",
+          side = "after",
+          ratio = before_ratio,
+        })
+        pcall(rex.session.focus_block, {
+          session_id = ctx.session_id,
+          block_id = blk_id,
+        })
+      elseif layer and layer.layer_id and layer.state == "minimized" then
+        pcall(rex.session.set_layer_state, {
+          session_id = ctx.session_id,
+          layer_id = layer.layer_id,
+          state = "normal",
+          focus = true,
+        })
+      end
+      return
+    end
+
+    local bounds = adaptive_float_bounds(ctx, config, active_win)
+    pcall(rex.session.float_block, {
+      session_id = ctx.session_id,
+      block_id = blk_id,
+      bounds = bounds,
+    })
+    pcall(rex.session.focus_block, {
+      session_id = ctx.session_id,
+      block_id = blk_id,
     })
   end
 
@@ -553,6 +832,12 @@ function M.setup(user_opts)
   })
 
   rex.action({
+    name = "rexeditor_toggle_dock",
+    title = "rexeditor: Toggle Float / Right Split",
+    run = toggle_float_split,
+  })
+
+  rex.action({
     name = "rexeditor_open",
     title = "rexeditor: Open Diff",
     run = function(ctx)
@@ -566,6 +851,9 @@ function M.setup(user_opts)
 
   if config.keymap then
     rex.bind(config.keymap, "rexeditor_open")
+  end
+  if config.dock_keymap then
+    rex.bind(config.dock_keymap, "rexeditor_toggle_dock")
   end
 end
 

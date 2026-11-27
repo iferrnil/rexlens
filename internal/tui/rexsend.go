@@ -25,12 +25,65 @@ type sourcePaneInfo struct {
 	BlockID   string `json:"block_id"`
 }
 
+func resolveRexBin() (string, error) {
+	bin, err := exec.LookPath("rex")
+	if err == nil {
+		return bin, nil
+	}
+	if dir := strings.TrimSpace(os.Getenv("REX_BIN_DIR")); dir != "" {
+		cand := filepath.Join(dir, "rex")
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return "", err
+}
+
+func isInsideRex() bool {
+	return os.Getenv("REX_BLOCK") != "" || os.Getenv("REX_SESSION") != ""
+}
+
+func querySelfRexSession(ctx context.Context) string {
+	rexBin, err := resolveRexBin()
+	if err != nil {
+		return ""
+	}
+	out, err := exec.CommandContext(ctx, rexBin, "whoami", "--json").Output()
+	if err != nil {
+		return ""
+	}
+	var resp struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return ""
+	}
+	sid := strings.TrimSpace(resp.SessionID)
+	if sid == "" || validateTargetID(sid, "session ID") != nil {
+		return ""
+	}
+	return sid
+}
+
+func resolveSelfRexSession(ctx context.Context, fallbackSession string) string {
+	if s := strings.TrimSpace(os.Getenv("REX_SESSION")); s != "" && validateTargetID(s, "session ID") == nil {
+		return s
+	}
+	if s := strings.TrimSpace(fallbackSession); s != "" && validateTargetID(s, "session ID") == nil {
+		return s
+	}
+	if isInsideRex() {
+		return querySelfRexSession(ctx)
+	}
+	return ""
+}
+
 // loadSourcePane resolves the most recent invoking Rex pane from <git-dir>/rexeditor/source-pane.json
 // when running inside Rex, rejecting self-references and validating recorded blocks against session.view.
 func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock string) (string, string) {
-	selfSession := os.Getenv("REX_SESSION")
 	selfBlock := os.Getenv("REX_BLOCK")
-	inRex := selfSession != "" || (fallbackSession != "" && fallbackBlock != "")
+	inRex := isInsideRex() || (fallbackSession != "" && fallbackBlock != "")
+	selfSession := os.Getenv("REX_SESSION")
 
 	var viewJSON []byte
 	var fetchedView bool
@@ -39,7 +92,7 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 			return viewJSON
 		}
 		fetchedView = true
-		rexBin, err := exec.LookPath("rex")
+		rexBin, err := resolveRexBin()
 		if err != nil {
 			return nil
 		}
@@ -51,6 +104,9 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 	}
 
 	if inRex {
+		if selfSession == "" {
+			selfSession = resolveSelfRexSession(ctx, fallbackSession)
+		}
 		stateDir := snapshot.StateDir(ctx, repoDir)
 		data, err := os.ReadFile(filepath.Join(stateDir, "source-pane.json"))
 		if err == nil {
@@ -70,7 +126,15 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 	}
 
 	if fallbackSession != "" && fallbackBlock != "" && fallbackBlock != selfBlock {
-		return fallbackSession, fallbackBlock
+		if selfSession == "" || fallbackSession != selfSession {
+			return fallbackSession, fallbackBlock
+		}
+		if vj := queryView(selfSession); len(vj) == 0 || blockExistsInView(vj, fallbackBlock) {
+			return fallbackSession, fallbackBlock
+		}
+	}
+	if selfSession == "" && isInsideRex() {
+		selfSession = resolveSelfRexSession(ctx, fallbackSession)
 	}
 	if selfSession != "" && selfBlock != "" {
 		if vj := queryView(selfSession); len(vj) > 0 {
@@ -125,9 +189,9 @@ func formatBracketedPaste(text string) string {
 	return bracketedPasteStart + sanitizePastePayload(text) + bracketedPasteEnd
 }
 
-// sendToRexPane writes text into the target Rex terminal block using the native
-// `rex send` CLI wrapped in bracketed paste.
-func sendToRexPane(ctx context.Context, sessionID, blockID, text string) error {
+// sendToRexPaneWithMode writes text into the target Rex terminal block, optionally
+// disabling bracketed paste framing when the target terminal reports mode 2004 off.
+func sendToRexPaneWithMode(ctx context.Context, sessionID, blockID, text string, useBracketedPaste bool) error {
 	if sessionID == "" || blockID == "" {
 		return errors.New("no Rex source pane configured")
 	}
@@ -140,13 +204,18 @@ func sendToRexPane(ctx context.Context, sessionID, blockID, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("nothing to send")
 	}
-	rexBin, err := exec.LookPath("rex")
+	rexBin, err := resolveRexBin()
 	if err != nil {
 		return fmt.Errorf("rex CLI not found in PATH: %w", err)
 	}
 
+	payload := sanitizePastePayload(text)
+	if useBracketedPaste {
+		payload = formatBracketedPaste(text)
+	}
+
 	cmd := exec.CommandContext(ctx, rexBin, "send", "-s", sessionID, "-b", blockID)
-	cmd.Stdin = strings.NewReader(formatBracketedPaste(text))
+	cmd.Stdin = strings.NewReader(payload)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -159,11 +228,97 @@ func sendToRexPane(ctx context.Context, sessionID, blockID, text string) error {
 	return nil
 }
 
+type rexTerminalModesResp struct {
+	Modes []struct {
+		ANSI   bool   `json:"ansi"`
+		Name   string `json:"name"`
+		Number int    `json:"number"`
+		Set    bool   `json:"set"`
+	} `json:"modes"`
+}
+
+func parseRexTerminalModes(modesJSON []byte) (bool, bool) {
+	var parsed rexTerminalModesResp
+	if err := json.Unmarshal(modesJSON, &parsed); err != nil {
+		return true, false
+	}
+	for _, mode := range parsed.Modes {
+		if (!mode.ANSI && mode.Number == 2004) || mode.Name == "bracketed_paste" {
+			return mode.Set, true
+		}
+	}
+	return true, false
+}
+
+func rexPaneBracketedPaste(ctx context.Context, sessionID, blockID string) (bool, bool) {
+	if validateTargetID(sessionID, "session ID") != nil || validateTargetID(blockID, "block ID") != nil {
+		return true, false
+	}
+	rexBin, err := resolveRexBin()
+	if err != nil {
+		return true, false
+	}
+	out, err := exec.CommandContext(ctx, rexBin, "block", "call", "-s", sessionID, "-b", blockID, "modes", "{}").Output()
+	if err != nil {
+		return true, false
+	}
+	return parseRexTerminalModes(out)
+}
+
+type rexProgramStatusResp struct {
+	Records []struct {
+		App          string `json:"app"`
+		EffectiveApp string `json:"effective_app"`
+		State        string `json:"state"`
+	} `json:"records"`
+}
+
+func parseRexProgramStatus(statusJSON []byte) (string, string, bool) {
+	var parsed rexProgramStatusResp
+	if err := json.Unmarshal(statusJSON, &parsed); err != nil || len(parsed.Records) == 0 {
+		return "", "", false
+	}
+	chosen := parsed.Records[0]
+	for _, rec := range parsed.Records {
+		if rec.State == "working" {
+			chosen = rec
+			break
+		}
+		if rec.State == "blocked" && chosen.State != "working" && chosen.State != "blocked" {
+			chosen = rec
+		}
+	}
+	if strings.TrimSpace(chosen.State) == "" {
+		return "", "", false
+	}
+	app := strings.TrimSpace(chosen.EffectiveApp)
+	if app == "" {
+		app = strings.TrimSpace(chosen.App)
+	}
+	return chosen.State, app, true
+}
+
+func rexPaneProgramStatus(ctx context.Context, sessionID, blockID string) (string, string, bool) {
+	if validateTargetID(sessionID, "session ID") != nil || validateTargetID(blockID, "block ID") != nil {
+		return "", "", false
+	}
+	rexBin, err := resolveRexBin()
+	if err != nil {
+		return "", "", false
+	}
+	out, err := exec.CommandContext(ctx, rexBin, "block", "call", "-s", sessionID, "-b", blockID, "program_status", "{}").Output()
+	if err != nil {
+		return "", "", false
+	}
+	return parseRexProgramStatus(out)
+}
+
 type rexSessionView struct {
 	ActiveWindowID string `json:"active_window_id"`
 	Windows        []struct {
-		WindowID string `json:"window_id"`
-		Layers   []struct {
+		WindowID       string `json:"window_id"`
+		FocusedBlockID string `json:"focused_block_id"`
+		Layers         []struct {
 			LayerID        string `json:"layer_id"`
 			Kind           string `json:"kind"`
 			FocusedBlockID string `json:"focused_block_id"`
@@ -179,6 +334,7 @@ type rexProcEntry struct {
 	ProcessName string   `json:"process_name"`
 	Comm        string   `json:"comm"`
 	Command     string   `json:"command"`
+	Argv0       string   `json:"argv0"`
 	Argv        []string `json:"argv"`
 }
 
@@ -196,13 +352,23 @@ func findPeerBlockID(viewJSON []byte, selfBlockID string) string {
 		return ""
 	}
 	searchWindows := func(activeOnly bool) string {
-		// Pass 1: prefer focused tiled block in window.
+		// Pass 1: prefer focused tiled block in window (window.focused_block_id or legacy layer.focused_block_id).
 		for _, win := range view.Windows {
 			if activeOnly && view.ActiveWindowID != "" && win.WindowID != view.ActiveWindowID {
 				continue
 			}
 			for _, layer := range win.Layers {
-				if layer.Kind == "tiled" && layer.FocusedBlockID != "" && layer.FocusedBlockID != selfBlockID {
+				if layer.Kind != "tiled" {
+					continue
+				}
+				if win.FocusedBlockID != "" && win.FocusedBlockID != selfBlockID {
+					for _, blk := range layer.Blocks {
+						if blk.BlockID == win.FocusedBlockID {
+							return win.FocusedBlockID
+						}
+					}
+				}
+				if layer.FocusedBlockID != "" && layer.FocusedBlockID != selfBlockID {
 					return layer.FocusedBlockID
 				}
 			}
@@ -255,6 +421,7 @@ func parseIdleShellName(procJSON []byte) (string, bool) {
 			raw = proc.Foreground.Argv[0]
 		} else {
 			for _, cand := range []string{
+				proc.Foreground.Argv0,
 				proc.Foreground.Name,
 				proc.Foreground.ProcessName,
 				proc.Foreground.Comm,
@@ -309,11 +476,11 @@ func isRexPaneIdleShell(ctx context.Context, sessionID, blockID string) (string,
 	if err := validateTargetID(blockID, "block ID"); err != nil {
 		return "", false
 	}
-	rexBin, err := exec.LookPath("rex")
+	rexBin, err := resolveRexBin()
 	if err != nil {
 		return "", false
 	}
-	cmd := exec.CommandContext(ctx, rexBin, "block", "call", "-s", sessionID, "-b", blockID, "com.superlogical.terminal.process", "{}")
+	cmd := exec.CommandContext(ctx, rexBin, "block", "call", "-s", sessionID, "-b", blockID, "process", "{}")
 	out, err := cmd.Output()
 	if err != nil {
 		return "", false
@@ -347,12 +514,12 @@ func findSelfFloatLayerID(viewJSON []byte, selfBlockID string) string {
 // minimizeSelfAndFocusSource minimizes this floating rexeditor layer (if running in a Rex float)
 // and returns focus to the invoking agent pane using native `rex api call`. Best-effort only.
 func minimizeSelfAndFocusSource(ctx context.Context, sourceSession, sourceBlock string) bool {
-	rexBin, err := exec.LookPath("rex")
+	rexBin, err := resolveRexBin()
 	if err != nil {
 		return false
 	}
 
-	selfSession := os.Getenv("REX_SESSION")
+	selfSession := resolveSelfRexSession(ctx, sourceSession)
 	selfBlock := os.Getenv("REX_BLOCK")
 	minimized := false
 
