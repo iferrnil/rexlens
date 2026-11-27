@@ -10,8 +10,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/lang/rexeditor/internal/comments"
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/comments"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func (m Model) openCommentCount() int {
@@ -847,14 +847,14 @@ func (m Model) View() tea.View {
 		}
 	}
 	if name := sanitizeSingleLine(filepath.Base(m.repoDir)); name != "" && name != "." && name != "/" {
-		v.WindowTitle = "rexeditor · " + name
+		v.WindowTitle = "rexlens · " + name
 	} else {
-		v.WindowTitle = "rexeditor"
+		v.WindowTitle = "rexlens"
 	}
 	if m.sending {
 		v.ProgramStatus = &tea.ProgramStatus{
 			State:   tea.ProgramStateWorking,
-			App:     "rexeditor",
+			App:     "rexlens",
 			Message: "Sending review to agent",
 		}
 	}
@@ -880,7 +880,7 @@ func (m Model) visibleScopeTabs() []scopeTabDef {
 }
 
 func (m Model) scopeTabAtX(x int) (snapshot.Scope, bool) {
-	cur := ansi.StringWidth(" rexeditor") + 2
+	cur := ansi.StringWidth(" rexlens") + 2
 	for _, sc := range m.visibleScopeTabs() {
 		w := ansi.StringWidth(fmt.Sprintf(" %s:%s ", sc.key, sc.label))
 		if x >= cur && x < cur+w {
@@ -896,7 +896,7 @@ func (m Model) renderHeader() string {
 		title := lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
 			Bold(true).
-			Render(" rexeditor · review")
+			Render(" rexlens · review")
 		fileTag := "  " + lipgloss.NewStyle().
 			Foreground(m.theme.TextPrimary).
 			Bold(true).
@@ -923,7 +923,7 @@ func (m Model) renderHeader() string {
 	title := lipgloss.NewStyle().
 		Foreground(m.theme.Accent).
 		Bold(true).
-		Render(" rexeditor")
+		Render(" rexlens")
 
 	scopes := m.visibleScopeTabs()
 

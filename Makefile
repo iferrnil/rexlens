@@ -1,4 +1,4 @@
-BINARY_NAME := rexeditor
+BINARY_NAME := rexlens
 INSTALL_DIR := $(HOME)/.local/bin
 REX_PLUGIN_DIR := $(HOME)/.config/rex/plugins
 GO := go
@@ -9,21 +9,21 @@ LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
 all: fmt vet test build
 
-## build: Build the rexeditor CLI binary
+## build: Build the rexlens CLI binary
 build:
 	@mkdir -p bin
-	$(GO) build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rexeditor
+	$(GO) build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rexlens
 
-## install: Build and install rexeditor binary and Rex Lua plugin
+## install: Build and install rexlens binary and Rex Lua plugin
 install: build
 	@mkdir -p $(INSTALL_DIR) $(REX_PLUGIN_DIR)
 	rm -f $(INSTALL_DIR)/$(BINARY_NAME)
 	install -m 755 bin/$(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
-	cp rex/rexeditor.lua $(REX_PLUGIN_DIR)/rexeditor.lua
+	cp rex/rexlens.lua $(REX_PLUGIN_DIR)/rexlens.lua
 
-## uninstall: Remove installed rexeditor binary and Rex Lua plugin
+## uninstall: Remove installed rexlens binary and Rex Lua plugin
 uninstall:
-	rm -f $(INSTALL_DIR)/$(BINARY_NAME) $(REX_PLUGIN_DIR)/rexeditor.lua
+	rm -f $(INSTALL_DIR)/$(BINARY_NAME) $(REX_PLUGIN_DIR)/rexlens.lua
 
 ## clean: Remove build and coverage artifacts
 clean:

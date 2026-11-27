@@ -9,8 +9,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/lang/rexeditor/internal/comments"
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/comments"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func TestSidebarExactGeometryAndZeroWrapping(t *testing.T) {

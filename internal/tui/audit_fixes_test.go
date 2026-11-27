@@ -10,7 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func TestViewEnablesFocusReportingAndSidebarFitsExactWidth(t *testing.T) {

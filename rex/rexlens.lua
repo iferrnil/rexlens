@@ -1,12 +1,12 @@
--- Neovim-style Rex plugin module for rexeditor.
--- Installed to ~/.config/rex/plugins/rexeditor.lua via `make install`.
+-- Neovim-style Rex plugin module for rexlens.
+-- Installed to ~/.config/rex/plugins/rexlens.lua via `make install`.
 --
 -- Usage in ~/.config/rex/init.lua:
---   require("plugins.rexeditor").setup({
+--   require("plugins.rexlens").setup({
 --     default_mode = "float",   -- "float" (centered floating layer) | "split" (right pane)
 --     tree_side = "right",      -- "right" | "left" (can also flip live inside TUI with Shift+B)
 --     tree_mode = "all",        -- "all" (full repo tree; toggle live with 'a') | "changed" (changed files only)
---     icons = nil,              -- "unicode" | "nerd" | "none" (nil = use config.json / $REXEDITOR_ICONS / "unicode")
+--     icons = nil,              -- "unicode" | "nerd" | "none" (nil = use config.json / $REXLENS_ICONS / "unicode")
 --     diff_theme = "github",    -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
 --     -- live_watch = true,     -- real-time ~200ms pane updates even while unfocused (default true)
 --     -- watch_debounce_ms = 200,
@@ -30,15 +30,15 @@
 local M = {}
 
 local shell = "com.superlogical.terminal.shell"
-local label_prefix = "rexeditor · "
+local label_prefix = "rexlens · "
 
 local defaults = {
-  bin = "rexeditor",
+  bin = "rexlens",
   default_mode = "float", -- "float" | "split"
   tree_side = "right",    -- "right" | "left"
   tree_mode = "all",      -- "all" | "changed"
-  icons = nil,            -- nil = use config.json / $REXEDITOR_ICONS / "unicode" ("unicode" | "nerd" | "none")
-  diff_theme = nil,       -- nil = use config.json / $REXEDITOR_DIFF_THEME / default ("github")
+  icons = nil,            -- nil = use config.json / $REXLENS_ICONS / "unicode" ("unicode" | "nerd" | "none")
+  diff_theme = nil,       -- nil = use config.json / $REXLENS_DIFF_THEME / default ("github")
   live_watch = nil,       -- nil = use config.json / default (true); set false to disable live watching
   watch_debounce_ms = nil,-- nil = use config.json / default (200)
   colors = {},            -- optional overrides: add_line, add_word, add_gutter, add_sign, del_line, del_word, del_gutter, del_sign
@@ -239,8 +239,8 @@ local function resolve_focused_cwd(ctx)
   return nil, nil
 end
 
-local function is_rexeditor_label(label)
-  return type(label) == "string" and (label == "rexeditor" or label:sub(1, #label_prefix) == label_prefix)
+local function is_rexlens_label(label)
+  return type(label) == "string" and (label == "rexlens" or label:sub(1, #label_prefix) == label_prefix)
 end
 
 local function matches_repo_label(label, target_label)
@@ -350,14 +350,14 @@ local function adaptive_float_bounds(ctx, config, active_win)
   return centered_bounds(fw, fh)
 end
 
-local function is_rexeditor_block_in_win(active_win, block_id)
+local function is_rexlens_block_in_win(active_win, block_id)
   if not active_win or type(active_win.layers) ~= "table" or type(block_id) ~= "string" or block_id == "" then
     return false
   end
   for _, layer in ipairs(active_win.layers) do
     if type(layer.blocks) == "table" then
       for _, blk in ipairs(layer.blocks) do
-        if blk.block_id == block_id and is_rexeditor_label(blk.label) then
+        if blk.block_id == block_id and is_rexlens_label(blk.label) then
           return true
         end
       end
@@ -366,8 +366,8 @@ local function is_rexeditor_block_in_win(active_win, block_id)
   return false
 end
 
--- Locate an existing rexeditor block in the active window (either floating or tiled).
-local function find_rexeditor_block_anywhere(ctx, target_label, active_win)
+-- Locate an existing rexlens block in the active window (either floating or tiled).
+local function find_rexlens_block_anywhere(ctx, target_label, active_win)
   active_win = active_win or get_active_window(ctx)
   if not active_win or type(active_win.layers) ~= "table" then
     return nil, false, nil
@@ -378,7 +378,7 @@ local function find_rexeditor_block_anywhere(ctx, target_label, active_win)
     if type(layer.blocks) == "table" then
       local layer_float = layer.kind ~= "tiled"
       for _, blk in ipairs(layer.blocks) do
-        if is_rexeditor_label(blk.label) then
+        if is_rexlens_label(blk.label) then
           if blk.block_id == ctx.block_id or blk.block_id == active_win.focused_block_id then
             return blk.block_id, layer_float, layer
           end
@@ -392,7 +392,7 @@ local function find_rexeditor_block_anywhere(ctx, target_label, active_win)
   return matched_id, matched_float, matched_layer
 end
 
--- Pick a non-rexeditor tiled block in active_win to dock next to when moving float -> split.
+-- Pick a non-rexlens tiled block in active_win to dock next to when moving float -> split.
 local function find_dock_anchor_block(active_win, exclude_block_id)
   if not active_win or type(active_win.layers) ~= "table" then
     return nil
@@ -400,7 +400,7 @@ local function find_dock_anchor_block(active_win, exclude_block_id)
 
   local win_focused = active_win.focused_block_id
   if type(win_focused) == "string" and win_focused ~= "" and
-     win_focused ~= exclude_block_id and not is_rexeditor_block_in_win(active_win, win_focused) then
+     win_focused ~= exclude_block_id and not is_rexlens_block_in_win(active_win, win_focused) then
     for _, layer in ipairs(active_win.layers) do
       if layer.kind == "tiled" and type(layer.blocks) == "table" then
         for _, blk in ipairs(layer.blocks) do
@@ -415,12 +415,12 @@ local function find_dock_anchor_block(active_win, exclude_block_id)
   for _, layer in ipairs(active_win.layers) do
     if layer.kind == "tiled" then
       if type(layer.focused_block_id) == "string" and layer.focused_block_id ~= "" and
-         layer.focused_block_id ~= exclude_block_id and not is_rexeditor_block_in_win(active_win, layer.focused_block_id) then
+         layer.focused_block_id ~= exclude_block_id and not is_rexlens_block_in_win(active_win, layer.focused_block_id) then
         return layer.focused_block_id
       end
       if type(layer.blocks) == "table" then
         for _, blk in ipairs(layer.blocks) do
-          if blk.block_id and blk.block_id ~= exclude_block_id and not is_rexeditor_label(blk.label) then
+          if blk.block_id and blk.block_id ~= exclude_block_id and not is_rexlens_label(blk.label) then
             return blk.block_id
           end
         end
@@ -438,7 +438,7 @@ function M.setup(user_opts)
     if id and id ~= "" then
       return label_prefix .. id
     end
-    return "rexeditor"
+    return "rexlens"
   end
 
   local function encode_keybindings_json(tbl)
@@ -475,7 +475,7 @@ function M.setup(user_opts)
     return "{" .. table.concat(parts, ",") .. "}"
   end
 
-  local function rexeditor_block(cwd, ctx, active_win)
+  local function rexlens_block(cwd, ctx, active_win)
     local cmd = { config.bin, "ui", "--tree", config.tree_side, "--tree-mode", config.tree_mode }
     local opts = { command = cmd }
 
@@ -486,7 +486,7 @@ function M.setup(user_opts)
     end
     if type(ctx) == "table" and type(ctx.session_id) == "string" and ctx.session_id ~= "" and
        type(ctx.block_id) == "string" and ctx.block_id ~= "" and
-       not is_rexeditor_block_in_win(active_win, ctx.block_id) then
+       not is_rexlens_block_in_win(active_win, ctx.block_id) then
       table.insert(cmd, "--source-session")
       table.insert(cmd, ctx.session_id)
       table.insert(cmd, "--source-block")
@@ -545,7 +545,7 @@ function M.setup(user_opts)
     if not cwd or cwd == "" or type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" or type(ctx.block_id) ~= "string" or ctx.block_id == "" then
       return
     end
-    if is_rexeditor_block_in_win(active_win, ctx.block_id) then
+    if is_rexlens_block_in_win(active_win, ctx.block_id) then
       return
     end
     if not git_dir or git_dir == "" then
@@ -556,7 +556,7 @@ function M.setup(user_opts)
       return
     end
 
-    local state_dir = git_dir .. "/rexeditor"
+    local state_dir = git_dir .. "/rexlens"
     exec_run({ "mkdir", "-p", "--", state_dir })
 
     local target = state_dir .. "/source-pane.json"
@@ -585,7 +585,7 @@ function M.setup(user_opts)
     local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
     local active_win = get_active_window(ctx)
-    local blk_id, is_floating, layer = find_rexeditor_block_anywhere(ctx, target_label, active_win)
+    local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
 
     if blk_id then
       local is_focused = (blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id)
@@ -638,7 +638,7 @@ function M.setup(user_opts)
       session_id = ctx.session_id,
       bounds = adaptive_float_bounds(ctx, config, active_win),
       focus = true,
-      layout = rexeditor_block(cwd, ctx, active_win),
+      layout = rexlens_block(cwd, ctx, active_win),
     })
   end
 
@@ -649,7 +649,7 @@ function M.setup(user_opts)
     local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
     local active_win = get_active_window(ctx)
-    local blk_id, is_floating, layer = find_rexeditor_block_anywhere(ctx, target_label, active_win)
+    local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
 
     if blk_id then
       local is_focused = (blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id)
@@ -753,11 +753,11 @@ function M.setup(user_opts)
       side = "after",
       ratio = before_ratio,
       focus = true,
-      layout = rexeditor_block(cwd, ctx, active_win),
+      layout = rexlens_block(cwd, ctx, active_win),
     })
   end
 
-  -- Toggle seamlessly between floating layer and right split without restarting the rexeditor process.
+  -- Toggle seamlessly between floating layer and right split without restarting the rexlens process.
   local function toggle_float_split(ctx)
     if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
       return
@@ -765,7 +765,7 @@ function M.setup(user_opts)
     local cwd, git_dir = resolve_focused_cwd(ctx)
     local target_label = make_label(cwd)
     local active_win = get_active_window(ctx)
-    local blk_id, is_floating, layer = find_rexeditor_block_anywhere(ctx, target_label, active_win)
+    local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
 
     if not blk_id then
       if config.default_mode == "float" then
@@ -820,26 +820,26 @@ function M.setup(user_opts)
 
   -- Rex requires custom action names in init.lua to have NO dots.
   rex.action({
-    name = "rexeditor_float",
-    title = "rexeditor: Toggle Floating Diff Pane",
+    name = "rexlens_float",
+    title = "rexlens: Toggle Floating Diff Pane",
     run = open_or_toggle_float,
   })
 
   rex.action({
-    name = "rexeditor_split",
-    title = "rexeditor: Open Right Split Diff Pane",
+    name = "rexlens_split",
+    title = "rexlens: Open Right Split Diff Pane",
     run = open_right_split,
   })
 
   rex.action({
-    name = "rexeditor_toggle_dock",
-    title = "rexeditor: Toggle Float / Right Split",
+    name = "rexlens_toggle_dock",
+    title = "rexlens: Toggle Float / Right Split",
     run = toggle_float_split,
   })
 
   rex.action({
-    name = "rexeditor_open",
-    title = "rexeditor: Open Diff",
+    name = "rexlens_open",
+    title = "rexlens: Open Diff",
     run = function(ctx)
       if config.default_mode == "float" then
         open_or_toggle_float(ctx)
@@ -850,10 +850,10 @@ function M.setup(user_opts)
   })
 
   if config.keymap then
-    rex.bind(config.keymap, "rexeditor_open")
+    rex.bind(config.keymap, "rexlens_open")
   end
   if config.dock_keymap then
-    rex.bind(config.dock_keymap, "rexeditor_toggle_dock")
+    rex.bind(config.dock_keymap, "rexlens_toggle_dock")
   end
 end
 

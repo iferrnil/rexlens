@@ -11,7 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func TestParseRexTerminalModesAndProgramStatus(t *testing.T) {
@@ -182,7 +182,7 @@ func TestViewProgramStatusNativeBubbleTea(t *testing.T) {
 
 	m.sending = true
 	v := m.View()
-	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateWorking || v.ProgramStatus.App != "rexeditor" {
+	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateWorking || v.ProgramStatus.App != "rexlens" {
 		t.Fatalf("expected native working ProgramStatus while sending, got %+v", v.ProgramStatus)
 	}
 }

@@ -9,7 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func (m Model) statusColor(st string) color.Color {

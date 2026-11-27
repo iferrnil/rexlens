@@ -1,8 +1,8 @@
-# AGENTS.md — rexeditor
+# AGENTS.md — rexlens
 
 Before any Go coding, review, debugging, troubleshooting, or setup task, load the `samber/cc-skills-golang@golang-how-to` skill first — it routes to whichever other Go skills the task needs.
 
-`rexeditor` 是为 **Rex 终端** 构建的纯 Go 单静态二进制 Diff 展示与 AI Agent（`agy` / `claude` / `codex`）审查浮窗/侧边栏；**不做代码编辑器或 LSP 客户端**。
+`rexlens` 是为 **Rex 终端** 构建的纯 Go 单静态二进制 Diff 展示与 AI Agent（`agy` / `claude` / `codex`）审查浮窗/侧边栏；**不做代码编辑器或 LSP 客户端**。
 
 ## 常用命令
 
@@ -11,8 +11,8 @@ make fmt      # gofmt -s -w .
 make vet      # go vet ./...
 make test     # go test -v -race ./...
 make lint     # golangci-lint run ./...
-make build    # 编译 bin/rexeditor
-make install  # 安装到 ~/.local/bin/rexeditor 与 ~/.config/rex/plugins/rexeditor.lua
+make build    # 编译 bin/rexlens
+make install  # 安装到 ~/.local/bin/rexlens 与 ~/.config/rex/plugins/rexlens.lua
 ```
 
 ## 演进原则与红线

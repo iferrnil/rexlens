@@ -1,4 +1,4 @@
-// Package fsatomic provides the single atomic file-write gateway for rexeditor.
+// Package fsatomic provides the single atomic file-write gateway for rexlens.
 // All engine-side modifications (e.g. hunk revert, batch patches) MUST go through WriteFile.
 package fsatomic
 
@@ -62,7 +62,7 @@ func WriteFile(req WriteRequest) (WriteResult, error) {
 	}
 
 	dir := filepath.Dir(req.Path)
-	tmp, err := os.CreateTemp(dir, ".rexeditor-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".rexlens-*.tmp")
 	if err != nil {
 		return WriteResult{}, fmt.Errorf("creating temp file in %q: %w", dir, err)
 	}

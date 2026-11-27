@@ -1,4 +1,4 @@
-// Command rexeditor is the agent collaboration CLI engine for the Rex IDE workspace.
+// Command rexlens is the agent collaboration CLI engine for the Rex IDE workspace.
 package main
 
 import (
@@ -21,7 +21,7 @@ func execute() int {
 	defer stop()
 
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "rexeditor: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "rexlens: %v\n", err)
 		return 1
 	}
 

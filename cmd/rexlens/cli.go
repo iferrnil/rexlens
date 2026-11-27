@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lang/rexeditor/internal/hook"
-	"github.com/lang/rexeditor/internal/snapshot"
-	"github.com/lang/rexeditor/internal/tui"
+	"github.com/lang/rexlens/internal/hook"
+	"github.com/lang/rexlens/internal/snapshot"
+	"github.com/lang/rexlens/internal/tui"
 )
 
 var errUnknownCommand = errors.New("unknown command")
@@ -53,7 +53,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 
 func bindThemeFlags(fs *flag.FlagSet) *tui.ThemeConfig {
 	cfg := &tui.ThemeConfig{}
-	fs.StringVar(&cfg.DiffTheme, "diff-theme", os.Getenv("REXEDITOR_DIFF_THEME"), "diff color preset: github|catppuccin|tokyo|nord|minimal")
+	fs.StringVar(&cfg.DiffTheme, "diff-theme", os.Getenv("REXLENS_DIFF_THEME"), "diff color preset: github|catppuccin|tokyo|nord|minimal")
 	fs.StringVar(&cfg.Colors.AddLine, "add-line-bg", "", "hex background for added lines (or \"none\")")
 	fs.StringVar(&cfg.Colors.AddWord, "add-word-bg", "", "hex background for added words (or \"none\")")
 	fs.StringVar(&cfg.Colors.AddGutter, "add-gutter-bg", "", "hex background for added line gutter (or \"none\")")
@@ -101,10 +101,10 @@ func runUI(ctx context.Context, args []string, stderr io.Writer) error {
 	repoDir := fs.String("repo", ".", "path to git repository")
 	treeSide := fs.String("tree", string(tui.TreeRight), "file tree position: left|right")
 	treeMode := fs.String("tree-mode", "all", "file tree content: all|changed")
-	iconsFlag := fs.String("icons", os.Getenv("REXEDITOR_ICONS"), "sidebar icon style: unicode|nerd|none")
-	sourceSession := fs.String("source-session", os.Getenv("REXEDITOR_SOURCE_SESSION"), "Rex session ID of the invoking pane")
-	sourceBlock := fs.String("source-block", os.Getenv("REXEDITOR_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
-	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXEDITOR_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
+	iconsFlag := fs.String("icons", os.Getenv("REXLENS_ICONS"), "sidebar icon style: unicode|nerd|none")
+	sourceSession := fs.String("source-session", os.Getenv("REXLENS_SOURCE_SESSION"), "Rex session ID of the invoking pane")
+	sourceBlock := fs.String("source-block", os.Getenv("REXLENS_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
+	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXLENS_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
 	cliTheme := bindThemeFlags(fs)
 	cliWatch := bindWatchFlags(fs)
 	cliKeys := fs.String("keybindings", "", "optional JSON object overriding TUI keybindings")
@@ -151,9 +151,9 @@ func runReview(ctx context.Context, args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	sourceSession := fs.String("source-session", os.Getenv("REXEDITOR_SOURCE_SESSION"), "Rex session ID of the invoking pane")
-	sourceBlock := fs.String("source-block", os.Getenv("REXEDITOR_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
-	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXEDITOR_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
+	sourceSession := fs.String("source-session", os.Getenv("REXLENS_SOURCE_SESSION"), "Rex session ID of the invoking pane")
+	sourceBlock := fs.String("source-block", os.Getenv("REXLENS_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
+	sourceTmuxPane := fs.String("source-tmux-pane", os.Getenv("REXLENS_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
 	cliTheme := bindThemeFlags(fs)
 	cliWatch := bindWatchFlags(fs)
 	cliKeys := fs.String("keybindings", "", "optional JSON object overriding TUI keybindings")
@@ -165,7 +165,7 @@ func runReview(ctx context.Context, args []string, stderr io.Writer) error {
 		return fmt.Errorf("parsing review flags: %w", err)
 	}
 	if fs.NArg() < 1 {
-		return errors.New("review requires a file path: rexeditor review <file>")
+		return errors.New("review requires a file path: rexlens review <file>")
 	}
 
 	absFile, err := filepath.Abs(fs.Arg(0))
@@ -237,7 +237,7 @@ func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	repoDir := fs.String("repo", ".", "path to git repository")
 
 	if err := fs.Parse(args); err != nil {
-		_, _ = fmt.Fprintf(stderr, "rexeditor hook flag warning: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "rexlens hook flag warning: %v\n", err)
 		for i, a := range args {
 			if a == "agy" || a == "--agent=agy" || (a == "--agent" && i+1 < len(args) && args[i+1] == "agy") {
 				_, _ = fmt.Fprintln(stdout, "{}")
@@ -255,7 +255,7 @@ func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error
 
 	// Hook discipline: never block or fail the agent harness; diagnostics go to stderr.
 	if err := hook.Handle(hookCtx, req); err != nil {
-		_, _ = fmt.Fprintf(stderr, "rexeditor hook warning: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "rexlens hook warning: %v\n", err)
 	}
 	if req.Agent == hook.AgentAgy {
 		// agy expects valid JSON on stdout from lifecycle hooks.
@@ -283,7 +283,7 @@ func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	resolvedRepo := snapshot.ResolveRepoRoot(ctx, *repoDir)
 	exePath, err := os.Executable()
 	if err != nil {
-		exePath = "rexeditor"
+		exePath = "rexlens"
 	}
 
 	var targets []hook.Agent
@@ -320,12 +320,12 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "rexeditor - Rex translucent Diff viewer & Agent review sidebar")
+	_, _ = fmt.Fprintln(w, "rexlens - Rex translucent Diff viewer & Agent review sidebar")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Usage:")
-	_, _ = fmt.Fprintln(w, "  rexeditor [ui]     [--scope last-turn|uncommitted|branch] [--tree left|right] [--tree-mode all|changed] [--diff-theme github|catppuccin|tokyo|nord|minimal] [--repo PATH]")
-	_, _ = fmt.Fprintln(w, "  rexeditor review   <file>")
-	_, _ = fmt.Fprintln(w, "  rexeditor hook     --agent agy|claude|codex --event turn-start|turn-end [--repo PATH]")
-	_, _ = fmt.Fprintln(w, "  rexeditor install  --agent agy|claude|codex|all [--dry-run] [--repo PATH]")
-	_, _ = fmt.Fprintln(w, "  rexeditor version")
+	_, _ = fmt.Fprintln(w, "  rexlens [ui]     [--scope last-turn|uncommitted|branch] [--tree left|right] [--tree-mode all|changed] [--diff-theme github|catppuccin|tokyo|nord|minimal] [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexlens review   <file>")
+	_, _ = fmt.Fprintln(w, "  rexlens hook     --agent agy|claude|codex --event turn-start|turn-end [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexlens install  --agent agy|claude|codex|all [--dry-run] [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexlens version")
 }

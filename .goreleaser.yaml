@@ -1,15 +1,15 @@
 version: 2
 
-project_name: rexeditor
+project_name: rexlens
 
 before:
   hooks:
     - go mod tidy
 
 builds:
-  - id: rexeditor
-    main: ./cmd/rexeditor
-    binary: rexeditor
+  - id: rexlens
+    main: ./cmd/rexlens
+    binary: rexlens
     env:
       - CGO_ENABLED=0
     goos:
@@ -27,7 +27,7 @@ archives:
       - tar.gz
     files:
       - README.md
-      - rex/rexeditor.lua
+      - rex/rexlens.lua
 
 checksum:
   name_template: checksums.txt

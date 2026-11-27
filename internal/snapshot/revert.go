@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lang/rexeditor/internal/fsatomic"
+	"github.com/lang/rexlens/internal/fsatomic"
 )
 
 // RevertHunk applies the reverse patch of a single hunk to the working tree file
@@ -222,7 +222,7 @@ func applyReversePatchInTemp(ctx context.Context, relPath string, content []byte
 	if err != nil {
 		return nil, err
 	}
-	tmpDir, err := os.MkdirTemp("", "rexeditor-revert-*")
+	tmpDir, err := os.MkdirTemp("", "rexlens-revert-*")
 	if err != nil {
 		return nil, fmt.Errorf("creating temp revert dir: %w", err)
 	}

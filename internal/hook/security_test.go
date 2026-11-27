@@ -21,7 +21,7 @@ func TestInstallHandlesJSONNullCoLocatedHooksAndQuotedPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	binWithSpace := "/Users/Jane Doe/bin/rex'editor"
+	binWithSpace := "/Users/Jane Doe/bin/rex'lens"
 	if _, err := Install(InstallOptions{RepoDir: repo, Agent: AgentClaude, BinaryPath: binWithSpace}); err != nil {
 		t.Fatalf("install on null JSON failed: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestInstallHandlesJSONNullCoLocatedHooksAndQuotedPaths(t *testing.T) {
 	wrapper := ups[0].(map[string]any)
 	list := wrapper["hooks"].([]any)
 	cmdStr := list[0].(map[string]any)["command"].(string)
-	wantPrefix := `'/Users/Jane Doe/bin/rex'\''editor' hook --agent claude --event turn-start`
+	wantPrefix := `'/Users/Jane Doe/bin/rex'\''lens' hook --agent claude --event turn-start`
 	if cmdStr != wantPrefix {
 		t.Fatalf("expected shell-quoted binary path %q, got %q", wantPrefix, cmdStr)
 	}
@@ -63,7 +63,7 @@ func TestInstallHandlesJSONNullCoLocatedHooksAndQuotedPaths(t *testing.T) {
 		t.Fatalf("expected co-located user hook preserved, got:\n%s", string(afterRaw))
 	}
 	if cnt := strings.Count(string(afterRaw), "event turn-start"); cnt != 1 {
-		t.Fatalf("expected idempotent single rexeditor turn-start hook, got %d", cnt)
+		t.Fatalf("expected idempotent single rexlens turn-start hook, got %d", cnt)
 	}
 
 	// Edge 3: agy config is literal JSON `null`.

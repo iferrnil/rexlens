@@ -9,8 +9,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/lang/rexeditor/internal/comments"
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/comments"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func TestAsyncLoadSeqDiscardsStaleAndHandlesTrimmedGrep(t *testing.T) {
@@ -161,7 +161,7 @@ func TestStitchFullFileDiffDeletionHunkPlacement(t *testing.T) {
 
 func TestLoadSourcePaneGuardsOutsideRexAndSelfBlock(t *testing.T) {
 	repo := t.TempDir()
-	stateDir := filepath.Join(repo, ".git", "rexeditor")
+	stateDir := filepath.Join(repo, ".git", "rexlens")
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ import (
 	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/alecthomas/chroma/v2/styles"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 type rgbaKey struct {

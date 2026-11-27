@@ -25,7 +25,7 @@ const (
 	maxEventPaths   = 64
 )
 
-// EventKind distinguishes source-tree edits from Git/rexeditor metadata updates.
+// EventKind distinguishes source-tree edits from Git/rexlens metadata updates.
 type EventKind string
 
 // Supported watcher event kinds.
@@ -242,7 +242,7 @@ func (w *Watcher) addGitDirWatches(baseDir string) {
 	candidates := []string{
 		baseDir,
 		filepath.Join(baseDir, "refs"),
-		filepath.Join(baseDir, "rexeditor"),
+		filepath.Join(baseDir, "rexlens"),
 	}
 	for _, dir := range candidates {
 		info, err := os.Lstat(dir)
@@ -568,9 +568,9 @@ func (w *Watcher) handleGitMetaEvent(ev fsnotify.Event, gitBase, clean string) (
 		w.pruneCoreSubtree(clean)
 	}
 
-	// Dynamically add core metadata subdirs created after startup (e.g. .git/rexeditor, refs/heads/a/b).
+	// Dynamically add core metadata subdirs created after startup (e.g. .git/rexlens, refs/heads/a/b).
 	emittedNewState := false
-	if ev.Has(fsnotify.Create) && (relSlash == "rexeditor" || relSlash == "refs" || relSlash == "refs/heads" || strings.HasPrefix(relSlash, "refs/heads/")) {
+	if ev.Has(fsnotify.Create) && (relSlash == "rexlens" || relSlash == "refs" || relSlash == "refs/heads" || strings.HasPrefix(relSlash, "refs/heads/")) {
 		if info, statErr := os.Lstat(clean); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 			_ = filepath.WalkDir(clean, func(path string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil || !d.IsDir() || d.Type()&os.ModeSymlink != 0 {
@@ -584,7 +584,7 @@ func (w *Watcher) handleGitMetaEvent(ev fsnotify.Event, gitBase, clean string) (
 				}
 				return nil
 			})
-			if relSlash == "rexeditor" {
+			if relSlash == "rexlens" {
 				for _, f := range []string{"turns.json", "comments.json"} {
 					if _, statFileErr := os.Stat(filepath.Join(clean, f)); statFileErr == nil {
 						emittedNewState = true
@@ -604,7 +604,7 @@ func (w *Watcher) handleGitMetaEvent(ev fsnotify.Event, gitBase, clean string) (
 
 	switch relSlash {
 	case "HEAD", "index", "packed-refs", "MERGE_HEAD", "REBASE_HEAD", "FETCH_HEAD", "CHERRY_PICK_HEAD", "ORIG_HEAD",
-		"rexeditor/turns.json", "rexeditor/comments.json":
+		"rexlens/turns.json", "rexlens/comments.json":
 		return EventGitMeta, relSlash, true
 	}
 	if strings.HasPrefix(relSlash, "refs/heads/") {

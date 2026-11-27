@@ -1,10 +1,10 @@
 # Rex Host Integration Contract
 
-在修改 `rex/rexeditor.lua`、`internal/tui/rexsend.go` 或涉及 Rex 宿主交互时阅读本文档。
+在修改 `rex/rexlens.lua`、`internal/tui/rexsend.go` 或涉及 Rex 宿主交互时阅读本文档。
 
 ## 宿主边界
 
-- 宿主编排全部写在 `rex/rexeditor.lua`（纯 Rex Lua 配置），**禁止 patch Rex 二进制**。
+- 宿主编排全部写在 `rex/rexlens.lua`（纯 Rex Lua 配置），**禁止 patch Rex 二进制**。
 - TUI 内部键位不抢占 `Cmd` 组合键（留给 Rex 宿主编排）。
 
 ## Rex 运行时与 API 避坑
@@ -21,5 +21,5 @@
 
 ## 本地部署与生效校验
 
-- `make install`：同步编译产物到 `~/.local/bin/rexeditor` 并复制 `rex/rexeditor.lua` 到 `~/.config/rex/plugins/rexeditor.lua`。
-- 修改 `rex/rexeditor.lua` 并 `make install` 后，可执行 `rex api call server.config_reload "{}"` 验证配置重载无诊断报错（`diagnostics: []`）。
+- `make install`：同步编译产物到 `~/.local/bin/rexlens` 并复制 `rex/rexlens.lua` 到 `~/.config/rex/plugins/rexlens.lua`。
+- 修改 `rex/rexlens.lua` 并 `make install` 后，可执行 `rex api call server.config_reload "{}"` 验证配置重载无诊断报错（`diagnostics: []`）。

@@ -1,4 +1,4 @@
-module github.com/lang/rexeditor
+module github.com/lang/rexlens
 
 go 1.26.0
 

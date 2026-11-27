@@ -11,9 +11,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/lang/rexeditor/internal/comments"
-	"github.com/lang/rexeditor/internal/snapshot"
-	"github.com/lang/rexeditor/internal/watch"
+	"github.com/lang/rexlens/internal/comments"
+	"github.com/lang/rexlens/internal/snapshot"
+	"github.com/lang/rexlens/internal/watch"
 )
 
 const (
@@ -139,10 +139,10 @@ type Options struct {
 	TreeSide       TreeSide
 	TreeMode       string            // "all" | "changed"
 	Icons          string            // "unicode" | "nerd" | "none"
-	SourceSession  string            // optional Rex session ID of the pane that invoked rexeditor
-	SourceBlock    string            // optional Rex block ID of the pane that invoked rexeditor
+	SourceSession  string            // optional Rex session ID of the pane that invoked rexlens
+	SourceBlock    string            // optional Rex block ID of the pane that invoked rexlens
 	SourceTmuxPane string            // optional tmux pane ID of the invoking pane
-	ReviewFile     string            // optional single file path for `rexeditor review <file>` mode
+	ReviewFile     string            // optional single file path for `rexlens review <file>` mode
 	MemoryComments bool              // keep comments purely in memory (zero disk writes)
 	Theme          ThemeConfig       // optional diff palette preset & custom colors
 	Watch          WatchConfig       // real-time filesystem watcher configuration
@@ -1847,7 +1847,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if len(m.turns) == 0 {
-			m.statusMsg = "No Per Turn snapshots yet (optional: rexeditor install --agent agy)"
+			m.statusMsg = "No Per Turn snapshots yet (optional: rexlens install --agent agy)"
 			return m, nil
 		}
 		return m.switchScope(snapshot.ScopeLastTurn)

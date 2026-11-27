@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lang/rexeditor/internal/fsatomic"
+	"github.com/lang/rexlens/internal/fsatomic"
 )
 
 // emptyTreeHash is Git's well-known SHA-1 for an empty tree object.
@@ -62,7 +62,7 @@ type FileChange struct {
 	Hunks     []Hunk   `json:"hunks"`
 }
 
-// DiffSummary is the top-level JSON payload emitted by `rexeditor diff`.
+// DiffSummary is the top-level JSON payload emitted by `rexlens diff`.
 type DiffSummary struct {
 	Scope          Scope        `json:"scope"`
 	BaseRef        string       `json:"baseRef,omitempty"`
@@ -86,7 +86,7 @@ type TurnRecord struct {
 	EndedAt   time.Time `json:"endedAt,omitempty"`
 }
 
-// TurnHistory persists per-repository turn snapshots under <repo>/.git/rexeditor/turns.json.
+// TurnHistory persists per-repository turn snapshots under <repo>/.git/rexlens/turns.json.
 type TurnHistory struct {
 	Turns []TurnRecord `json:"turns"`
 }
@@ -128,7 +128,7 @@ func resolveRepoContext(ctx context.Context, dir string) repoContext {
 	return repoContext{
 		root:     root,
 		gitDir:   gitDir,
-		stateDir: filepath.Join(gitDir, "rexeditor"),
+		stateDir: filepath.Join(gitDir, "rexlens"),
 	}
 }
 
@@ -144,7 +144,7 @@ func GitDir(ctx context.Context, repoDir string) string {
 	return resolveRepoContext(ctx, repoDir).gitDir
 }
 
-// StateDir returns <git-dir>/rexeditor for repoDir, properly isolating Git worktrees
+// StateDir returns <git-dir>/rexlens for repoDir, properly isolating Git worktrees
 // (where .git is a file pointing to .git/worktrees/<name>) and nested subdirectories.
 func StateDir(ctx context.Context, repoDir string) string {
 	return resolveRepoContext(ctx, repoDir).stateDir
@@ -160,7 +160,7 @@ func HeadHash(ctx context.Context, repoDir string) string {
 }
 
 // ComputeFingerprint returns a fast, lightweight digest of HEAD + working-tree status +
-// size/mtime of every dirty file + rexeditor state files (turns/comments) so editing an
+// size/mtime of every dirty file + rexlens state files (turns/comments) so editing an
 // already-modified file immediately invalidates the fingerprint while idle repos stay cheap.
 func ComputeFingerprint(ctx context.Context, repoDir string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -231,7 +231,7 @@ func CaptureTree(ctx context.Context, repoDir string) (string, error) {
 }
 
 func captureTree(ctx context.Context, rc repoContext) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "rexeditor-index-*")
+	tmpDir, err := os.MkdirTemp("", "rexlens-index-*")
 	if err != nil {
 		return "", fmt.Errorf("creating temp git index dir: %w", err)
 	}
@@ -268,7 +268,7 @@ func captureTree(ctx context.Context, rc repoContext) (string, error) {
 	return strings.TrimSpace(tree), nil
 }
 
-// RecordTurnStart appends a new turn baseline snapshot to <git-dir>/rexeditor/turns.json under a file lock.
+// RecordTurnStart appends a new turn baseline snapshot to <git-dir>/rexlens/turns.json under a file lock.
 func RecordTurnStart(ctx context.Context, repoDir string, agent ...string) (TurnRecord, error) {
 	rc := resolveRepoContext(ctx, repoDir)
 	agentName := ""
@@ -709,7 +709,7 @@ func diffBaseBlobVsWorktreeFile(ctx context.Context, root, baseRef, relPath stri
 		}, true
 	}
 
-	tmpDir, err := os.MkdirTemp("", "rexeditor-nodiff-*")
+	tmpDir, err := os.MkdirTemp("", "rexlens-nodiff-*")
 	if err != nil {
 		return buildUntrackedFileChange(root, relPath)
 	}

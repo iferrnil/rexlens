@@ -12,9 +12,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/lang/rexeditor/internal/comments"
-	"github.com/lang/rexeditor/internal/fsatomic"
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/comments"
+	"github.com/lang/rexlens/internal/fsatomic"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func (m Model) selectedRowBounds() (int, int) {

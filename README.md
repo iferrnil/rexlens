@@ -1,4 +1,4 @@
-# rexeditor
+# rexlens
 
 **A pure-Go, zero-intrusion terminal Diff viewer & AI coding-agent review sidebar/popup for Rex (with `tmux` and standalone terminal support).**  
 为 **Rex 终端** 构建的纯 Go 单静态二进制 Diff 展示与 AI Agent 代码审查浮窗/侧边栏（原生兼容 `agy`、`Claude Code`、`Codex CLI`，同时支持 `tmux` 与普通终端独立运行）。不做代码编辑器、不引入 LSP、不魔改 Rex。
@@ -6,29 +6,29 @@
 - **3 Focused Scopes (+ Optional `4:Turns`)**: `1:Changes`（主力工作台）· `2:Commits`（只读历史）· `3:Branch`（PR 终审，对比 `main`/`master`）· 有回合快照时自动显示 `4:Turns`
 - **Live ~200ms Watch**: Adaptive `fsnotify` watcher with FD budget limits, single-flight reload queue, and cursor-anchored unfocused live redraw (keeps your place even while working in the adjacent Agent pane)
 - **Agent Review Loop**: Line/multi-line comments (`issue` / `question` / `suggestion` / `nit`) + general comments + `[sent]` anti-duplicate lifecycle + idle-shell guard + bracketed paste back into `agy` / `claude` / `codex` (`rex send` / `tmux paste-buffer`)
-- **Plan / Doc Review**: `rexeditor review PLAN.md` works inside or outside Git repos (purely in-memory outside Git)
+- **Plan / Doc Review**: `rexlens review PLAN.md` works inside or outside Git repos (purely in-memory outside Git)
 - **Zero-Intrusion Guarantee**: Never touches `.git/index`, never edits `AGENTS.md` or source files on its own
 
 ---
 
 ## 零侵入承诺与全量文件/配置清单
 
-`rexeditor` 遵循 **零项目侵入、零系统侵入、写入路径全部透明可卸载** 原则：
+`rexlens` 遵循 **零项目侵入、零系统侵入、写入路径全部透明可卸载** 原则：
 
 ### 1. 本机安装产物（无常驻后台进程、无 LaunchAgent、无全局环境变量污染）
 | 路径 | 用途 | 清理方式 |
 | --- | --- | --- |
-| `~/.local/bin/rexeditor` | 单静态二进制程序 | `make uninstall` 或 `rm ~/.local/bin/rexeditor` |
-| `~/.config/rex/plugins/rexeditor.lua` | Rex 快捷键与浮窗编排插件 | `make uninstall` 或 `rm ~/.config/rex/plugins/rexeditor.lua` |
-| `~/.config/rex/init.lua` | 你手动引入的一行 `require("plugins.rexeditor").setup(...)` | 删除该行并重载 Rex |
+| `~/.local/bin/rexlens` | 单静态二进制程序 | `make uninstall` 或 `rm ~/.local/bin/rexlens` |
+| `~/.config/rex/plugins/rexlens.lua` | Rex 快捷键与浮窗编排插件 | `make uninstall` 或 `rm ~/.config/rex/plugins/rexlens.lua` |
+| `~/.config/rex/init.lua` | 你手动引入的一行 `require("plugins.rexlens").setup(...)` | 删除该行并重载 Rex |
 
 ### 2. 日常使用时保存的数据（全部位于目标仓库 `.git/` 内部，Git 自动忽略，不污染工作区）
 | 路径 | 何时创建 | 用途 |
 | --- | --- | --- |
-| `<git-dir>/rexeditor/comments.json` | 仅在你按 `c` 添加评论时 | 保存你的审查评论（行号、代码片段、sha256 锚点、状态、意图标签） |
-| `<git-dir>/rexeditor/source-pane.json` | 在 Rex 中唤起/切回浮窗时 | 记录最新来源面板 ID，确保 `m → s` 精准回填到当前 `agy` 面板 |
-| `<git-dir>/rexeditor/turns.json` | 仅在显式配置并触发 `hook` 时 | 记录每轮快照的 Git tree hash（最多保留 50 轮） |
-| `/tmp/rexeditor-*` | 拍快照或单块回滚瞬间 | 临时索引与补丁验证目录，用完立即删除 |
+| `<git-dir>/rexlens/comments.json` | 仅在你按 `c` 添加评论时 | 保存你的审查评论（行号、代码片段、sha256 锚点、状态、意图标签） |
+| `<git-dir>/rexlens/source-pane.json` | 在 Rex 中唤起/切回浮窗时 | 记录最新来源面板 ID，确保 `m → s` 精准回填到当前 `agy` 面板 |
+| `<git-dir>/rexlens/turns.json` | 仅在显式配置并触发 `hook` 时 | 记录每轮快照的 Git tree hash（最多保留 50 轮） |
+| `/tmp/rexlens-*` | 拍快照或单块回滚瞬间 | 临时索引与补丁验证目录，用完立即删除 |
 
 ### 3. 明确**绝不触碰**的东西
 - **绝不修改你的 Git 暂存区（`.git/index`）**；
@@ -38,9 +38,9 @@
 ### 4. 完整卸载
 ```bash
 make uninstall
-# 然后从 ~/.config/rex/init.lua 删除 require("plugins.rexeditor") 一行即可
+# 然后从 ~/.config/rex/init.lua 删除 require("plugins.rexlens") 一行即可
 # 如需同时清除某个仓库下的评论/快照元数据：
-rm -rf /path/to/repo/.git/rexeditor
+rm -rf /path/to/repo/.git/rexlens
 ```
 
 ---
@@ -55,7 +55,7 @@ make install
 在 `~/.config/rex/init.lua` 中加入：
 
 ```lua
-require("plugins.rexeditor").setup({
+require("plugins.rexlens").setup({
   default_mode = "float",   -- "float"（居中自适应浮窗）| "split"（右侧分屏）
   tree_side = "right",      -- "right" | "left"
   tree_mode = "all",        -- "all"（全仓目录树，可用 a 切仅变更）| "changed"（仅变更文件）
@@ -67,7 +67,7 @@ require("plugins.rexeditor").setup({
   --   del_line = "#2c161b", del_word = "#6e2736", del_gutter = "#3f1d25", del_sign = "#f85149",
   -- },
   keymap = "cmd+shift+f",   -- 唤起 / 最小化 / 恢复
-  -- dock_keymap = "cmd+shift+d", -- 可选：浮窗 <-> 右侧分屏不断进程无缝切换（或面板里调用 rexeditor_toggle_dock）
+  -- dock_keymap = "cmd+shift+d", -- 可选：浮窗 <-> 右侧分屏不断进程无缝切换（或面板里调用 rexlens_toggle_dock）
   -- keybindings = {        -- 可选：自定义 TUI 内部快捷键（传 false/{} 即禁用）
   --   quickOpen = { "ctrl+f" },
   --   repoSearch = { "ctrl+g" },
@@ -78,20 +78,20 @@ require("plugins.rexeditor").setup({
 })
 ```
 
-非 Rex 环境或独立 CLI 使用也可在 `~/.config/rexeditor/config.json` 配置全局配色（`diffTheme` 与 `colors`）、实时监听（`liveWatch`、`watchDebounceMs`）以及 TUI 快捷键映射（`keybindings`，同时保留 `ctrl+c`、`esc`、`enter` 与方向键作为安全兜底）；在 TUI 中也可随时按 `:` 执行 **`Cycle Diff Color Theme`** 实时切换预览预设。
+非 Rex 环境或独立 CLI 使用也可在 `~/.config/rexlens/config.json` 配置全局配色（`diffTheme` 与 `colors`）、实时监听（`liveWatch`、`watchDebounceMs`）以及 TUI 快捷键映射（`keybindings`，同时保留 `ctrl+c`、`esc`、`enter` 与方向键作为安全兜底）；在 TUI 中也可随时按 `:` 执行 **`Cycle Diff Color Theme`** 实时切换预览预设。
 
 ### tmux 浮窗使用（非 Rex 环境）
 ```tmux
 # 在 ~/.tmux.conf 绑定快捷键以 popup 唤起（m → s 自动回填到来源 tmux pane）：
 bind-key R display-popup -E -w 90% -h 90% -d "#{pane_current_path}" \
-  "rexeditor ui --source-tmux-pane #{pane_id}"
+  "rexlens ui --source-tmux-pane #{pane_id}"
 ```
 
 ---
 
 ## 常用快捷键
 
-- **`Cmd+Shift+F`**：在任意 Rex 面板唤起 / 最小化 / 恢复 `rexeditor`（分屏与浮窗状态均可原地收起与拉回，支持可选 `rexeditor_toggle_dock` / `dock_keymap` 不断进程切换布局；回填 Agent 面板时自动自适应终端粘贴模式并提示忙态）
+- **`Cmd+Shift+F`**：在任意 Rex 面板唤起 / 最小化 / 恢复 `rexlens`（分屏与浮窗状态均可原地收起与拉回，支持可选 `rexlens_toggle_dock` / `dock_keymap` 不断进程切换布局；回填 Agent 面板时自动自适应终端粘贴模式并提示忙态）
 - **`h/j/k/l`** 或方向键：移动、折叠/展开目录、左右滚动（`0` 重置横滚）；**`Enter`**：打开文件或展开自动折叠的大型锁文件 / 生成文件 Diff
 - **`/`**：文内搜索（`n`/`N` 跳下/上一个匹配，非搜索态时跳改动段；在目录树面板按 `/` 筛选文件）；**`{` / `}`**：直接跳上/下一段改动（不受搜索词影响）；**`Ctrl+P`**：快速筛选文件树；**`Ctrl+G`**：全仓搜索；**`Ctrl+O`**：返回上一跳
 - **`1` / `2` / `3`**（或顶部标签鼠标点击）：切换 `Changes` / `Commits`（只读历史） / `Branch`（PR 终审，仅展示分支变更文件）；启用 Hook 时自动显示 **`4:Turns`**；**`,` / `.`**：切换上/下一条 Commit 或 Turn
@@ -105,10 +105,10 @@ bind-key R display-popup -E -w 90% -h 90% -d "#{pane_current_path}" \
 
 ---
 
-## 单文件 / Plan 方案批注模式（`rexeditor review`）
+## 单文件 / Plan 方案批注模式（`rexlens review`）
 
 ```bash
-rexeditor review PLAN.md
+rexlens review PLAN.md
 ```
 
 在不依赖 Git Diff 的情况下直接审阅任意文件或 Agent 生成的方案文档：
@@ -124,6 +124,6 @@ rexeditor review PLAN.md
 仅当你希望在某个仓库启用按轮次自动记录 `Per Turn` 快照时，可先用 `--dry-run` 预览将写入的文件路径，确认后再执行（不会修改 `AGENTS.md`）：
 
 ```bash
-rexeditor install --agent agy --dry-run --repo /path/to/repo
-rexeditor install --agent agy --repo /path/to/repo
+rexlens install --agent agy --dry-run --repo /path/to/repo
+rexlens install --agent agy --repo /path/to/repo
 ```

@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 // Agent identifies a supported coding agent CLI.

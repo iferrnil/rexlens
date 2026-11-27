@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 const (
@@ -78,7 +78,7 @@ func resolveSelfRexSession(ctx context.Context, fallbackSession string) string {
 	return ""
 }
 
-// loadSourcePane resolves the most recent invoking Rex pane from <git-dir>/rexeditor/source-pane.json
+// loadSourcePane resolves the most recent invoking Rex pane from <git-dir>/rexlens/source-pane.json
 // when running inside Rex, rejecting self-references and validating recorded blocks against session.view.
 func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock string) (string, string) {
 	selfBlock := os.Getenv("REX_BLOCK")
@@ -511,7 +511,7 @@ func findSelfFloatLayerID(viewJSON []byte, selfBlockID string) string {
 	return ""
 }
 
-// minimizeSelfAndFocusSource minimizes this floating rexeditor layer (if running in a Rex float)
+// minimizeSelfAndFocusSource minimizes this floating rexlens layer (if running in a Rex float)
 // and returns focus to the invoking agent pane using native `rex api call`. Best-effort only.
 func minimizeSelfAndFocusSource(ctx context.Context, sourceSession, sourceBlock string) bool {
 	rexBin, err := resolveRexBin()
@@ -615,7 +615,7 @@ func sendToTmuxPane(ctx context.Context, paneID, text string) error {
 		return fmt.Errorf("tmux CLI not found in PATH: %w", err)
 	}
 
-	bufName := fmt.Sprintf("rexeditor-%d-%d", os.Getpid(), time.Now().UnixNano())
+	bufName := fmt.Sprintf("rexlens-%d-%d", os.Getpid(), time.Now().UnixNano())
 	loadCmd := exec.CommandContext(ctx, tmuxBin, "load-buffer", "-b", bufName, "-")
 	loadCmd.Stdin = strings.NewReader(sanitized)
 	var stderr bytes.Buffer

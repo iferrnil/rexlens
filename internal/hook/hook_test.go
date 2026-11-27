@@ -15,7 +15,7 @@ func TestInstallDryRunWritesNothingAndNeverTouchesAgentsMD(t *testing.T) {
 	res, err := Install(InstallOptions{
 		RepoDir:    repo,
 		Agent:      AgentAgy,
-		BinaryPath: "/usr/local/bin/rexeditor",
+		BinaryPath: "/usr/local/bin/rexlens",
 		DryRun:     true,
 	})
 	if err != nil {
@@ -54,7 +54,7 @@ func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 			res, err := Install(InstallOptions{
 				RepoDir:    repo,
 				Agent:      agent,
-				BinaryPath: "/usr/local/bin/rexeditor",
+				BinaryPath: "/usr/local/bin/rexlens",
 			})
 			if err != nil {
 				t.Fatalf("Install(%s) failed: %v", agent, err)
@@ -68,7 +68,7 @@ func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 		}
 	}
 
-	// Verify Claude config preserved existing permissions and non-rexeditor hooks without duplicating rexeditor.
+	// Verify Claude config preserved existing permissions and non-rexlens hooks without duplicating rexlens.
 	claudeData, err := os.ReadFile(filepath.Join(repo, ".claude", "settings.local.json"))
 	if err != nil {
 		t.Fatalf("read claude settings: %v", err)
@@ -77,8 +77,8 @@ func TestInstallIdempotentForAllThreeAgents(t *testing.T) {
 	if !strings.Contains(claudeText, "echo keep-me") || !strings.Contains(claudeText, "permissions") {
 		t.Fatalf("expected existing claude settings preserved, got:\n%s", claudeText)
 	}
-	if got := strings.Count(claudeText, "rexeditor hook --agent claude --event turn-end"); got != 1 {
-		t.Fatalf("expected exactly 1 rexeditor Stop hook, got %d:\n%s", got, claudeText)
+	if got := strings.Count(claudeText, "rexlens hook --agent claude --event turn-end"); got != 1 {
+		t.Fatalf("expected exactly 1 rexlens Stop hook, got %d:\n%s", got, claudeText)
 	}
 
 	// Verify AGENTS.md was NOT modified at all (zero project-doc intrusion).
@@ -103,7 +103,7 @@ func TestHandleRejectsAfterEditAndWritesNoLastEvent(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unsupported hook event") {
 		t.Fatalf("expected unsupported hook event error for after-edit, got %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(repo, ".git", "rexeditor", "last-event")); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(repo, ".git", "rexlens", "last-event")); !os.IsNotExist(statErr) {
 		t.Fatalf("expected no last-event file created, got statErr=%v", statErr)
 	}
 }

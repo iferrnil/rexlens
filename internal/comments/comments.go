@@ -1,4 +1,4 @@
-// Package comments manages the file-based review comment contract under .git/rexeditor/comments.json.
+// Package comments manages the file-based review comment contract under .git/rexlens/comments.json.
 package comments
 
 import (
@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/lang/rexeditor/internal/fsatomic"
+	"github.com/lang/rexlens/internal/fsatomic"
 )
 
 // Side indicates which side of a diff a comment is anchored to.
@@ -91,7 +91,7 @@ type Comment struct {
 	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
-// Store persists comments in <repo>/.git/rexeditor/comments.json or strictly in memory.
+// Store persists comments in <repo>/.git/rexlens/comments.json or strictly in memory.
 type Store struct {
 	filePath string
 	mu       sync.Mutex
@@ -124,7 +124,7 @@ func (s *Store) IsMemory() bool {
 	return s != nil && s.memory
 }
 
-// resolveGitStateDir locates <git-dir>/rexeditor, handling GIT_DIR env var, standard repos,
+// resolveGitStateDir locates <git-dir>/rexlens, handling GIT_DIR env var, standard repos,
 // Git worktrees (.git file with "gitdir: ..."), and nested subdirectories.
 func resolveGitStateDir(startDir string) string {
 	if gd := strings.TrimSpace(os.Getenv("GIT_DIR")); gd != "" {
@@ -133,11 +133,11 @@ func resolveGitStateDir(startDir string) string {
 				gd = abs
 			}
 		}
-		return filepath.Join(filepath.Clean(gd), "rexeditor")
+		return filepath.Join(filepath.Clean(gd), "rexlens")
 	}
 	abs, err := filepath.Abs(startDir)
 	if err != nil {
-		return filepath.Join(startDir, ".git", "rexeditor")
+		return filepath.Join(startDir, ".git", "rexlens")
 	}
 
 	cur := abs
@@ -146,7 +146,7 @@ func resolveGitStateDir(startDir string) string {
 		info, statErr := os.Stat(dotGit)
 		if statErr == nil {
 			if info.IsDir() {
-				return filepath.Join(dotGit, "rexeditor")
+				return filepath.Join(dotGit, "rexlens")
 			}
 			// Git worktree or submodule: .git is a file containing "gitdir: <path>".
 			if data, readErr := os.ReadFile(dotGit); readErr == nil {
@@ -156,7 +156,7 @@ func resolveGitStateDir(startDir string) string {
 					if !filepath.IsAbs(target) {
 						target = filepath.Join(cur, target)
 					}
-					return filepath.Join(filepath.Clean(target), "rexeditor")
+					return filepath.Join(filepath.Clean(target), "rexlens")
 				}
 			}
 		}
@@ -168,7 +168,7 @@ func resolveGitStateDir(startDir string) string {
 		cur = parent
 	}
 
-	return filepath.Join(startDir, ".git", "rexeditor")
+	return filepath.Join(startDir, ".git", "rexlens")
 }
 
 // Path returns the backing JSON file path.
@@ -234,7 +234,7 @@ func (s *Store) Save(items []Comment) error {
 		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
 			Path:    s.filePath,
 			Content: payload,
-			Actor:   "rexeditor",
+			Actor:   "rexlens",
 		})
 		if err != nil {
 			return fmt.Errorf("writing comments file: %w", err)
@@ -295,7 +295,7 @@ func (s *Store) Update(mutate func([]Comment) ([]Comment, bool, error)) error {
 		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
 			Path:    s.filePath,
 			Content: payload,
-			Actor:   "rexeditor",
+			Actor:   "rexlens",
 		})
 		return err
 	})

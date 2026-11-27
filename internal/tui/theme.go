@@ -60,7 +60,7 @@ func NormalizeWatchConfig(cfg WatchConfig) WatchConfig {
 	return cfg
 }
 
-// UserConfig represents the optional JSON configuration loaded from ~/.config/rexeditor/config.json.
+// UserConfig represents the optional JSON configuration loaded from ~/.config/rexlens/config.json.
 type UserConfig struct {
 	DiffTheme       string            `json:"diffTheme,omitempty"`
 	Icons           string            `json:"icons,omitempty"`
@@ -236,11 +236,11 @@ func MergeThemeConfig(base, override ThemeConfig) ThemeConfig {
 	return out
 }
 
-// LoadUserConfig reads optional settings from $XDG_CONFIG_HOME/rexeditor/config.json
-// or ~/.config/rexeditor/config.json. Missing or invalid configs return zero UserConfig.
+// LoadUserConfig reads optional settings from $XDG_CONFIG_HOME/rexlens/config.json
+// or ~/.config/rexlens/config.json. Missing or invalid configs return zero UserConfig.
 func LoadUserConfig() UserConfig {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		if cfg, ok := loadUserConfigFile(filepath.Join(xdg, "rexeditor", "config.json")); ok {
+		if cfg, ok := loadUserConfigFile(filepath.Join(xdg, "rexlens", "config.json")); ok {
 			return cfg
 		}
 	}
@@ -248,12 +248,12 @@ func LoadUserConfig() UserConfig {
 	if err != nil || home == "" {
 		return UserConfig{}
 	}
-	cfg, _ := loadUserConfigFile(filepath.Join(home, ".config", "rexeditor", "config.json"))
+	cfg, _ := loadUserConfigFile(filepath.Join(home, ".config", "rexlens", "config.json"))
 	return cfg
 }
 
 // LoadUserThemeConfig reads optional diff theme settings from
-// $XDG_CONFIG_HOME/rexeditor/config.json or ~/.config/rexeditor/config.json.
+// $XDG_CONFIG_HOME/rexlens/config.json or ~/.config/rexlens/config.json.
 // Never creates or modifies files; missing or invalid configs return zero ThemeConfig.
 func LoadUserThemeConfig() ThemeConfig {
 	return LoadUserConfig().Theme()

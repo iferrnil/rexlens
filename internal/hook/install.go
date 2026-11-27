@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lang/rexeditor/internal/fsatomic"
+	"github.com/lang/rexlens/internal/fsatomic"
 )
 
 // InstallOptions configures opt-in lifecycle hook installation for a coding agent.
@@ -32,7 +32,7 @@ type InstallResult struct {
 func Install(opts InstallOptions) (InstallResult, error) {
 	binaryPath := opts.BinaryPath
 	if binaryPath == "" {
-		binaryPath = "rexeditor"
+		binaryPath = "rexlens"
 	}
 
 	res := InstallResult{
@@ -85,7 +85,7 @@ func installLockPath(cfgPath string) string {
 	if len(sum) > 16 {
 		sum = sum[:16]
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("rexeditor-install-%d-%s.lock", os.Getuid(), sum))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("rexlens-install-%d-%s.lock", os.Getuid(), sum))
 }
 
 func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, includeMatcher bool) error {
@@ -160,7 +160,7 @@ func filterWrapperEntry(entry any) (any, bool) {
 	}
 	keptHooks := make([]any, 0, len(rawHooks))
 	for _, h := range rawHooks {
-		if !hookIsRexeditor(h) {
+		if !hookIsRexlens(h) {
 			keptHooks = append(keptHooks, h)
 		}
 	}
@@ -178,7 +178,7 @@ func filterWrapperEntry(entry any) (any, bool) {
 	return cloned, true
 }
 
-func hookIsRexeditor(h any) bool {
+func hookIsRexlens(h any) bool {
 	hm, ok := h.(map[string]any)
 	if !ok {
 		return false
@@ -187,7 +187,7 @@ func hookIsRexeditor(h any) bool {
 	if !ok {
 		return false
 	}
-	if strings.Contains(cmd, "rexeditor") && strings.Contains(cmd, " hook ") {
+	if strings.Contains(cmd, "rexlens") && strings.Contains(cmd, " hook ") {
 		return true
 	}
 	return strings.Contains(cmd, " hook --agent ") && strings.Contains(cmd, "--event turn-")
@@ -236,7 +236,7 @@ func mergeAgyHooks(cfgPath, binaryPath string) error {
 		quotedBin := shellQuote(binaryPath)
 		// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
 		// so --repo .. targets the repository root directly.
-		root["rexeditor"] = map[string]any{
+		root["rexlens"] = map[string]any{
 			"PreInvocation": []any{
 				map[string]any{
 					"type":    "command",

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lang/rexeditor/internal/fsatomic"
+	"github.com/lang/rexlens/internal/fsatomic"
 )
 
 func waitForEvent(t *testing.T, ch <-chan Event, timeout time.Duration) Event {
@@ -45,9 +45,9 @@ func TestWatcherCoalescesEditsAndDetectsAtomicAndGitMeta(t *testing.T) {
 
 	repo := t.TempDir()
 	gitDir := filepath.Join(repo, ".git")
-	rexDir := filepath.Join(gitDir, "rexeditor")
+	rexDir := filepath.Join(gitDir, "rexlens")
 	if err := os.MkdirAll(rexDir, 0o755); err != nil {
-		t.Fatalf("mkdir rexeditor dir: %v", err)
+		t.Fatalf("mkdir rexlens dir: %v", err)
 	}
 	if err := os.MkdirAll(filepath.Join(repo, "node_modules", "pkg"), 0o755); err != nil {
 		t.Fatalf("mkdir node_modules: %v", err)

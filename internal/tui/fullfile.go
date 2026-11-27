@@ -1,6 +1,6 @@
 package tui
 
-import "github.com/lang/rexeditor/internal/snapshot"
+import "github.com/lang/rexlens/internal/snapshot"
 
 type stitchedLine struct {
 	line         snapshot.DiffLine

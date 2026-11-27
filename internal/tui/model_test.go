@@ -12,9 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/lang/rexeditor/internal/comments"
-	"github.com/lang/rexeditor/internal/snapshot"
-	"github.com/lang/rexeditor/internal/watch"
+	"github.com/lang/rexlens/internal/comments"
+	"github.com/lang/rexlens/internal/snapshot"
+	"github.com/lang/rexlens/internal/watch"
 )
 
 func TestModelResponsiveLayoutAndTreeSideToggle(t *testing.T) {
@@ -965,7 +965,7 @@ func TestReviewSingleFileModeInMemoryZeroDiskIntrusion(t *testing.T) {
 	m = next.(Model)
 
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "rexeditor · review") || !strings.Contains(view, "PLAN.md") || !strings.Contains(view, "in-memory") {
+	if !strings.Contains(view, "rexlens · review") || !strings.Contains(view, "PLAN.md") || !strings.Contains(view, "in-memory") {
 		t.Fatalf("expected review header in view, got:\n%s", view)
 	}
 
@@ -1283,9 +1283,9 @@ func TestMouseDragSelectHeaderTabClickAndOverlayWheel(t *testing.T) {
 	}
 
 	// Click 3:Branch header tab on Y=0 switches scope to ScopeBranch.
-	// Title " rexeditor" (10) + "  " (2) = 12;
-	// Tab 1 " 1:Changes " (11) + " " (1) = 24;
-	// Tab 2 " 2:Commits " (11) + " " (1) = 36 -> Tab 3 " 3:Branch " starts at X=36.
+	// Title " rexlens" (8) + "  " (2) = 10;
+	// Tab 1 " 1:Changes " (11) + " " (1) = 22;
+	// Tab 2 " 2:Commits " (11) + " " (1) = 34 -> Tab 3 " 3:Branch " starts at X=34.
 	next, cmd := m.Update(tea.MouseClickMsg{X: 38, Y: 0, Button: tea.MouseLeft})
 	m = next.(Model)
 	if m.scope != snapshot.ScopeBranch || cmd == nil {

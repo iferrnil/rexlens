@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lang/rexeditor/internal/snapshot"
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 type treeNode struct {
