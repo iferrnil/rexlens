@@ -1,25 +1,29 @@
 # Rex Host Integration Contract
 
-在修改 `rex/rexlens.lua`、`internal/tui/rexsend.go` 或涉及 Rex 宿主交互时阅读本文档。
+Read this document before modifying `rex/rexlens.lua`, `internal/tui/rexsend.go`, or any Rex host interaction.
 
-## 宿主边界
+## Host Boundaries
 
-- 宿主编排全部写在 `rex/rexlens.lua`（纯 Rex Lua 配置），**禁止 patch Rex 二进制**。
-- TUI 内部键位不抢占 `Cmd` 组合键（留给 Rex 宿主编排）。
+- Implement all host orchestration in `rex/rexlens.lua` using pure Rex Lua APIs. **Never patch the Rex binary.**
+- Do not bind `Cmd` key combinations inside the TUI — reserve them for Rex host orchestration.
 
-## Rex 运行时与 API 避坑
+## Runtime & API Gotchas
 
-- **环境变量与可执行文件解析**：Rex 向面板注入 `REX_BLOCK`、`REX_SERVER`、`REX_BIN_DIR`（不一定存在 `REX_SESSION`）。判断宿主环境与解析 `rex` 二进制须兼容 `REX_BLOCK` 与 `$REX_BIN_DIR/rex`，会话 ID 缺失时通过 `rex whoami --json` 回退解析。
-- **单测环境隔离**：在 Rex 终端内运行 `go test` 时会继承宿主 `REX_*` 环境变量；涉及 Rex 探测的单测**必须**使用 `t.Setenv` 显式清空或设定 `REX_BLOCK` / `REX_SESSION` / `REX_BIN_DIR`，防止环境污染。
-- **CLI vs Lua 方法名差异**：
-  - 命令行 `rex block call` 使用**短方法名**（如 `process`、`modes`、`program_status`）。
-  - Lua 插件 `rex.call` 使用完整命名空间（如 `com.superlogical.terminal.*`）。
-- **焦点与跨层查重模型**：
-  - 当前焦点块位于窗口级 `window.focused_block_id`（而非 `layer` 上）。
-  - 分屏模式下被最小化的面板会被 Rex 移至 `floating` 层（`state == "minimized"`），因此复用查找必须跨所有层（`tiled` + `floating`）扫描，避免重复创建面板。
-- **发送前按需探测**：向对端 Agent 面板发送评论前，通过并发短超时探测 `process`（空闲 shell 保护）、`modes`（DEC 2004 自适应 Bracketed Paste）与 `program_status`（Agent 忙态温和提示）。
+- **Environment variables & binary resolution:** Rex injects `REX_BLOCK`, `REX_SERVER`, and `REX_BIN_DIR` into terminal panes (`REX_SESSION` is not guaranteed to be set). Detect Rex and resolve the `rex` binary using `REX_BLOCK` and `$REX_BIN_DIR/rex`, falling back to `rex whoami --json` when the session ID is missing.
+- **Unit test environment isolation:** Running `go test` inside a Rex terminal inherits host `REX_*` environment variables. Any test exercising Rex detection **must** explicitly clear or set `REX_BLOCK`, `REX_SESSION`, and `REX_BIN_DIR` via `t.Setenv` to prevent host leakage.
+- **CLI vs. Lua method naming:**
+  - CLI `rex block call` expects **short method names** (e.g., `process`, `modes`, `program_status`).
+  - Lua `rex.call` expects **fully qualified namespaces** (e.g., `com.superlogical.terminal.*`).
+- **Focus & cross-layer deduplication:**
+  - The focused block ID lives at the window level (`window.focused_block_id`), not on individual layers.
+  - Minimizing a split pane moves it to a `floating` layer with `state == "minimized"`. Always scan across **all** layers (`tiled` + `floating`) when looking up an existing `rexlens` block to avoid spawning duplicates.
+- **On-demand pre-send probes:** Before pasting comments into the target agent pane, run concurrent short-timeout probes for `process` (idle-shell guard), `modes` (DEC 2004 adaptive Bracketed Paste), and `program_status` (gentle busy-agent warning).
 
-## 本地部署与生效校验
+## Local Deployment & Reload Verification
 
-- `make install`：同步编译产物到 `~/.local/bin/rexlens` 并复制 `rex/rexlens.lua` 到 `~/.config/rex/plugins/rexlens.lua`。
-- 修改 `rex/rexlens.lua` 并 `make install` 后，可执行 `rex api call server.config_reload "{}"` 验证配置重载无诊断报错（`diagnostics: []`）。
+- Run `make install` to build and copy `bin/rexlens` to `~/.local/bin/rexlens` and `rex/rexlens.lua` to `~/.config/rex/plugins/rexlens.lua`.
+- After updating `rex/rexlens.lua` and running `make install`, verify config reload succeeds cleanly (`diagnostics: []`):
+
+```bash
+rex api call server.config_reload "{}"
+```
