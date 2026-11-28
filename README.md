@@ -1,42 +1,69 @@
+<div align="center">
+
 # rexlens
 
-**A pure-Go, zero-intrusion terminal Diff viewer & AI coding-agent review sidebar/popup for [Rex](https://github.com/nicobao/rex) (with `tmux` and standalone terminal support).**  
-为 **Rex 终端** 构建的纯 Go 单静态二进制 Diff 展示与 AI Agent 代码审查浮窗/侧边栏（原生兼容 `agy`、`Claude Code`、`Codex CLI`，同时支持 `tmux` 与普通终端独立运行）。不做代码编辑器、不引入 LSP、不魔改 Rex。
+**A pure-Go, zero-intrusion terminal Diff viewer & AI coding-agent review popup/sidebar for [Rex](https://www.superlogical.com/rex)**  
+*Built for live review loops with `agy`, `Claude Code`, and `Codex CLI` — with native `tmux` and standalone terminal support.*
 
-- **3+1 Scopes**：`1:Changes`（主力工作台）· `2:Commits`（只读提交历史）· `3:Branch`（PR 终审，支持基准分支切换）· 安装 Hook 后自动出现 `4:Turns`（按轮次快照）
-- **Translucent Floating UI**：基于 Bubble Tea v2 + Lip Gloss v2 透明画布（SGR 49）与居中半透叠加模态框（`:` 命令面板、`?` 帮助、`m` 评论列表、`Ctrl+G` 全仓搜索、Branch Base 选择器）
-- **Live ~200ms Watch**：自适应 `fsnotify` 监听（FD 预算控制、single-flight 队列），AI 在旁窗编辑时失焦静默重绘并锚定当前阅读行，不抢焦点、不跳光标
-- **Agent Review Loop**：单行 / 多行可视化评论（`issue` / `question` / `suggestion` / `nit`）+ 全局总评 + `[sent]` 防重复状态闭环 + 空闲 shell 保护 + Bracketed Paste 自动回填到 `agy` / `claude` / `codex`
-- **Review Efficiency**：`Space` 标已审 `✓` 自动跳下一个未审文件（文件改后自动失效）· `H` 隐藏已审 · `O` 按 `! C T G` 风险或改动量排序 · `/` 树持久过滤 · `Ctrl+P` 单次快跳
-- **Diff / Pipe / Doc Review**：支持 `rexlens diff A..B`、`git diff | rexlens`、`gh pr diff | rexlens`、`rexlens review PLAN.md` 与 `--stdout-comments` 阻塞导出门禁
-- **Zero-Intrusion Guarantee**：绝不修改用户真实 Git 暂存区（`.git/index`），绝不私自改动 `AGENTS.md` 或源码
+**English** · [简体中文](./README.zh-CN.md)
+
+[![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](./LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey?style=flat-square)](#installation--setup)
+[![Zero CGO](https://img.shields.io/badge/Binary-Single%20Static%20%28CGO__ENABLED%3D0%29-blue?style=flat-square)](#development--benchmarks)
+
+</div>
 
 ---
 
-## 目录
+## Why rexlens?
 
-- [安装与配置](#安装与配置)
-  - [1. 源码构建与安装（Rex 推荐）](#1-源码构建与安装rex-推荐)
-  - [2. 非 Rex / 独立终端配置 (`config.json`)](#2-非-rex--独立终端配置-configjson)
-  - [3. tmux 浮窗接入](#3-tmux-浮窗接入)
-- [使用教程](#使用教程)
-  - [场景一：AI Agent 边写边审与一键回填闭环](#场景一ai-agent-边写边审与一键回填闭环)
-  - [场景二：大改动 PR / Branch 终审工作流](#场景二大改动-pr--branch-终审工作流)
-  - [场景三：独立范围对比、管道 Diff 与导出门禁](#场景三独立范围对比管道-diff-与导出门禁)
-  - [场景四：Plan / Markdown 方案文档批注 (`rexlens review`)](#场景四plan--markdown-方案文档批注-rexlens-review)
-  - [场景五：可选按轮次快照 Hook (`4:Turns`)](#场景五可选按轮次快照-hook-4turns)
-- [快捷键速查](#快捷键速查)
-- [零侵入承诺与全量文件清单](#零侵入承诺与全量文件清单)
-- [开发与性能验证](#开发与性能验证)
+When coding alongside AI agents in the terminal, reviewing diffs shouldn't require switching to a browser, polluting your repo, or fighting an IDE. `rexlens` is a single static binary focused strictly on **fast diff reading and structured review feedback** — no code editor, no LSP client, and no patches to Rex.
+
+```mermaid
+flowchart LR
+    Agent["AI Agent Pane\n(agy / claude / codex)"] -- "edits files" --> FS["Working Tree"]
+    FS -- "~200ms fsnotify\n(unfocused silent redraw)" --> RL["rexlens Float / Split\n(Translucent TUI)"]
+    RL -- "inline / multi-line comments\n(m → s, Bracketed Paste)" --> Agent
+```
+
+### Highlights
+
+- **3+1 Review Scopes** — `1:Changes` (working tree), `2:Commits` (read-only history), `3:Branch` (PR review with switchable base ref), plus optional `4:Turns` (per-turn snapshots via agent hooks).
+- **Translucent Floating UI** — Built on Bubble Tea v2 + Lip Gloss v2 with an SGR 49 transparent root canvas and centered floating modals (`:` Command Palette, `?` Help, `m` Comments, `Ctrl+G` Repo Search, Branch Base Picker).
+- **Live ~200ms Watch** — Adaptive `fsnotify` watcher with FD-budget control and single-flight reload queue. Silently redraws while unfocused and keeps your cursor anchored to the line you're reading.
+- **Agent Review Loop** — Single-line, multi-line (`v` / mouse drag), and general review comments (`issue` / `question` / `suggestion` / `nit`), `[sent]` dedup tracking, idle-shell guard, and automatic Bracketed Paste back into your invoking Rex or `tmux` pane.
+- **High-Signal Triage** — Mark files reviewed (`Space` → `✓`) with auto-advance and digest-based invalidation, hide reviewed files (`H`), sort by risk (`! C T G`) or churn (`O`), persistent tree filter (`/`), and one-shot Quick Open (`Ctrl+P`).
+- **Diff, Pipe & Doc Review** — Works standalone with `rexlens diff A..B`, `git diff | rexlens`, `gh pr diff | rexlens`, `rexlens review PLAN.md`, and blocking `--stdout-comments` export gates.
+- **Zero-Intrusion Guarantee** — Never touches `.git/index`, never edits your `AGENTS.md` or source files, and stores all metadata under `<git-dir>/rexlens/`.
+
+---
+
+## Table of Contents
+
+- [Installation & Setup](#installation--setup)
+  - [Rex Terminal (Recommended)](#1-rex-terminal-recommended)
+  - [tmux Popup](#2-tmux-popup)
+  - [Standalone Terminal (`config.json`)](#3-standalone-terminal-configjson)
+- [CLI Quick Reference](#cli-quick-reference)
+- [Usage Tutorials](#usage-tutorials)
+  - [1. Live AI Agent Review & Paste-Back Loop](#1-live-ai-agent-review--paste-back-loop)
+  - [2. Large PR / Branch Final Review](#2-large-pr--branch-final-review)
+  - [3. Commit Ranges, Piped Diffs & Export Gates](#3-commit-ranges-piped-diffs--export-gates)
+  - [4. Reviewing Design Docs & Plans (`rexlens review`)](#4-reviewing-design-docs--plans-rexlens-review)
+  - [5. Optional Per-Turn Snapshots (`4:Turns`)](#5-optional-per-turn-snapshots-4turns)
+- [Keybindings](#keybindings)
+- [Zero-Intrusion File Inventory & Uninstall](#zero-intrusion-file-inventory--uninstall)
+- [Development & Benchmarks](#development--benchmarks)
 - [License](#license)
 
 ---
 
-## 安装与配置
+## Installation & Setup
 
-前置依赖：**Go 1.26+**、**Git**；全仓文本搜索优先调用 `rg`（未安装时自动回退 `git grep`）。
+**Prerequisites:** Go **1.26+**, Git. Full-repo text search (`Ctrl+G`) uses `rg` when available and automatically falls back to `git grep`.
 
-### 1. 源码构建与安装（Rex 推荐）
+### 1. Rex Terminal (Recommended)
 
 ```bash
 git clone https://github.com/iferrnil/rexlens.git
@@ -44,45 +71,69 @@ cd rexlens
 make install
 ```
 
-`make install` 会编译并将二进制与宿主插件分别安装到：
-- `~/.local/bin/rexlens`（请确保 `~/.local/bin` 在 `PATH` 中）
+`make install` builds and installs:
+- `~/.local/bin/rexlens` *(ensure `~/.local/bin` is in your `PATH`)*
 - `~/.config/rex/plugins/rexlens.lua`
 
-随后在 `~/.config/rex/init.lua` 中添加：
+Add the minimal setup to `~/.config/rex/init.lua`:
 
 ```lua
 require("plugins.rexlens").setup({
-  default_mode = "float",   -- "float"（居中自适应浮窗）| "split"（右侧分屏）
-  tree_side = "right",      -- "right" | "left"（也可在 TUI 中按 B 实时切换）
-  tree_mode = "all",        -- "all"（全仓目录树，可按 a 切仅变更）| "changed"（仅变更文件）
-  icons = nil,              -- "unicode" | "nerd" | "none"（nil 时继承 config.json / $REXLENS_ICONS）
-  diff_theme = "github",    -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
-  float_width = 0.88,
-  float_height = 0.88,
-  split_width = 0.58,       -- 右侧分屏宽度比例
-  keymap = "cmd+shift+f",   -- 唤起 / 最小化 / 恢复（传 false 可禁用）
-  -- dock_keymap = "cmd+shift+d", -- 可选：浮窗 <-> 右侧分屏不断进程无缝切换
-  -- live_watch = true,           -- 实时监听（默认 true）
-  -- watch_debounce_ms = 200,
-  -- colors = {                   -- 可选：精细覆盖高亮颜色（支持 Hex 或 "none"）
-  --   add_line = "#12261e", add_word = "#1f5c41", add_gutter = "#18372a", add_sign = "#3fb950",
-  --   del_line = "#2c161b", del_word = "#6e2736", del_gutter = "#3f1d25", del_sign = "#f85149",
-  --   visual_bg = "#263554",
-  -- },
-  -- keybindings = {              -- 可选：自定义 TUI 内部快捷键（false / {} 即禁用）
-  --   quickOpen = { "ctrl+f" },
-  --   repoSearch = { "ctrl+g" },
-  --   revertHunk = false,
-  --   revertFile = false,
-  -- },
+  default_mode = "float", -- "float" (adaptive centered popup) | "split" (right pane)
+  keymap = "cmd+shift+f", -- open / minimize / restore
 })
 ```
 
-执行 `rex api call server.config_reload "{}"` 或重启 Rex 生效。
+Reload Rex config with `rex api call server.config_reload "{}"` (or restart Rex), then press **`Cmd+Shift+F`** in any Git repository pane.
 
-### 2. 非 Rex / 独立终端配置 (`config.json`)
+<details>
+<summary><strong>Full Rex Lua configuration options</strong></summary>
 
-在任意终端直接运行 `rexlens` 时，可在 `~/.config/rexlens/config.json` 配置全局选项（CLI 参数优先级高于配置文件）：
+```lua
+require("plugins.rexlens").setup({
+  default_mode = "float",       -- "float" | "split"
+  tree_side = "right",          -- "right" | "left" (toggle live with B)
+  tree_mode = "all",            -- "all" (toggle live with a) | "changed"
+  icons = nil,                  -- "unicode" | "nerd" | "none" (nil inherits config.json / $REXLENS_ICONS)
+  diff_theme = "github",        -- "github" | "catppuccin" | "tokyo" | "nord" | "minimal"
+  float_width = 0.88,
+  float_height = 0.88,
+  split_width = 0.58,           -- right split width ratio
+  keymap = "cmd+shift+f",       -- set to false to disable default binding
+  dock_keymap = "cmd+shift+d",  -- optional: switch float <-> right split without restarting
+  live_watch = true,            -- real-time ~200ms watch (default true)
+  watch_debounce_ms = 200,
+  colors = {                    -- optional hex overrides (or "none" for transparent line bg)
+    add_line = "#12261e", add_word = "#1f5c41", add_gutter = "#18372a", add_sign = "#3fb950",
+    del_line = "#2c161b", del_word = "#6e2736", del_gutter = "#3f1d25", del_sign = "#f85149",
+    visual_bg = "#263554",
+  },
+  keybindings = {               -- optional per-action TUI overrides (false / {} to disable)
+    quickOpen = { "ctrl+p" },
+    repoSearch = { "ctrl+g" },
+    revertHunk = false,
+    revertFile = false,
+  },
+})
+```
+
+</details>
+
+### 2. tmux Popup
+
+Bind a popup key in `~/.tmux.conf` and pass the invoking pane ID to enable `m → s` paste-back:
+
+```tmux
+bind-key R display-popup -E -w 90% -h 90% -d "#{pane_current_path}" \
+  "rexlens ui --source-tmux-pane #{pane_id}"
+```
+
+### 3. Standalone Terminal (`config.json`)
+
+Run `rexlens` directly in any terminal. Optional global defaults live in `~/.config/rexlens/config.json` (CLI flags take precedence):
+
+<details>
+<summary><strong>Example <code>~/.config/rexlens/config.json</code></strong></summary>
 
 ```json
 {
@@ -101,156 +152,162 @@ require("plugins.rexlens").setup({
 }
 ```
 
-### 3. tmux 浮窗接入
-
-在 `~/.tmux.conf` 绑定快捷键，利用 `display-popup` 传入来源窗格 ID（支持 `m → s` 自动回填）：
-
-```tmux
-bind-key R display-popup -E -w 90% -h 90% -d "#{pane_current_path}" \
-  "rexlens ui --source-tmux-pane #{pane_id}"
-```
+</details>
 
 ---
 
-## 使用教程
+## CLI Quick Reference
 
-### 场景一：AI Agent 边写边审与一键回填闭环
+| Command | Description |
+| --- | --- |
+| `rexlens` / `rexlens ui` | Open interactive diff viewer for the current Git repository |
+| `rexlens diff <range>` | Open read-only diff for any Git range (e.g. `main..HEAD`, `main...feature`) |
+| `git diff \| rexlens` | Read unified diff directly from stdin (`gh pr diff 123 \| rexlens` works too) |
+| `rexlens review <file>` | Review and annotate a single file (e.g. `PLAN.md`, `AGENTS.md`); zero disk writes outside Git |
+| `rexlens ui --stdout-comments` | Export `[open]` comments on clean quit (`q`) as `markdown` or `json` (`--export-format`, `--export-file`) |
+| `rexlens install --agent <name>` | Install/uninstall optional `4:Turns` snapshot hooks (`agy`, `claude`, `codex`, `all`; supports `--dry-run`) |
 
-1. 在 Rex 的 AI Agent（如 `agy` / `claude` / `codex`）窗格工作时，按 **`Cmd+Shift+F`** 唤起 `rexlens`。
-2. 切回 Agent 窗格让其继续改代码时，`rexlens` 会自动静默刷新并锚定当前代码行；如需把 `rexlens` 收起可再按 **`Cmd+Shift+F`**，或按 **`dock_keymap`** / Rex 命令面板 `rexlens_toggle_dock` 在浮窗与右侧分屏间无缝切换。
-3. 审阅时发现问题：
-   - 对单行直接按 **`c`**，或用 **鼠标左键拖选 / `v`** 框选多行后按 **`c`**，输入评论；按 **`Tab`** 切换意图标签（`issue` / `question` / `suggestion` / `nit`），`Enter` 保存。
-   - 也可以对选中代码直接按 **`s`** 把纯代码片段发送到源窗格，或按 **`y`/右键** 复制源码、**`Y`** 复制 `path:line`。
-4. 全部批注写完后按 **`m`** 打开浮动评论总览：
-   - 按 **`a`** 可补充一条不绑定具体行号的全局总评；
-   - 按 **`Space`** 勾选特定条，或直接按 **`s`** 把所有 `[open]` 评论打包 Markdown 回填到来源 Agent 输入框（发送后自动标为 `[sent]` 防止下次重复发送；若只需发当前一条，按 **`S`**）；
-   - 如果检测到对端窗格正在运行或尚未回到输入框，会自动中止误粘贴并提示。
+---
 
-### 场景二：大改动 PR / Branch 终审工作流
+## Usage Tutorials
 
-1. 按 **`3`**（或点击顶部 `3:Branch`）对比当前分支与基准分支（自动探测 `main`/`master`/上游分支；点击侧边栏 `⎇ <base>` 或用 `:` → `Switch Branch Diff Base Ref` 可随时更换对比 ref）。
-2. 按 **`O`** 切换文件树排序为 **`risk`**（优先置顶高风险文件）或 **`churn`**（优先改动最大文件）：
-   - `!`：疑似硬编码密钥/凭证片段
-   - `C`：配置 / CI / 构建文件（如 `.github/workflows/*`、`.env*`、`Dockerfile`、`*.tf`）
-   - `T`：删除或跳过测试（`t.Skip`、`skip` 等）
-   - `G`：锁文件 / 自动生成产物（超 80 行或 5 Hunk 自动折叠，按 `Enter` 可展开）
-3. 逐个看完后按 **`Space`** 标记当前文件为已审 **`✓`** 并自动跳到下一个未审文件；按 **`H`** 可只看未审文件。
-4. 若只想聚焦某个目录或模块，按 **`Tab`** 切到侧边栏后按 **`/`** 输入关键词再按 `Enter`——过滤会**持续保留**，方便用 **`]` / `Space`** 顺序审完这一批文件，最后按 **`Esc`** 恢复全列表；若只需临时跳一个文件，随时随地按 **`Ctrl+P`** 即可。
+### 1. Live AI Agent Review & Paste-Back Loop
 
-### 场景三：独立范围对比、管道 Diff 与导出门禁
+1. From an AI agent pane (`agy`, `claude`, or `codex`) in Rex, press **`Cmd+Shift+F`** to launch `rexlens`.
+2. While the agent edits files in the other pane, `rexlens` silently refreshes in the background and keeps your reading line anchored. Press **`Cmd+Shift+F`** to minimize/restore, or use **`dock_keymap`** / `rexlens_toggle_dock` to toggle between floating popup and right split without restarting.
+3. Annotate issues as you read:
+   - Press **`c`** on a line, or select multiple lines with **`v` / left-mouse drag** and press **`c`**; cycle comment type with **`Tab`** (`issue` / `question` / `suggestion` / `nit`) and press **`Enter`** to save.
+   - Or press **`s`** in visual mode to send a fenced code snippet straight to the agent pane, **`y` / right-click** to copy clean code, or **`Y`** to copy `path:line`.
+4. Press **`m`** to open the floating Comments modal:
+   - Press **`a`** to add a general review note not tied to a specific line;
+   - Press **`Space`** to cherry-pick specific comments, or press **`s`** to paste all `[open]` comments as Markdown into the agent's input box (automatically marked `[sent]` to prevent duplicate sends; press **`S`** to send only the current comment);
+   - Built-in safety guards abort accidental pastes if the target pane is at an idle shell prompt and warn if the agent is still working.
+
+### 2. Large PR / Branch Final Review
+
+1. Press **`3`** (or click `3:Branch` in the header) to compare your branch against its base (`main`/`master`/upstream auto-detected; click `⎇ <base>` in the sidebar or run `:` → `Switch Branch Diff Base Ref` to change it anytime).
+2. Press **`O`** to sort the file tree by **`risk`** or **`churn`**:
+   - `!` — Suspected hardcoded secret/credential
+   - `C` — Config / CI / infrastructure files (`.github/workflows/*`, `.env*`, `Dockerfile`, `*.tf`)
+   - `T` — Deleted or skipped tests (`t.Skip`, `skip`, etc.)
+   - `G` — Lockfiles / generated artifacts (auto-collapsed over 80 lines or 5 hunks; press `Enter` to expand)
+3. Press **`Space`** when done with a file to mark it reviewed (**`✓`**) and auto-jump to the next unreviewed file. Press **`H`** to hide reviewed files.
+4. To focus on a specific module, press **`Tab`** to focus the sidebar and press **`/`** + `Enter` — the filter **stays active** while you step through matching files with **`]` / `Space`** (press **`Esc`** to clear). For a one-shot file jump from anywhere, press **`Ctrl+P`**.
+
+### 3. Commit Ranges, Piped Diffs & Export Gates
 
 ```bash
-# 查看任意两个提交 / 分支间的只读 Diff
+# Inspect any Git range read-only
 rexlens diff main..HEAD
 rexlens diff main...feature
 
-# 直接接收标准输出或 GitHub CLI 管道（零磁盘克隆）
+# Pipe diffs from Git or GitHub CLI without cloning
 git diff HEAD~3..HEAD | rexlens
 gh pr diff 123 | rexlens
 
-# 阻塞式审查门禁：退出（按 q）时把未解决 [open] 评论导出给上层脚本（Ctrl+C 强制退出不导出）
+# Blocking review gate: export [open] comments on clean exit (q); Ctrl+C aborts without exporting
 rexlens ui --stdout-comments --export-format markdown
 rexlens diff main..HEAD --stdout-comments --export-format json --export-file review.json
 ```
 
-### 场景四：Plan / Markdown 方案文档批注 (`rexlens review`)
+### 4. Reviewing Design Docs & Plans (`rexlens review`)
 
 ```bash
 rexlens review PLAN.md
 ```
 
-适用于在写代码前先对设计文档 / `AGENTS.md` / 实现计划逐段审查：
-- 支持 **`/`** 文内搜索、**`v/c`** 逐行/多行打批注、**`m → s`** 直接回填给同窗口里的 Agent；
-- 在**非 Git 目录**下自动启用纯内存评论模式，不会在目录里新建 `.git` 或临时配置文件。
+Great for reviewing implementation plans, RFCs, or `AGENTS.md` before writing code:
+- Supports in-file search (**`/`**), line/range comments (**`v` / `c`**), and direct paste-back (**`m → s`**);
+- Automatically switches to pure in-memory comments in non-Git directories — never creates `.git` or temporary files.
 
-### 场景五：可选按轮次快照 Hook (`4:Turns`)
+### 5. Optional Per-Turn Snapshots (`4:Turns`)
 
-日常评论与回填**无需任何项目 Hook**。仅当你希望自动记录 AI 每次对话回合（Turn）改了什么并启用 `4:Turns` 时执行：
+No hooks are required for normal diff review or comment paste-back. Install hooks only if you want automatic per-turn diff snapshots (`4:Turns`):
 
 ```bash
-# 先预览将被修改的本地配置路径（绝不修改 AGENTS.md）
+# Preview exact local config paths first (never touches AGENTS.md)
 rexlens install --agent agy --dry-run --repo /path/to/repo
 
-# 按需为 agy / claude / codex / all 安装
+# Install for agy, claude, codex, or all
 rexlens install --agent agy --repo /path/to/repo
 
-# 随时干净卸载
+# Uninstall cleanly anytime
 rexlens install --agent agy --uninstall --repo /path/to/repo
 ```
 
 ---
 
-## 快捷键速查
+## Keybindings
 
-### 主界面
+### Main View
 
-| 按键 | 功能 |
+| Keys | Action |
 | --- | --- |
-| `:` / `?` / `q` | 命令面板（模糊搜索执行动作） / 滚动帮助 / 退出（有未发送评论时二次确认；`Ctrl+C` 强制退出） |
-| `1` `2` `3` (`4`) / 顶部点击 | 切换 `Changes` / `Commits` / `Branch` / `Turns`（`,` `.` 切上/下一条 Commit 或 Turn） |
-| `j`/`k` / `↑`/`↓` / `d`/`u` / `g`/`G` | 行移动 / 半页滚动 / 置顶与置底（支持鼠标滚轮与点击） |
-| `h`/`l` / `←`/`→` / `0` | 侧边栏折叠/展开或跳父目录；Diff 窗格左右横滚与归零（`0`） |
-| `}` / `{` / `]` / `[` / `Ctrl+O` | 下/上一处改动块 · 下/上一个可见文件 · 返回跳转前位置 |
-| `s` / `|` · `f` · `w` | 切换 Split / Unified · 全文上下文 / 仅 Hunk · 软折行 |
-| `Tab` · `a` · `b`/`Ctrl+B` · `B` | 切换焦点窗格 · 全仓树 / 仅变更 · 显隐侧边栏 · 左右翻转侧边栏 |
-| `Space` · `H` · `O` | 标/取消已审 `✓` 并跳下一文件 · 隐藏/显示已审 · 排序（`path` / `risk` / `churn`） |
-| `/` · `n`/`N` · `Ctrl+P` · `Ctrl+G` | 代码窗格文内搜索（侧边栏 `/` 持久过滤树） · 下/上一个匹配 · 快速跳文件 · 全仓搜索 |
-| `v` / 左键拖选 · `c` · `t` · `D` | 多行选区（Split 下 `h`/`l` 切左右侧） · 添加评论（输入内 `Tab` 切类型） · 切状态 · 删除 |
-| `m` · `y` / 右键 · `Y` | 打开浮动评论面板 · 复制纯代码（去行号与 `+/-`） · 复制 `path:line` |
-| `x` / `X` · `e` · `r` | 二次确认回滚 Hunk / 整文件（历史与管道视图只读保护） · 编辑评论或打开 `$EDITOR` · 刷新 Diff |
+| `:` / `?` / `q` | Command palette (fuzzy action search) / scrollable help / quit (confirms if open comments exist; `Ctrl+C` force-quits) |
+| `1` `2` `3` (`4`) / click tab | Switch `Changes` / `Commits` / `Branch` / `Turns` (`,` / `.` step previous/next commit or turn) |
+| `j`/`k` · `↑`/`↓` · `d`/`u` · `g`/`G` | Move line / half-page scroll / jump top & bottom (mouse wheel & click supported) |
+| `h`/`l` · `←`/`→` · `0` | Sidebar fold/unfold or jump to parent dir; diff horizontal scroll & reset (`0`) |
+| `}` / `{` · `]` / `[` · `Ctrl+O` | Next/prev hunk · next/prev visible file · jump back |
+| `s` / `\|` · `f` · `w` | Toggle Split / Unified · full-file context / hunks only · soft line wrap |
+| `Tab` · `a` · `b`/`Ctrl+B` · `B` | Switch pane focus · full repo tree / changed only · show/hide sidebar · flip sidebar left/right |
+| `Space` · `H` · `O` | Mark/unmark reviewed `✓` & advance · hide/show reviewed · cycle sort (`path` / `risk` / `churn`) |
+| `/` · `n`/`N` · `Ctrl+P` · `Ctrl+G` | In-diff search (or persistent tree filter in sidebar) · next/prev match · Quick Open · repo-wide grep |
+| `v` / drag · `c` · `t` · `D` | Visual line range (in split, `h`/`l` switches side) · add comment (`Tab` cycles kind) · toggle status · delete |
+| `m` · `y` / right-click · `Y` | Open floating Comments modal · copy clean code (no line numbers / `+/-`) · copy `path:line` |
+| `x` / `X` · `e` · `r` | Two-step confirm revert hunk / file (read-only in history & pipe views) · edit comment or open `$EDITOR` · reload |
 
-### 评论面板（按 `m` 进入）
+### Comments Modal (`m`)
 
-| 按键 | 功能 |
+| Keys | Action |
 | --- | --- |
-| `j`/`k` / `↑`/`↓` / `Enter` | 移动光标（自动带 3 行正文与代码预览） / 跨文件跳转到对应评论行 |
-| `Space` · `s` · `S` | 多选勾选 · 发送已勾选（或全部 `[open]`）到来源窗格 · 仅发送当前这一条 |
-| `f` / `Tab` · `K` · `t` | 切换 `open`/`all` 过滤 · 切换当前评论类型（`issue`/`question`/`suggestion`/`nit`） · 切换 `open`/`resolved` |
-| `a` · `e` · `y` · `D` · `p` | 添加全局总评 · 编辑内容 · 复制 Markdown · 二次确认删除 · 二次确认清理 `sent`/`resolved`/`stale` |
-| `Esc` / 点击模态框外 | 清空勾选或关闭面板 |
+| `j`/`k` · `↑`/`↓` · `Enter` | Move selection (with 3-line body & code snippet preview) / jump to comment location |
+| `Space` · `s` · `S` | Multi-select · send selected (or all `[open]`) to source pane · send current comment only |
+| `f` / `Tab` · `K` · `t` | Toggle `open`/`all` filter · cycle comment kind (`issue`/`question`/`suggestion`/`nit`) · toggle `open`/`resolved` |
+| `a` · `e` · `y` · `D` · `p` | Add general comment · edit body · copy Markdown · confirm delete · confirm prune `sent`/`resolved`/`stale` |
+| `Esc` / click outside | Clear selection or close modal |
 
 ---
 
-## 零侵入承诺与全量文件清单
+## Zero-Intrusion File Inventory & Uninstall
 
-`rexlens` 遵循 **零项目侵入、零系统侵入、写盘路径全部透明可卸载** 原则：
+Every file written by `rexlens` is explicit, local, and cleanly removable — no background daemon and no `LaunchAgent`:
 
-1. **本机安装产物**（无常驻守护进程、无 LaunchAgent）：
-   - `~/.local/bin/rexlens` — 单静态可执行文件
-   - `~/.config/rex/plugins/rexlens.lua` — Rex Lua 插件脚本
-   - `~/.config/rex/init.lua` — 用户手动加入的 `require("plugins.rexlens").setup(...)`
-   - `~/.config/rexlens/config.json` — 可选全局用户配置
-2. **仓库内状态文件**（全部写于 `<git-dir>/rexlens/`，按需生成，天然被 Git 忽略）：
-   - `<git-dir>/rexlens/comments.json` — 审查评论与 sha256 上下文锚点
-   - `<git-dir>/rexlens/reviewed.json` — 各作用域已审文件摘要（文件变更自动失效）
-   - `<git-dir>/rexlens/source-pane.json` — 最近唤起 `rexlens` 的 Rex 源面板 ID
-   - `<git-dir>/rexlens/turns.json` — 仅在主动配置 Hook 后写入，最多保留 50 轮
-3. **完全卸载**：
+1. **Local Installation**
+   - `~/.local/bin/rexlens` — Single static executable
+   - `~/.config/rex/plugins/rexlens.lua` — Rex Lua plugin
+   - `~/.config/rex/init.lua` — User-added `require("plugins.rexlens").setup(...)`
+   - `~/.config/rexlens/config.json` — Optional user config
+2. **Per-Repository State** *(stored inside `<git-dir>/rexlens/`, ignored by Git automatically)*
+   - `<git-dir>/rexlens/comments.json` — Review comments & sha256 context anchors
+   - `<git-dir>/rexlens/reviewed.json` — Per-scope reviewed file digests (auto-invalidated on change)
+   - `<git-dir>/rexlens/source-pane.json` — Last invoking Rex source pane ID
+   - `<git-dir>/rexlens/turns.json` — Written only if turn hooks are installed (capped at 50 turns)
+3. **Complete Uninstall**
    ```bash
    make uninstall
    rm -rf /path/to/repo/.git/rexlens
    ```
-   然后移除 `~/.config/rex/init.lua` 中的 `require("plugins.rexlens")` 行即可。
+   Then remove the `require("plugins.rexlens")` block from `~/.config/rex/init.lua`.
 
 ---
 
-## 开发与性能验证
+## Development & Benchmarks
 
 ```bash
 make fmt                              # gofmt -s -w .
 make vet                              # go vet ./...
 make test                             # go test -v -race ./...
 make lint                             # golangci-lint run ./...
-make build                            # 编译 bin/rexlens
+make build                            # build bin/rexlens
 
-# 微基准测试与重负载压测（3,000 文件仓库 / 10,000 行渲染 / Watcher 并发写入去抖）
+# Micro-benchmarks & heavy stress suite (3,000-file repo / 10k-line render / watcher burst)
 go test -run='^$' -bench=. -benchmem -count=3 ./internal/snapshot ./internal/tui
 go test -tags=stress -v -race -run TestStress ./internal/snapshot ./internal/tui
 ```
 
-更多工程边界与契约说明请参阅：
-- [docs/architecture.md](./docs/architecture.md) — 模块边界、Diff/评论契约与 TUI 性能红线
-- [docs/rex-integration.md](./docs/rex-integration.md) — Rex CLI/Lua 契约与单测环境隔离
+Further engineering documentation:
+- [docs/architecture.md](./docs/architecture.md) — Package boundaries, diff/comment contracts, and TUI performance rules
+- [docs/rex-integration.md](./docs/rex-integration.md) — Rex CLI/Lua contracts and test isolation guidelines
 
 ---
 

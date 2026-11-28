@@ -28,6 +28,7 @@ archives:
     files:
       - LICENSE
       - README.md
+      - README.zh-CN.md
       - rex/rexlens.lua
 
 checksum:
