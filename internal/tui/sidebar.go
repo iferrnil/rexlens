@@ -109,24 +109,6 @@ func (m Model) fileTypeVisual(path string) (color.Color, string) {
 	}
 }
 
-func (m Model) findActiveGuideAncestor() (string, int) {
-	if m.selectedPath == "" {
-		return "", -1
-	}
-	bestPath := ""
-	bestDepth := -1
-	for _, r := range m.treeRows {
-		if !r.isDir || r.groupKind != "" || !r.expanded || r.path == "" {
-			continue
-		}
-		if strings.HasPrefix(m.selectedPath, r.path+"/") && r.depth >= bestDepth {
-			bestPath = r.path
-			bestDepth = r.depth
-		}
-	}
-	return bestPath, bestDepth
-}
-
 func (m Model) sidebarRowHighlight(i int, r treeRow) (leftEdge string, edgeFg, rowBg color.Color, boldRow bool) {
 	isSidebarFocused := m.focused && m.activePane == focusFiles
 	if isSidebarFocused && i == m.treeCursor {
@@ -145,24 +127,13 @@ func (m Model) sidebarRowHighlight(i int, r treeRow) (leftEdge string, edgeFg, r
 	return " ", nil, nil, false
 }
 
-func (m Model) renderIndentGuides(r treeRow, maxGuides int, activeGuidePath string, activeGuideDepth int, rowBg color.Color) (string, int) {
-	visualDepth := min(r.depth, maxGuides)
+func renderSidebarIndent(depth, maxGuides int, rowBg color.Color) (string, int) {
+	visualDepth := min(depth, maxGuides)
 	if visualDepth <= 0 {
 		return "", 0
 	}
-	var sb strings.Builder
-	for d := 0; d < visualDepth; d++ {
-		guideFg := m.theme.TreeGuide
-		if activeGuideDepth == d && activeGuidePath != "" && strings.HasPrefix(r.path, activeGuidePath+"/") {
-			if m.focused {
-				guideFg = m.theme.Accent
-			} else {
-				guideFg = m.theme.TextMuted
-			}
-		}
-		sb.WriteString(renderStyledSeg("│ ", guideFg, rowBg, false, false))
-	}
-	return sb.String(), visualDepth * 2
+	w := visualDepth * 2
+	return renderStyledSeg(strings.Repeat(" ", w), nil, rowBg, false, false), w
 }
 
 func matchFilterPositions(text, query string) map[int]bool {
@@ -262,7 +233,7 @@ func (m Model) buildSidebarRightColumn(r treeRow, rowBg color.Color) sidebarRigh
 		rendered string
 		width    int
 	}
-	parts := make([]piece, 0, 3)
+	parts := make([]piece, 0, 4)
 
 	if !r.isDir && r.hasChanges && m.fileRisks != nil {
 		if risk, ok := m.fileRisks[r.path]; ok && risk.Level > snapshot.RiskNone {
@@ -282,9 +253,15 @@ func (m Model) buildSidebarRightColumn(r treeRow, rowBg color.Color) sidebarRigh
 				width:    ansi.StringWidth(txt),
 			})
 		}
+		if badge, badgeFg, hasBadge := m.sidebarFileStatusBadge(r); hasBadge {
+			parts = append(parts, piece{
+				rendered: renderStyledSeg(badge, badgeFg, rowBg, true, false),
+				width:    ansi.StringWidth(badge),
+			})
+		}
 	}
 
-	if r.isDir && r.groupKind == "" && r.hasChanges {
+	if r.isDir && r.groupKind == "" && !r.expanded && r.hasChanges {
 		parts = append(parts, piece{
 			rendered: renderStyledSeg("•", m.statusColor(r.status), rowBg, true, false),
 			width:    1,
@@ -325,18 +302,18 @@ func (m Model) riskBadgeVisual(lvl snapshot.RiskLevel) (string, color.Color, boo
 	}
 }
 
-func (m Model) renderSidebarRow(i int, r treeRow, innerW int, activeGuidePath string, activeGuideDepth int) string {
+func (m Model) renderSidebarRow(i int, r treeRow, innerW int) string {
 	leftEdge, edgeFg, rowBg, rowBold := m.sidebarRowHighlight(i, r)
 	safeLabel := sanitizeSingleLine(r.label)
 	safePrefix := sanitizeSingleLine(r.prefix)
 
 	maxGuides := max(0, (innerW-16)/2)
-	guidesStr, guidesW := m.renderIndentGuides(r, maxGuides, activeGuidePath, activeGuideDepth, rowBg)
+	indentStr, indentW := renderSidebarIndent(r.depth, maxGuides, rowBg)
 
 	var leftPrefix strings.Builder
 	leftPrefix.WriteString(renderStyledSeg(leftEdge, edgeFg, rowBg, rowBold, false))
-	leftPrefix.WriteString(guidesStr)
-	prefixW := 1 + guidesW
+	leftPrefix.WriteString(indentStr)
+	prefixW := 1 + indentW
 
 	mode := NormalizeIconMode(m.iconMode)
 	arrow := "▾"
@@ -361,21 +338,18 @@ func (m Model) renderSidebarRow(i int, r treeRow, innerW int, activeGuidePath st
 			prefixW += 2
 		}
 	} else {
-		if badge, badgeFg, hasBadge := m.sidebarFileStatusBadge(r); hasBadge {
-			leftPrefix.WriteString(renderStyledSeg(badge+" ", badgeFg, rowBg, true, false))
-		} else if mode == "unicode" {
-			leftPrefix.WriteString(renderStyledSeg("· ", m.theme.TextMuted, rowBg, false, false))
-		} else {
-			leftPrefix.WriteString(renderStyledSeg("  ", nil, rowBg, false, false))
-		}
-		prefixW += 2
-
+		iconWritten := false
 		if innerW >= 24 && mode == "nerd" {
 			iconGlyph, iconFg := m.sidebarNerdIcon(r.path, r.hasChanges)
 			if iconGlyph != "" {
 				leftPrefix.WriteString(renderStyledSeg(iconGlyph+" ", iconFg, rowBg, false, false))
 				prefixW += ansi.StringWidth(iconGlyph) + 1
+				iconWritten = true
 			}
+		}
+		if !iconWritten {
+			leftPrefix.WriteString(renderStyledSeg("  ", nil, rowBg, false, false))
+			prefixW += 2
 		}
 	}
 
@@ -447,15 +421,8 @@ func (m Model) renderSidebarRowLabel(r treeRow, safePrefix, safeLabel string, av
 	}
 
 	fileFg := m.theme.TextMuted
-	if r.hasChanges {
-		switch {
-		case m.isFileReviewed(r.path):
-			fileFg = m.theme.TextMuted
-		case r.status != "":
-			fileFg = m.statusColor(r.status)
-		default:
-			fileFg = m.theme.StatusMod
-		}
+	if r.hasChanges && !m.isFileReviewed(r.path) {
+		fileFg = m.theme.TextPrimary
 	}
 
 	lastSlash := strings.LastIndex(safeLabel, "/")
@@ -502,25 +469,34 @@ func truncatePathPrefixLeft(dirPrefix string, maxW int) string {
 	return "…/" + suffix + "/"
 }
 
-func (m Model) sidebarBorderTitles() (string, string) {
-	label, count := "Files", 0
-	switch m.scope {
-	case snapshot.ScopeUncommitted:
-		label, count = "Changes", len(m.summary.Files)
-	case snapshot.ScopeCommit:
-		label, count = "Commits", len(m.commits)
-	case snapshot.ScopeBranch:
-		label, count = "Branch", len(m.summary.Files)
-	case snapshot.ScopeLastTurn:
-		label, count = "Turns", len(m.turns)
-	case snapshot.ScopeRange:
-		label, count = "Diff", len(m.summary.Files)
-	case snapshot.ScopeStdin:
-		label, count = "Stdin", len(m.summary.Files)
+func sidebarCountLabel(n int, singular, plural, empty string) string {
+	switch n {
+	case 0:
+		return empty
+	case 1:
+		return "1 " + singular
+	default:
+		return fmt.Sprintf("%d %s", n, plural)
 	}
-	left := label
-	if count > 0 {
-		left = fmt.Sprintf("%s · %d", label, count)
+}
+
+func (m Model) sidebarBorderTitles() (string, string) {
+	var left string
+	switch m.scope {
+	case snapshot.ScopeCommit:
+		left = sidebarCountLabel(len(m.commits), "commit", "commits", "Commits")
+	case snapshot.ScopeLastTurn:
+		left = sidebarCountLabel(len(m.turns), "turn", "turns", "Turns")
+	default:
+		total := len(m.summary.Files)
+		if total > 0 && m.canReviewMark() {
+			if rev := m.reviewedCount(); rev > 0 {
+				left = fmt.Sprintf("%d/%d ✓", rev, total)
+			}
+		}
+		if left == "" {
+			left = sidebarCountLabel(total, "file", "files", "Files")
+		}
 	}
 
 	var mods []string
@@ -538,15 +514,7 @@ func (m Model) sidebarBorderTitles() (string, string) {
 		mods = append(mods, m.treeSortMode.Label())
 	}
 
-	right := strings.Join(mods, "·")
-	if right == "" && (m.scope == snapshot.ScopeUncommitted || m.scope == snapshot.ScopeBranch) {
-		if m.effectiveShowAllFiles() {
-			right = "all"
-		} else {
-			right = "changed"
-		}
-	}
-	return left, right
+	return left, strings.Join(mods, "·")
 }
 
 func (m Model) sidebarHasBanner(h int) bool {
@@ -631,9 +599,8 @@ func (m Model) renderSidebar(h int) string {
 		)
 	} else {
 		end := min(len(m.treeRows), m.fileScroll+rowCap)
-		activeGuidePath, activeGuideDepth := m.findActiveGuideAncestor()
 		for i := m.fileScroll; i < end; i++ {
-			lines = append(lines, m.renderSidebarRow(i, m.treeRows[i], innerW, activeGuidePath, activeGuideDepth))
+			lines = append(lines, m.renderSidebarRow(i, m.treeRows[i], innerW))
 		}
 	}
 	blankLine := strings.Repeat(" ", innerW)

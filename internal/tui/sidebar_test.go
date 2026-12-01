@@ -86,18 +86,20 @@ func TestSidebarSemanticStatusColorsAndDirRollup(t *testing.T) {
 		t.Fatalf("expected distinct semantic colors for A/M/D/R")
 	}
 
-	// Changed filenames render with distinct semantic status colors rather than muted/plain text,
-	// and dim back to TextMuted once marked reviewed.
+	// Changed unreviewed filenames render with TextPrimary (status badges live on the right),
+	// and dim back to TextMuted once marked reviewed or unchanged.
 	unchangedLbl, _ := m.renderSidebarRowLabel(treeRow{path: "plain.go", label: "plain.go", hasChanges: false}, "", "plain.go", 30, nil, false)
 	modLbl, _ := m.renderSidebarRowLabel(treeRow{path: "mod.go", label: "mod.go", hasChanges: true, status: "M"}, "", "mod.go", 30, nil, false)
 	addLbl, _ := m.renderSidebarRowLabel(treeRow{path: "add.go", label: "add.go", hasChanges: true, status: "A"}, "", "add.go", 30, nil, false)
 	delLbl, _ := m.renderSidebarRowLabel(treeRow{path: "del.go", label: "del.go", hasChanges: true, status: "D"}, "", "del.go", 30, nil, false)
-	if modLbl == renderStyledSeg("mod.go", m.theme.TextPrimary, nil, false, false) ||
-		modLbl == renderStyledSeg("mod.go", m.theme.TextMuted, nil, false, false) ||
-		addLbl == renderStyledSeg("add.go", m.theme.TextMuted, nil, false, false) ||
-		delLbl == renderStyledSeg("del.go", m.theme.TextMuted, nil, false, false) ||
+	wantPrimary := func(name string) string {
+		return renderStyledSeg(name, m.theme.TextPrimary, nil, false, false)
+	}
+	if modLbl != wantPrimary("mod.go") ||
+		addLbl != wantPrimary("add.go") ||
+		delLbl != wantPrimary("del.go") ||
 		unchangedLbl != renderStyledSeg("plain.go", m.theme.TextMuted, nil, false, false) {
-		t.Fatalf("expected changed filenames to use semantic status colors and unchanged to stay muted")
+		t.Fatalf("expected changed filenames to use TextPrimary and unchanged to stay muted")
 	}
 
 	m.reviewedFiles["mod.go"] = fileChangeDigest(snapshot.FileChange{Path: "mod.go", Status: "M"})
@@ -122,8 +124,8 @@ func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
 		{Path: "very_long_nested_component_name_exceeding_width.go", Status: "M", Additions: 99, Deletions: 11},
 	}
 
-	// Wide terminal: comment badge (2) renders on the right, file status M renders on the left of filename,
-	// unchanged files show aligned dot, and +N/-M diff stats are omitted (even on collapsed dirs).
+	// Wide terminal: collapsed dir shows dot •; expanded tree omits inner │ guides, omits • on dir,
+	// omits · placeholder on unchanged files, and aligns (2) M on the right.
 	mWide := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
 	next, _ := mWide.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
 	mWide = next.(Model)
@@ -153,25 +155,37 @@ func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
 	mWide.dirExpanded["dir"] = true
 	mWide.rebuildTree()
 	expandedPlain := ansi.Strip(mWide.renderSidebar(mWide.contentHeight()))
-	if !strings.Contains(expandedPlain, "M model.go") || !strings.Contains(expandedPlain, "· plain.go") || !strings.Contains(expandedPlain, "(2)") {
-		t.Fatalf("expected wide sidebar to show left status 'M model.go', aligned '· plain.go', and right '(2)', got:\n%s", expandedPlain)
+	if strings.Contains(expandedPlain, "•") {
+		t.Fatalf("expected expanded changed dir to omit status dot, got:\n%s", expandedPlain)
 	}
-	if strings.Contains(expandedPlain, "(2) M") {
-		t.Fatalf("expected status badge moved to left of filename rather than right of comment badge, got:\n%s", expandedPlain)
+	for _, line := range strings.Split(expandedPlain, "\n") {
+		if strings.HasPrefix(line, "│") && len(line) > 2 {
+			inner := line[len("│") : len(line)-len("│")]
+			if strings.Contains(inner, "│") {
+				t.Fatalf("expected sidebar rows to omit vertical indent guides, got line %q in:\n%s", line, expandedPlain)
+			}
+		}
+	}
+	if strings.Contains(expandedPlain, "· plain.go") || !strings.Contains(expandedPlain, "plain.go") {
+		t.Fatalf("expected unchanged file without leading dot '· ', got:\n%s", expandedPlain)
+	}
+	if !strings.Contains(expandedPlain, "model.go") || !strings.Contains(expandedPlain, "(2) M") {
+		t.Fatalf("expected wide sidebar to show right-aligned '(2) M' for model.go, got:\n%s", expandedPlain)
 	}
 	if strings.Contains(expandedPlain, "+42") || strings.Contains(expandedPlain, "-5") ||
 		strings.Contains(expandedPlain, "+99") || strings.Contains(expandedPlain, "-11") {
 		t.Fatalf("expected wide sidebar to omit +N/-M diff stats, got:\n%s", expandedPlain)
 	}
 
-	// Reviewed file shows ✓ immediately to the left of the filename.
+	// Reviewed file shows (2) ✓ on the right and updates top border counter to 1/2 ✓.
 	mWide.reviewedFiles["dir/model.go"] = fileChangeDigest(files[0])
+	mWide.recomputeDerivedCaches()
 	reviewedPlain := ansi.Strip(mWide.renderSidebar(mWide.contentHeight()))
-	if !strings.Contains(reviewedPlain, "✓ model.go") {
-		t.Fatalf("expected reviewed file to show '✓ model.go' on the left, got:\n%s", reviewedPlain)
+	if !strings.Contains(reviewedPlain, "(2) ✓") || !strings.Contains(reviewedPlain, "1/2 ✓") {
+		t.Fatalf("expected reviewed file to show right-aligned '(2) ✓' and border '1/2 ✓', got:\n%s", reviewedPlain)
 	}
 
-	// Narrow terminal (sidebarWidth=22, innerW=20): long filename keeps left status M and right comment badge (1) without diffstat.
+	// Narrow terminal (sidebarWidth=22, innerW=20): long filename keeps right-aligned (1) M without diffstat.
 	mNarrow := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
 	next, _ = mNarrow.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	mNarrow = next.(Model)
@@ -183,8 +197,8 @@ func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
 	})
 	mNarrow = next.(Model)
 	narrowPlain := ansi.Strip(mNarrow.renderSidebar(mNarrow.contentHeight()))
-	if !strings.Contains(narrowPlain, "(1)") || !strings.Contains(narrowPlain, "M very_long") {
-		t.Fatalf("expected narrow sidebar to preserve left 'M ' status and right comment badge (1), got:\n%s", narrowPlain)
+	if !strings.Contains(narrowPlain, "(1) M") || !strings.Contains(narrowPlain, "very_long") {
+		t.Fatalf("expected narrow sidebar to preserve right-aligned '(1) M', got:\n%s", narrowPlain)
 	}
 	if strings.Contains(narrowPlain, "+99") || strings.Contains(narrowPlain, "-11") {
 		t.Fatalf("expected narrow sidebar to omit +99/-11 diff stats, got:\n%s", narrowPlain)
@@ -234,8 +248,8 @@ func TestSidebarCursorVsActiveFileAndIconModes(t *testing.T) {
 	if !strings.Contains(plain, "▎") || !strings.Contains(plain, "▏") {
 		t.Fatalf("expected distinct cursor (▎) and active-file (▏) indicators, got:\n%s", plain)
 	}
-	if strings.Contains(plain, "Changes · 2") == false || !strings.Contains(plain, " all ") {
-		t.Fatalf("expected embedded border title and mode badge, got:\n%s", plain)
+	if !strings.Contains(plain, "2 files") || strings.Contains(plain, " all ") || strings.Contains(plain, " changed ") {
+		t.Fatalf("expected concise border count '2 files' without default all/changed label, got:\n%s", plain)
 	}
 	for _, r := range plain {
 		if r >= 0xE000 && r <= 0xF8FF {
