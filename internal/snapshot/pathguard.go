@@ -47,7 +47,7 @@ func ReadRepoFileLimited(repoDir, relPath string, maxBytes int64) ([]byte, bool,
 
 	data, truncated, err := fsatomic.ReadRootFileLimited(root, local, maxBytes)
 	if err != nil {
-		if err.Error() == "not a regular file" {
+		if errors.Is(err, fsatomic.ErrNotRegularFile) {
 			return nil, false, fmt.Errorf("%q is not a regular file", relPath)
 		}
 		return nil, false, fmt.Errorf("reading %q: %w", relPath, err)
@@ -94,9 +94,8 @@ func ResolveSafeRepoPath(repoDir, relPath string, followLeaf bool) (string, erro
 }
 
 func checkExistingPathWithin(canonRoot, relDir string) error {
-	parts := strings.Split(relDir, string(filepath.Separator))
 	cur := canonRoot
-	for _, seg := range parts {
+	for seg := range strings.SplitSeq(relDir, string(filepath.Separator)) {
 		if seg == "" || seg == "." {
 			continue
 		}

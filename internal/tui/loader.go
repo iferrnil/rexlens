@@ -3,8 +3,10 @@ package tui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,7 +28,6 @@ type diffLoadedMsg struct {
 	fingerprint     string
 	preview         *filePreviewCache
 	reviewedByScope map[snapshot.Scope]map[string]string
-	hasReviewed     bool
 	err             error
 	silent          bool
 }
@@ -110,10 +111,7 @@ func (m Model) nextTickCmd() tea.Cmd {
 	case m.watcher != nil && !m.watchDegraded:
 		d = watchFallbackInterval
 	case m.watcher != nil && m.watchDegraded:
-		d = m.pollInterval
-		if d < watchDegradedMinPoll {
-			d = watchDegradedMinPoll
-		}
+		d = max(m.pollInterval, watchDegradedMinPoll)
 	case m.focused:
 		d = watchIntervalFocused
 	default:
@@ -122,6 +120,18 @@ func (m Model) nextTickCmd() tea.Cmd {
 	return tea.Tick(d, func(time.Time) tea.Msg {
 		return watchTickMsg{}
 	})
+}
+
+func reconcileComments(repoDir string, store *comments.Store) []comments.Comment {
+	cmts := []comments.Comment{}
+	if err := store.Update(func(cur []comments.Comment) ([]comments.Comment, bool, error) {
+		reconciled, changed := comments.ReconcileStale(repoDir, cur)
+		cmts = reconciled
+		return reconciled, changed, nil
+	}); err != nil {
+		return []comments.Comment{}
+	}
+	return cmts
 }
 
 func loadReviewFileCmd(seq uint64, repoDir, reviewFile string, store *comments.Store, silent bool) tea.Cmd {
@@ -133,14 +143,7 @@ func loadReviewFileCmd(seq uint64, repoDir, reviewFile string, store *comments.S
 		if store == nil {
 			store = comments.NewMemoryStore()
 		}
-		cmts := []comments.Comment{}
-		if uErr := store.Update(func(cur []comments.Comment) ([]comments.Comment, bool, error) {
-			reconciled, changed := comments.ReconcileStale(repoDir, cur)
-			cmts = reconciled
-			return reconciled, changed, nil
-		}); uErr != nil {
-			cmts = []comments.Comment{}
-		}
+		cmts := reconcileComments(repoDir, store)
 
 		var cmtSig strings.Builder
 		for _, c := range cmts {
@@ -207,6 +210,17 @@ func loadFilePreviewCmd(seq uint64, repoDir, headRef, relPath, key string) tea.C
 	}
 }
 
+func isLargeGeneratedFile(f snapshot.FileChange) bool {
+	return snapshot.IsGeneratedOrLockfile(f.Path) && (f.Additions+f.Deletions > 80 || len(f.Hunks) > 5)
+}
+
+func canPreviewChangedFile(f snapshot.FileChange, expanded map[string]bool) bool {
+	if f.Status == "D" || f.Status == "T" || f.Binary || f.Truncated || f.Kind != snapshot.KindFile {
+		return false
+	}
+	return !isLargeGeneratedFile(f) || expanded[f.Path]
+}
+
 func pickWorktreePreloadPath(summary snapshot.DiffSummary, selectedPath string) (string, bool) {
 	if summary.HeadRef != "WORKTREE" {
 		return "", false
@@ -214,27 +228,19 @@ func pickWorktreePreloadPath(summary snapshot.DiffSummary, selectedPath string) 
 	if selectedPath != "" {
 		for _, f := range summary.Files {
 			if f.Path == selectedPath || (f.OldPath != "" && f.OldPath == selectedPath) {
-				if f.Status == "D" || f.Status == "T" || f.Binary || f.Truncated || f.Kind != snapshot.KindFile {
-					return "", false
-				}
-				if snapshot.IsGeneratedOrLockfile(f.Path) && (f.Additions+f.Deletions > 80 || len(f.Hunks) > 5) {
+				if !canPreviewChangedFile(f, nil) {
 					return "", false
 				}
 				return f.Path, true
 			}
 		}
-		for _, p := range summary.AllFiles {
-			if p == selectedPath {
-				return p, true
-			}
+		if slices.Contains(summary.AllFiles, selectedPath) {
+			return selectedPath, true
 		}
 	}
 	if len(summary.Files) > 0 {
 		f := summary.Files[0]
-		if f.Status == "D" || f.Status == "T" || f.Binary || f.Truncated || f.Kind != snapshot.KindFile {
-			return "", false
-		}
-		if snapshot.IsGeneratedOrLockfile(f.Path) && (f.Additions+f.Deletions > 80 || len(f.Hunks) > 5) {
+		if !canPreviewChangedFile(f, nil) {
 			return "", false
 		}
 		return f.Path, true
@@ -245,81 +251,95 @@ func pickWorktreePreloadPath(summary snapshot.DiffSummary, selectedPath string) 
 	return "", false
 }
 
-func loadDiffCmdWithRange(
-	seq uint64,
-	repoDir string,
-	scope snapshot.Scope,
-	branchBase string,
-	diffRange string,
-	turnIdx int,
-	commitHash string,
-	selectedPath string,
-	store *comments.Store,
-	cachedHead string,
-	cachedCommits []snapshot.CommitInfo,
-	loadReviewed bool,
-	silent bool,
-) tea.Cmd {
+type diffLoadParams struct {
+	seq           uint64
+	repoDir       string
+	scope         snapshot.Scope
+	branchBase    string
+	diffRange     string
+	turnIdx       int
+	commitHash    string
+	selectedPath  string
+	store         *comments.Store
+	cachedHead    string
+	cachedCommits []snapshot.CommitInfo
+	loadReviewed  bool
+	silent        bool
+}
+
+func (m Model) diffLoadParams(seq uint64, commitHash, selectedPath string, silent bool) diffLoadParams {
+	return diffLoadParams{
+		seq:           seq,
+		repoDir:       m.repoDir,
+		scope:         m.scope,
+		branchBase:    m.branchBase,
+		diffRange:     m.diffRange,
+		turnIdx:       m.turnIdx,
+		commitHash:    commitHash,
+		selectedPath:  selectedPath,
+		store:         m.commentStore,
+		cachedHead:    m.cachedHead,
+		cachedCommits: m.cachedCommits,
+		loadReviewed:  m.shouldLoadReviewed(),
+		silent:        silent,
+	}
+}
+
+func loadDiffCmdWithRange(p diffLoadParams) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		hist, _ := snapshot.LoadTurnHistory(repoDir)
-		headHash := snapshot.HeadHash(ctx, repoDir)
-		commits := cachedCommits
-		if headHash == "" || headHash != cachedHead || len(cachedCommits) == 0 {
-			commits, _ = snapshot.ListCommits(ctx, repoDir, 30)
+		hist, _ := snapshot.LoadTurnHistory(p.repoDir)
+		headHash := snapshot.HeadHash(ctx, p.repoDir)
+		commits := p.cachedCommits
+		if headHash == "" || headHash != p.cachedHead || len(p.cachedCommits) == 0 {
+			commits = snapshot.ListCommits(ctx, p.repoDir, 30)
 		}
 
 		var summary snapshot.DiffSummary
 		var err error
 
-		switch scope {
+		switch p.scope {
 		case snapshot.ScopeLastTurn:
 			if len(hist.Turns) > 0 {
-				pos := turnIdx
+				pos := p.turnIdx
 				if pos < 0 || pos >= len(hist.Turns) {
 					pos = len(hist.Turns) - 1
 				}
-				summary, err = snapshot.ComputeTurnDiff(ctx, repoDir, pos)
+				summary, err = snapshot.ComputeTurnDiff(ctx, p.repoDir, pos)
 			} else {
-				summary, err = snapshot.ComputeDiff(ctx, repoDir, snapshot.ScopeUncommitted)
+				summary, err = snapshot.ComputeDiff(ctx, p.repoDir, snapshot.ScopeUncommitted)
 				summary.Scope = snapshot.ScopeLastTurn
 				summary.Label = "No turns yet (showing All Changes)"
 			}
 		case snapshot.ScopeCommit:
-			hash := commitHash
+			hash := p.commitHash
 			if hash == "" && len(commits) > 0 {
 				hash = commits[0].Hash
 			}
-			summary, err = snapshot.ComputeCommitDiff(ctx, repoDir, hash)
+			summary, err = snapshot.ComputeCommitDiff(ctx, p.repoDir, hash)
 		case snapshot.ScopeBranch:
-			summary, err = snapshot.ComputeBranchDiff(ctx, repoDir, branchBase)
+			summary, err = snapshot.ComputeBranchDiff(ctx, p.repoDir, p.branchBase)
 		case snapshot.ScopeRange:
-			summary, err = snapshot.ComputeRangeDiff(ctx, repoDir, diffRange)
+			summary, err = snapshot.ComputeRangeDiff(ctx, p.repoDir, p.diffRange)
 		default:
-			summary, err = snapshot.ComputeDiff(ctx, repoDir, scope)
+			summary, err = snapshot.ComputeDiff(ctx, p.repoDir, p.scope)
 		}
 
 		if err != nil {
-			return diffLoadedMsg{seq: seq, hasSeq: true, err: err, silent: silent}
+			return diffLoadedMsg{seq: p.seq, hasSeq: true, err: err, silent: p.silent}
 		}
 
+		store := p.store
 		if store == nil {
-			store = comments.NewStore(repoDir)
+			store = comments.NewStore(p.repoDir)
 		}
-		cmts := []comments.Comment{}
-		if uErr := store.Update(func(cur []comments.Comment) ([]comments.Comment, bool, error) {
-			reconciled, changed := comments.ReconcileStale(repoDir, cur)
-			cmts = reconciled
-			return reconciled, changed, nil
-		}); uErr != nil {
-			cmts = []comments.Comment{}
-		}
+		cmts := reconcileComments(p.repoDir, store)
 
-		fp := snapshot.ComputeFingerprint(ctx, repoDir)
+		fp := snapshot.ComputeFingerprint(ctx, p.repoDir)
 		var preview *filePreviewCache
-		if preloadPath, ok := pickWorktreePreloadPath(summary, selectedPath); ok {
-			lines, isBin, isTrunc, pErr := snapshot.ReadFilePreview(repoDir, preloadPath)
+		if preloadPath, ok := pickWorktreePreloadPath(summary, p.selectedPath); ok {
+			lines, isBin, isTrunc, pErr := snapshot.ReadFilePreview(p.repoDir, preloadPath)
 			preview = &filePreviewCache{
 				key:     fmt.Sprintf("%s|%s|%s|%s", summary.Scope, summary.HeadRef, preloadPath, fp),
 				lines:   lines,
@@ -329,17 +349,13 @@ func loadDiffCmdWithRange(
 			}
 		}
 
-		var (
-			reviewedByScope map[snapshot.Scope]map[string]string
-			hasReviewed     bool
-		)
-		if loadReviewed {
-			reviewedByScope = loadReviewedByScope(ctx, repoDir)
-			hasReviewed = true
+		var reviewedByScope map[snapshot.Scope]map[string]string
+		if p.loadReviewed {
+			reviewedByScope = loadReviewedByScope(ctx, p.repoDir)
 		}
 
 		return diffLoadedMsg{
-			seq:             seq,
+			seq:             p.seq,
 			hasSeq:          true,
 			summary:         summary,
 			comments:        cmts,
@@ -349,8 +365,7 @@ func loadDiffCmdWithRange(
 			fingerprint:     fp,
 			preview:         preview,
 			reviewedByScope: reviewedByScope,
-			hasReviewed:     hasReviewed,
-			silent:          silent,
+			silent:          p.silent,
 		}
 	}
 }
@@ -395,7 +410,7 @@ func (m *Model) reloadCmd(silent bool) tea.Cmd {
 			commitHash = m.commits[m.commitIdx].Hash
 		}
 	}
-	return loadDiffCmdWithRange(seq, m.repoDir, m.scope, m.branchBase, m.diffRange, m.turnIdx, commitHash, m.selectedPath, m.commentStore, m.cachedHead, m.cachedCommits, m.shouldLoadReviewed(), silent)
+	return loadDiffCmdWithRange(m.diffLoadParams(seq, commitHash, m.selectedPath, silent))
 }
 
 func (m *Model) flushQueuedReload() tea.Cmd {
@@ -488,14 +503,7 @@ func (m Model) needsActivePreviewLoad() bool {
 		return false
 	}
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.summary.Files) {
-		file := m.summary.Files[m.selectedIdx]
-		if !m.fullContext || file.Status == "D" || file.Status == "T" || file.Binary || file.Truncated || file.Kind != snapshot.KindFile {
-			return false
-		}
-		if snapshot.IsGeneratedOrLockfile(file.Path) && !m.expandedGenerated[file.Path] && (file.Additions+file.Deletions > 80 || len(file.Hunks) > 5) {
-			return false
-		}
-		return true
+		return m.fullContext && canPreviewChangedFile(m.summary.Files[m.selectedIdx], m.expandedGenerated)
 	}
 	return true
 }
@@ -524,11 +532,7 @@ func (m Model) handleWatchEvent(msg watchEventMsg) (tea.Model, tea.Cmd) {
 		m.pendingUpdate = true
 		return m, rearm
 	}
-	reload := m.triggerReload(true)
-	if reload == nil {
-		return m, rearm
-	}
-	return m, tea.Batch(rearm, reload)
+	return m, tea.Batch(rearm, m.triggerReload(true))
 }
 
 func (m Model) handleWatchTick() (tea.Model, tea.Cmd) {
@@ -679,11 +683,9 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 		for _, c := range m.comments {
 			live[c.ID] = true
 		}
-		for id := range m.commentsSelected {
-			if !live[id] {
-				delete(m.commentsSelected, id)
-			}
-		}
+		maps.DeleteFunc(m.commentsSelected, func(id string, _ bool) bool {
+			return !live[id]
+		})
 	}
 	m.turns = msg.turns
 	switch {
@@ -691,14 +693,9 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 		m.turnIdx = -1
 		m.selectedTurnNumber = 0
 	case m.selectedTurnNumber > 0:
-		foundTurn := -1
-		for idx, tr := range m.turns {
-			if tr.Index == m.selectedTurnNumber {
-				foundTurn = idx
-				break
-			}
-		}
-		if foundTurn >= 0 {
+		if foundTurn := slices.IndexFunc(m.turns, func(tr snapshot.TurnRecord) bool {
+			return tr.Index == m.selectedTurnNumber
+		}); foundTurn >= 0 {
 			m.turnIdx = foundTurn
 		} else {
 			m.turnIdx = len(m.turns) - 1
@@ -714,23 +711,16 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 		m.commitIdx = 0
 		m.selectedCommitHash = ""
 	case m.selectedCommitHash != "":
-		foundCommit := -1
-		for idx, c := range m.commits {
-			if c.Hash == m.selectedCommitHash {
-				foundCommit = idx
-				break
-			}
-		}
-		if foundCommit >= 0 {
+		if foundCommit := slices.IndexFunc(m.commits, func(c snapshot.CommitInfo) bool {
+			return c.Hash == m.selectedCommitHash
+		}); foundCommit >= 0 {
 			m.commitIdx = foundCommit
 		} else {
 			m.commitIdx = 0
 			m.selectedCommitHash = m.commits[0].Hash
 		}
 	default:
-		if m.commitIdx < 0 || m.commitIdx >= len(m.commits) {
-			m.commitIdx = max(0, min(m.commitIdx, len(m.commits)-1))
-		}
+		m.commitIdx = clampIndex(m.commitIdx, len(m.commits))
 		m.selectedCommitHash = m.commits[m.commitIdx].Hash
 	}
 
@@ -743,7 +733,7 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 	}
 	m.hl.invalidateFileTokens()
 	switch {
-	case !m.reviewedLoaded && msg.hasReviewed:
+	case !m.reviewedLoaded && msg.reviewedByScope != nil:
 		for sc, files := range msg.reviewedByScope {
 			target := m.ensureScopeReviewedMap(sc)
 			for p, d := range files {
@@ -753,10 +743,7 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if len(m.reviewedFiles) > 0 {
-			cur := m.ensureScopeReviewedMap(m.scope)
-			for p, d := range m.reviewedFiles {
-				cur[p] = d
-			}
+			maps.Copy(m.ensureScopeReviewedMap(m.scope), m.reviewedFiles)
 		}
 		m.reviewedFiles = m.ensureScopeReviewedMap(m.scope)
 		m.reviewedLoaded = true
@@ -775,6 +762,13 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 	if list := m.filteredComments(); m.commentsCursor >= len(list) {
 		m.commentsCursor = max(0, len(list)-1)
 	}
+	if m.pendingJumpPath != "" {
+		targetPath, targetLine := m.pendingJumpPath, m.pendingJumpLine
+		m.pendingJumpPath = ""
+		m.pendingJumpLine = 0
+		m.preserveCursor = false
+		return m, tea.Batch(m.openFileAtLine(targetPath, targetLine), m.flushQueuedReload())
+	}
 	preserve := m.preserveCursor
 	m.preserveCursor = false
 	if !msg.silent && !preserve {
@@ -782,18 +776,14 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 	} else {
 		m.restoreCursorAnchor(anchor)
 	}
-	previewCmd := m.ensureActiveFilePreviewCmd()
-	if reloadCmd := m.flushQueuedReload(); reloadCmd != nil {
-		return m, tea.Batch(previewCmd, reloadCmd)
-	}
-	return m, previewCmd
+	return m, tea.Batch(m.ensureActiveFilePreviewCmd(), m.flushQueuedReload())
 }
 
 func (m Model) handleActionDone(msg actionDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.fromSend {
 		m.sending = false
-		if msg.err == nil && msg.reload && !msg.keepOverlay {
-			m.commentsListMode = false
+		if msg.err == nil && msg.reload && !msg.keepOverlay && m.mode == modeCommentsList {
+			m.mode = modeNone
 		}
 	}
 	if msg.err != nil {

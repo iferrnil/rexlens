@@ -113,7 +113,7 @@ func TestStressTUIFrameLatenciesAndMemory(t *testing.T) {
 
 	// Measure floating modal compositing frames (comments 100 items + palette).
 	cm := m
-	cm.commentsListMode = true
+	cm.mode = modeCommentsList
 	cmtLatencies := make([]time.Duration, 0, 50)
 	for range 50 {
 		t0 := time.Now()
@@ -125,7 +125,7 @@ func TestStressTUIFrameLatenciesAndMemory(t *testing.T) {
 	t.Log(summarizeDurations("modal_comments_100", cmtLatencies))
 
 	pm := m
-	pm.paletteMode = true
+	pm.mode = modePalette
 	palLatencies := make([]time.Duration, 0, 50)
 	for range 50 {
 		t0 := time.Now()

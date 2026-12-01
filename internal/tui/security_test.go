@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lang/rexlens/internal/comments"
 	"github.com/lang/rexlens/internal/snapshot"
 )
 
@@ -32,8 +33,8 @@ func TestPasteAndTerminalSanitization(t *testing.T) {
 		t.Fatalf("unexpected sanitizeSingleLine output: %q", single)
 	}
 
-	// safeCodeFence scales longer than embedded backticks.
-	if fence := safeCodeFence("```go\ncode\n```"); fence != "````" {
+	// comments.SafeCodeFence scales longer than embedded backticks.
+	if fence := comments.SafeCodeFence("```go\ncode\n```"); fence != "````" {
 		t.Fatalf("expected 4-backtick fence, got %q", fence)
 	}
 }

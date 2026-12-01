@@ -219,12 +219,12 @@ func TestModelCustomKeybindingsEndToEnd(t *testing.T) {
 	// 2. Rebound quickOpen ('ctrl+f') works; old 'ctrl+p' is ignored.
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
 	m = next.(Model)
-	if m.filterMode {
+	if m.mode == modeFilter {
 		t.Fatalf("expected unbound ctrl+p not to enter filterMode")
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl})
 	m = next.(Model)
-	if !m.filterMode {
+	if m.mode != modeFilter {
 		t.Fatalf("expected rebound ctrl+f to enter filterMode")
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -289,7 +289,7 @@ func TestModelCustomKeybindingsEndToEnd(t *testing.T) {
 	// 6. Rebound commentsCopy ('C') works inside comments panel.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "m"})
 	m = next.(Model)
-	if !m.commentsListMode {
+	if m.mode != modeCommentsList {
 		t.Fatalf("expected comments panel to open")
 	}
 	next, copyCmd := m.Update(tea.KeyPressMsg{Text: "C"})

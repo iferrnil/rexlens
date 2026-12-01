@@ -109,11 +109,15 @@ type lazyRowSpec struct {
 	chunkIdx  int
 }
 
+func unchangedCodeWidth(lineNum, width int) (codeW, extraDigits int) {
+	for n := lineNum; n >= 10000; n /= 10 {
+		extraDigits++
+	}
+	return max(8, width-8-extraDigits), extraDigits
+}
+
 func (m Model) renderRowText(row renderedRow, selected bool) string {
 	if row.lazy == nil {
-		return row.text
-	}
-	if !selected && row.text != "" {
 		return row.text
 	}
 	spec := row.lazy
@@ -122,18 +126,13 @@ func (m Model) renderRowText(row renderedRow, selected bool) string {
 		if spec.line == nil {
 			return ""
 		}
+		codeW, extraDigits := unchangedCodeWidth(spec.lineNum, spec.width)
 		gText := "      │ "
-		extraDigits := 0
-		if spec.lineNum >= 10000 {
-			numStr := fmt.Sprintf("%d", spec.lineNum)
-			extraDigits = len(numStr) - 4
-		}
 		if spec.chunkIdx == 0 {
 			gText = fmt.Sprintf(" %4d │ ", spec.lineNum)
 		} else if extraDigits > 0 {
 			gText = strings.Repeat(" ", 6+extraDigits) + "│ "
 		}
-		codeW := max(8, spec.width-8-extraDigits)
 		gutterStyle := lipgloss.NewStyle().Foreground(m.theme.LineNumFg)
 		var lineBg color.Color
 		if selected {
@@ -152,8 +151,8 @@ func (m Model) renderRowText(row renderedRow, selected bool) string {
 			return ""
 		}
 		st := m.computeUnifiedStyle(*spec.line, spec.width, selected)
-		renderedCode := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, st.lineBg, st.wordBg, m.searchQuery)
-		chunks := m.formatCodeColumns(renderedCode, st.codeW, st.lineBg)
+		renderedCode := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, st.vis.lineBg, st.vis.wordBg, m.searchQuery)
+		chunks := m.formatCodeColumns(renderedCode, st.codeW, st.vis.lineBg)
 		ci := min(spec.chunkIdx, len(chunks)-1)
 		return m.renderUnifiedChunk(st, chunks[ci], spec.chunkIdx == 0)
 	case lazyRowSplit:
@@ -182,9 +181,9 @@ func normalizeRenderedRowWidth(rendered string, padToW int) string {
 	return rendered
 }
 
-func (m Model) renderCachedRowText(rowIdx int, row renderedRow, selected bool, padToW int) string {
+func (m Model) syncRowCache() {
 	if m.rowCache == nil {
-		return normalizeRenderedRowWidth(m.renderRowText(row, selected), padToW)
+		return
 	}
 	sig := rowRenderSig{
 		rowsGen:         m.rowsGen,
@@ -200,6 +199,12 @@ func (m Model) renderCachedRowText(rowIdx int, row renderedRow, selected bool, p
 	if m.rowCache.sig != sig {
 		m.rowCache.sig = sig
 		clear(m.rowCache.entries)
+	}
+}
+
+func (m Model) renderCachedRowText(rowIdx int, row renderedRow, selected bool, padToW int) string {
+	if m.rowCache == nil {
+		return normalizeRenderedRowWidth(m.renderRowText(row, selected), padToW)
 	}
 	key := rowCacheKey{rowIdx: rowIdx, selected: selected}
 	if cached, ok := m.rowCache.entries[key]; ok {
@@ -225,6 +230,13 @@ func (m Model) isSplitActive() bool {
 	return m.splitMode && m.selectedIdx >= 0 && m.diffInnerWidth() >= 84
 }
 
+func (m *Model) appendNoticeRow(text string, fg color.Color) {
+	m.rows = append(m.rows, renderedRow{
+		text:    lipgloss.NewStyle().Foreground(fg).Render(text),
+		hunkIdx: -1,
+	})
+}
+
 func (m *Model) rebuildDiffRows() {
 	m.rows = []renderedRow{}
 	m.rowsGen++
@@ -248,21 +260,18 @@ func (m *Model) rebuildDiffRows() {
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.summary.Files) {
 		file := m.summary.Files[m.selectedIdx]
 		if file.Binary {
-			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file changed (preview skipped)")
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			m.appendNoticeRow("  Binary file changed (preview skipped)", m.theme.TextMuted)
 			return
 		}
 		if file.Truncated {
-			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  File exceeds display limit (>2MB or >50k lines)")
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			m.appendNoticeRow("  File exceeds display limit (>2MB or >50k lines)", m.theme.TextMuted)
 			return
 		}
-		if snapshot.IsGeneratedOrLockfile(file.Path) && !m.expandedGenerated[file.Path] &&
-			(file.Additions+file.Deletions > 80 || len(file.Hunks) > 5) {
-			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(
+		if isLargeGeneratedFile(file) && !m.expandedGenerated[file.Path] {
+			m.appendNoticeRow(
 				fmt.Sprintf("  Generated/lockfile diff collapsed (+%d -%d across %d hunk(s)) — press Enter to expand", file.Additions, file.Deletions, len(file.Hunks)),
+				m.theme.TextMuted,
 			)
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
 			return
 		}
 
@@ -280,10 +289,7 @@ func (m *Model) rebuildDiffRows() {
 			default:
 				notice = "  File mode or metadata changed (no content changes)"
 			}
-			m.rows = append(m.rows, renderedRow{
-				text:    lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(notice),
-				hunkIdx: -1,
-			})
+			m.appendNoticeRow(notice, m.theme.TextMuted)
 			if m.fullContext && file.Status != "D" && file.Kind == snapshot.KindFile {
 				if lines, isBin, isTrunc, ready, err := m.resolveFilePreview(file.Path); ready && err == nil && !isBin && !isTrunc && len(lines) > 0 {
 					m.rows = append(m.rows, renderedRow{text: "", hunkIdx: -1})
@@ -303,9 +309,12 @@ func (m *Model) rebuildDiffRows() {
 				stitched := stitchFullFileDiff(file, fullLines)
 				if len(stitched) > 0 {
 					if useSplit {
-						m.appendStitchedSplit(file.Path, stitched, innerWidth)
+						m.appendSplitLines(file.Path, stitched, innerWidth)
 					} else {
-						m.appendStitchedUnified(file.Path, stitched, innerWidth)
+						for i := range stitched {
+							st := stitched[i]
+							m.appendUnifiedRow(file.Path, st.line, st.hunkIdx, st.isFirstInHnk, innerWidth)
+						}
 					}
 					return
 				}
@@ -338,23 +347,19 @@ func (m *Model) rebuildDiffRows() {
 	if m.selectedPath != "" {
 		lines, isBin, isTrunc, ready, err := m.resolveFilePreview(m.selectedPath)
 		if !ready {
-			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Loading preview...")
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			m.appendNoticeRow("  Loading preview...", m.theme.TextMuted)
 			return
 		}
 		if err != nil {
-			msg := lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render("  Cannot read file: " + sanitizeSingleLine(err.Error()))
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			m.appendNoticeRow("  Cannot read file: "+sanitizeSingleLine(err.Error()), m.theme.StatusDel)
 			return
 		}
 		if isBin {
-			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  Binary file (preview skipped)")
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			m.appendNoticeRow("  Binary file (preview skipped)", m.theme.TextMuted)
 			return
 		}
 		if isTrunc {
-			msg := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  File exceeds preview limit (>2MB or >50k lines)")
-			m.rows = append(m.rows, renderedRow{text: msg, hunkIdx: -1})
+			m.appendNoticeRow("  File exceeds preview limit (>2MB or >50k lines)", m.theme.TextMuted)
 			return
 		}
 
@@ -384,11 +389,7 @@ func (m *Model) appendPreviewLines(path string, lines []string, innerWidth int) 
 		}
 		chunkCount := 1
 		if m.wrapLines {
-			extraDigits := 0
-			if i+1 >= 10000 {
-				extraDigits = len(fmt.Sprintf("%d", i+1)) - 4
-			}
-			lineCodeW := max(8, innerWidth-8-extraDigits)
+			lineCodeW, _ := unchangedCodeWidth(i+1, innerWidth)
 			chunkCount = wrappedChunkCount(text, lineCodeW)
 		}
 		for ci := range chunkCount {
@@ -412,41 +413,43 @@ func (m *Model) appendPreviewLines(path string, lines []string, innerWidth int) 
 	}
 }
 
-func (m Model) formatCodeColumns(renderedCode string, codeW int, lineBg color.Color) []string {
-	padLine := func(s string) string {
-		if lineBg == nil {
-			return s
-		}
-		vis := ansi.StringWidth(s)
-		if vis < codeW {
-			return s + lipgloss.NewStyle().Background(lineBg).Render(strings.Repeat(" ", codeW-vis))
-		}
+func padCodeBg(s string, codeW int, lineBg color.Color, padAlways bool) string {
+	if !padAlways && lineBg == nil {
 		return s
 	}
+	vis := ansi.StringWidth(s)
+	if vis >= codeW {
+		return s
+	}
+	pad := strings.Repeat(" ", codeW-vis)
+	if lineBg != nil {
+		return s + lipgloss.NewStyle().Background(lineBg).Render(pad)
+	}
+	return s + pad
+}
 
+func clipAndPadCode(rendered string, hScroll, codeW int, lineBg color.Color, padAlways bool) string {
+	if hScroll > 0 {
+		rendered = ansi.Cut(rendered, hScroll, hScroll+codeW)
+	}
+	if ansi.StringWidth(rendered) > codeW {
+		rendered = ansi.Truncate(rendered, codeW, "…")
+	}
+	return padCodeBg(rendered, codeW, lineBg, padAlways)
+}
+
+func (m Model) formatCodeColumns(renderedCode string, codeW int, lineBg color.Color) []string {
 	if m.wrapLines {
-		wrapped := ansi.Hardwrap(renderedCode, codeW, false)
-		parts := strings.Split(wrapped, "\n")
+		parts := strings.Split(ansi.Hardwrap(renderedCode, codeW, false), "\n")
 		for i := range parts {
-			parts[i] = padLine(parts[i])
+			parts[i] = padCodeBg(parts[i], codeW, lineBg, false)
 		}
 		return parts
 	}
-
-	visible := renderedCode
-	if m.hScroll > 0 {
-		visible = ansi.Cut(renderedCode, m.hScroll, m.hScroll+codeW)
-	}
-	if ansi.StringWidth(visible) > codeW {
-		visible = ansi.Truncate(visible, codeW, "…")
-	}
-	return []string{padLine(visible)}
+	return []string{clipAndPadCode(renderedCode, m.hScroll, codeW, lineBg, false)}
 }
 
-type unifiedLineStyle struct {
-	gutterW     int
-	codeW       int
-	numStr      string
+type lineVisuals struct {
 	marker      string
 	lineBg      color.Color
 	wordBg      color.Color
@@ -454,7 +457,16 @@ type unifiedLineStyle struct {
 	markStyle   lipgloss.Style
 }
 
-func (m Model) computeLineColors(kind snapshot.LineKind, selected bool) (marker string, markerColor, gutterFg, gutterBg, lineBg, wordBg color.Color) {
+type unifiedLineStyle struct {
+	gutterW int
+	codeW   int
+	numStr  string
+	vis     lineVisuals
+}
+
+func (m Model) computeLineVisuals(kind snapshot.LineKind, selected bool) lineVisuals {
+	var marker string
+	var markerColor, gutterFg, gutterBg, lineBg, wordBg color.Color
 	switch kind {
 	case snapshot.LineAdd:
 		marker = "+"
@@ -489,30 +501,14 @@ func (m Model) computeLineColors(kind snapshot.LineKind, selected bool) (marker 
 			gutterFg = m.theme.LineNumFg
 		}
 	}
-	return marker, markerColor, gutterFg, gutterBg, lineBg, wordBg
-}
-
-func (m Model) computeUnifiedStyle(line snapshot.DiffLine, width int, selected bool) unifiedLineStyle {
-	numStr := "    "
-	if line.Kind != snapshot.LineDel && line.NewLine > 0 {
-		numStr = fmt.Sprintf("%4d", line.NewLine)
-	}
-	gutterW := 2 + len(numStr)
-	codeW := max(8, width-gutterW-2)
-
-	marker, markerColor, gutterFg, gutterBg, lineBg, wordBg := m.computeLineColors(line.Kind, selected)
 
 	gutterStyle := lipgloss.NewStyle().Foreground(gutterFg).Bold(selected)
-	markStyle := lipgloss.NewStyle().Foreground(markerColor).Bold(line.Kind != snapshot.LineContext || selected)
+	markStyle := lipgloss.NewStyle().Foreground(markerColor).Bold(kind != snapshot.LineContext || selected)
 	if gutterBg != nil {
 		gutterStyle = gutterStyle.Background(gutterBg)
 		markStyle = markStyle.Background(gutterBg)
 	}
-
-	return unifiedLineStyle{
-		gutterW:     gutterW,
-		codeW:       codeW,
-		numStr:      numStr,
+	return lineVisuals{
 		marker:      marker,
 		lineBg:      lineBg,
 		wordBg:      wordBg,
@@ -521,12 +517,26 @@ func (m Model) computeUnifiedStyle(line snapshot.DiffLine, width int, selected b
 	}
 }
 
+func (m Model) computeUnifiedStyle(line snapshot.DiffLine, width int, selected bool) unifiedLineStyle {
+	numStr := "    "
+	if line.Kind != snapshot.LineDel && line.NewLine > 0 {
+		numStr = fmt.Sprintf("%4d", line.NewLine)
+	}
+	gutterW := 2 + len(numStr)
+	return unifiedLineStyle{
+		gutterW: gutterW,
+		codeW:   max(8, width-gutterW-2),
+		numStr:  numStr,
+		vis:     m.computeLineVisuals(line.Kind, selected),
+	}
+}
+
 func (m Model) renderUnifiedChunk(st unifiedLineStyle, chunk string, firstChunk bool) string {
-	g := st.gutterStyle.Render(strings.Repeat(" ", st.gutterW))
-	mk := st.markStyle.Render("  ")
+	g := st.vis.gutterStyle.Render(strings.Repeat(" ", st.gutterW))
+	mk := st.vis.markStyle.Render("  ")
 	if firstChunk {
-		g = st.gutterStyle.Render(" " + st.numStr + " ")
-		mk = st.markStyle.Render(st.marker + " ")
+		g = st.vis.gutterStyle.Render(" " + st.numStr + " ")
+		mk = st.vis.markStyle.Render(st.vis.marker + " ")
 	}
 	return g + mk + chunk
 }
@@ -558,34 +568,32 @@ func (m *Model) appendUnifiedRow(path string, line snapshot.DiffLine, hunkIdx in
 	}
 }
 
-func (m *Model) appendStitchedUnified(path string, stitched []stitchedLine, width int) {
-	for i := range stitched {
-		st := stitched[i]
-		m.appendUnifiedRow(path, st.line, st.hunkIdx, st.isFirstInHnk, width)
-	}
+type hunkBlockTracker struct {
+	blocks  int
+	inBlock bool
 }
 
-func (m *Model) appendStitchedSplit(path string, stitched []stitchedLine, width int) {
-	m.appendSplitLines(path, stitched, width)
+func (t *hunkBlockTracker) isSubBlockStart(kind snapshot.LineKind) bool {
+	if kind == snapshot.LineContext {
+		t.inBlock = false
+		return false
+	}
+	if !t.inBlock {
+		t.inBlock = true
+		t.blocks++
+		return t.blocks > 1
+	}
+	return false
 }
 
 func (m *Model) appendSplitHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
 	items := make([]stitchedLine, len(hunk.Lines))
-	blocks := 0
-	inChangeBlock := false
+	var tracker hunkBlockTracker
 	for i := range hunk.Lines {
-		isSubBlock := false
-		if hunk.Lines[i].Kind == snapshot.LineContext {
-			inChangeBlock = false
-		} else if !inChangeBlock {
-			inChangeBlock = true
-			blocks++
-			isSubBlock = blocks > 1
-		}
 		items[i] = stitchedLine{
 			line:         hunk.Lines[i],
 			hunkIdx:      hunkIdx,
-			isFirstInHnk: isSubBlock,
+			isFirstInHnk: tracker.isSubBlockStart(hunk.Lines[i].Kind),
 		}
 	}
 	m.appendSplitLines(path, items, width)
@@ -666,18 +674,9 @@ func (m *Model) appendSplitLines(path string, items []stitchedLine, width int) {
 }
 
 func (m *Model) appendUnifiedHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
-	blocks := 0
-	inChangeBlock := false
+	var tracker hunkBlockTracker
 	for i := range hunk.Lines {
-		isSubBlock := false
-		if hunk.Lines[i].Kind == snapshot.LineContext {
-			inChangeBlock = false
-		} else if !inChangeBlock {
-			inChangeBlock = true
-			blocks++
-			isSubBlock = blocks > 1
-		}
-		m.appendUnifiedRow(path, hunk.Lines[i], hunkIdx, isSubBlock, width)
+		m.appendUnifiedRow(path, hunk.Lines[i], hunkIdx, tracker.isSubBlockStart(hunk.Lines[i].Kind), width)
 	}
 }
 
@@ -699,33 +698,12 @@ func (m *Model) renderSplitCell(path string, line *snapshot.DiffLine, colW int, 
 		numStr = fmt.Sprintf("%4d", num)
 	}
 
-	marker, markerColor, gutterFg, gutterBg, lineBg, wordBg := m.computeLineColors(line.Kind, selected)
-
+	vis := m.computeLineVisuals(line.Kind, selected)
 	codeW := max(4, colW-2-len(numStr))
-	gutterStyle := lipgloss.NewStyle().Foreground(gutterFg).Bold(selected)
-	markStyle := lipgloss.NewStyle().Foreground(markerColor).Bold(line.Kind != snapshot.LineContext || selected)
-	if gutterBg != nil {
-		gutterStyle = gutterStyle.Background(gutterBg)
-		markStyle = markStyle.Background(gutterBg)
-	}
+	code := m.hl.renderCodeLine(path, *line, m.theme, vis.lineBg, vis.wordBg, m.searchQuery)
+	code = clipAndPadCode(code, m.hScroll, codeW, vis.lineBg, true)
 
-	code := m.hl.renderCodeLine(path, *line, m.theme, lineBg, wordBg, m.searchQuery)
-	if m.hScroll > 0 {
-		code = ansi.Cut(code, m.hScroll, m.hScroll+codeW)
-	}
-	if ansi.StringWidth(code) > codeW {
-		code = ansi.Truncate(code, codeW, "…")
-	}
-	vis := ansi.StringWidth(code)
-	if vis < codeW {
-		padStyle := lipgloss.NewStyle()
-		if lineBg != nil {
-			padStyle = padStyle.Background(lineBg)
-		}
-		code += padStyle.Render(strings.Repeat(" ", codeW-vis))
-	}
-
-	return gutterStyle.Render(numStr+" ") + markStyle.Render(marker) + code
+	return vis.gutterStyle.Render(numStr+" ") + vis.markStyle.Render(vis.marker) + code
 }
 
 func (m Model) commentKindColor(k comments.Kind) color.Color {
@@ -741,18 +719,33 @@ func (m Model) commentKindColor(k comments.Kind) color.Color {
 	}
 }
 
-func (m Model) renderInlineCommentLines(c comments.Comment, width int) []string {
-	badgeColor := m.theme.StatusMod
-	switch c.Status {
+func (m Model) commentStatusColor(status comments.Status) color.Color {
+	switch status {
 	case comments.StatusSent:
-		badgeColor = m.theme.Accent
+		return m.theme.Accent
 	case comments.StatusResolved:
-		badgeColor = m.theme.StatusAdd
+		return m.theme.StatusAdd
 	case comments.StatusStale:
-		badgeColor = m.theme.StatusDel
+		return m.theme.StatusDel
+	default:
+		return m.theme.StatusMod
 	}
+}
 
-	badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Render("[" + string(c.Status) + "]")
+func wrapClampedLines(text string, width, maxLines int) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	parts := strings.Split(ansi.Wordwrap(text, width, ""), "\n")
+	if len(parts) > maxLines {
+		tail := strings.Join(parts[maxLines-1:], " ")
+		parts = append(parts[:maxLines-1], ansi.Truncate(tail, width, "…"))
+	}
+	return parts
+}
+
+func (m Model) renderInlineCommentLines(c comments.Comment, width int) []string {
+	badge := lipgloss.NewStyle().Foreground(m.commentStatusColor(c.Status)).Bold(true).Render("[" + string(c.Status) + "]")
 	k := comments.NormalizeKind(c.Kind)
 	kindBadge := " " + lipgloss.NewStyle().Foreground(m.commentKindColor(k)).Bold(true).Render("["+string(k)+"]")
 	rangeBadge := ""
@@ -773,13 +766,7 @@ func (m Model) renderInlineCommentLines(c comments.Comment, width int) []string 
 		return []string{"   " + ansi.Truncate(box, maxBoxW, "…")}
 	}
 
-	wrapped := ansi.Wordwrap(sanBody, bodyW, "")
-	parts := strings.Split(wrapped, "\n")
-	const maxLines = 3
-	if len(parts) > maxLines {
-		tail := strings.Join(parts[maxLines-1:], " ")
-		parts = append(parts[:maxLines-1], ansi.Truncate(tail, bodyW, "…"))
-	}
+	parts := wrapClampedLines(sanBody, bodyW, 3)
 	out := make([]string, 0, len(parts))
 	for i, part := range parts {
 		lead := "  "
@@ -1091,50 +1078,36 @@ func (m Model) renderBody() (string, *tea.Cursor) {
 	if m.isCompact() {
 		boxH = h
 	}
-	if m.showHelp {
-		rect := m.modalBoxRect(modalHelp, h)
-		modal := m.renderHelpOverlay(h)
-		if !rect.floating {
-			return modal, nil
-		}
-		return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), nil
+	var rect modalRect
+	var modal string
+	var cursor *tea.Cursor
+	switch m.mode {
+	case modeHelp:
+		rect = m.modalBoxRect(modalHelp, h)
+		modal = m.renderHelpOverlay(rect)
+	case modeBranchPicker:
+		rect = m.modalBoxRect(modalBranchPicker, h)
+		modal, cursor = m.renderBranchPickerOverlay(rect)
+	case modePalette:
+		rect = m.modalBoxRect(modalPalette, h)
+		modal, cursor = m.renderPaletteOverlay(rect)
+	case modeCommentsList:
+		rect = m.modalBoxRect(modalComments, h)
+		modal = m.renderCommentsOverlayRect(rect)
+	case modeGrep:
+		rect = m.modalBoxRect(modalGrep, h)
+		modal, cursor = m.renderGrepOverlayRect(rect)
+	default:
+		return m.renderBaseBody(h, boxH), nil
 	}
-	if m.branchPickerMode {
-		rect := m.modalBoxRect(modalBranchPicker, h)
-		modal, cursor := m.renderBranchPickerOverlay(h)
-		if !rect.floating {
-			return modal, cursor
-		}
-		return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), cursor
+	if !rect.floating {
+		return modal, cursor
 	}
-	if m.paletteMode {
-		rect := m.modalBoxRect(modalPalette, h)
-		modal, cursor := m.renderPaletteOverlay(h)
-		if !rect.floating {
-			return modal, cursor
-		}
-		return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), cursor
-	}
-	if m.commentsListMode {
-		rect := m.modalBoxRect(modalComments, h)
-		modal := m.renderCommentsOverlay(h)
-		if !rect.floating {
-			return modal, nil
-		}
-		return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), nil
-	}
-	if m.grepMode {
-		rect := m.modalBoxRect(modalGrep, h)
-		modal, cursor := m.renderGrepOverlay(h)
-		if !rect.floating {
-			return modal, cursor
-		}
-		return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), cursor
-	}
-	return m.renderBaseBody(h, boxH), nil
+	return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), cursor
 }
 
 func (m Model) renderDiffPane(h int) string {
+	m.syncRowCache()
 	w := max(10, m.diffWidth())
 	borderColor := m.theme.BorderInactive
 	if m.focused && (m.activePane == focusDiff || !m.sidebarVisible()) {
@@ -1267,13 +1240,13 @@ func (m Model) renderPromptInput(prompt, hintText, query string, cursor int) (st
 }
 
 func (m Model) renderFooterWithCursor() (string, int, bool) {
-	if m.searchMode {
+	if m.mode == modeSearch {
 		prompt := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(" Find > ")
 		rendered, cursorX := m.renderPromptInput(prompt, "  [Enter search · Esc clear]", m.searchQuery, m.searchCursor)
 		return rendered, cursorX, true
 	}
 
-	if m.filterMode {
+	if m.mode == modeFilter {
 		prompt := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(" Filter / ")
 		hint := "  [Enter open · ↑/↓ select · Esc cancel]"
 		if m.filterPersistent {
@@ -1283,7 +1256,7 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 		return rendered, cursorX, true
 	}
 
-	if m.commentMode && (m.commentTarget != nil || m.commentEditID != "" || m.commentGeneral) {
+	if m.mode == modeComment && (m.commentTarget != nil || m.commentEditID != "" || m.commentGeneral) {
 		promptLabel := " Edit "
 		if m.commentGeneral {
 			promptLabel = " General "
@@ -1313,7 +1286,11 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 	}
 
 	if m.visualMode {
-		lo, hi := m.selectedRowBounds()
+		codeLines := len(m.selectedDiffLines())
+		lineWord := "lines"
+		if codeLines == 1 {
+			lineWord = "line"
+		}
 		sideLabel := ""
 		sideHint := ""
 		if m.isSplitActive() {
@@ -1328,7 +1305,7 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 			Background(m.theme.Accent).
 			Foreground(lipgloss.Color("#111111")).
 			Bold(true).
-			Render(fmt.Sprintf(" VISUAL%s · %d lines ", sideLabel, hi-lo+1))
+			Render(fmt.Sprintf(" VISUAL%s · %d %s ", sideLabel, codeLines, lineWord))
 		sendLabel := "send to agent"
 		if !m.canComment() {
 			sendLabel = "ask agent"
@@ -1390,7 +1367,7 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 			footerHintPart{m.keymap.IsEnabled(actCommentsPanel), m.keymap.Primary(actCommentsPanel) + " send"},
 			footerHintPart{m.keymap.IsEnabled(actHelp), m.keymap.Primary(actHelp) + " help"},
 		)
-	case m.activePane == focusFiles && m.sidebarVisible():
+	case m.inSidebar():
 		keys = joinEnabledHints(
 			footerHintPart{m.isReadOnlyScope(), "read-only"},
 			footerHintPart{m.keymap.IsEnabled(actLeft) || m.keymap.IsEnabled(actRight), m.keymap.PairSlash(actLeft, actRight) + " fold/open"},

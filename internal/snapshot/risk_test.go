@@ -184,6 +184,93 @@ func TestClassifyFileRisk(t *testing.T) {
 			wantLevel: RiskNone,
 			wantHigh:  false,
 		},
+		{
+			name: "unicode case-folding expansion before keyword does not panic",
+			file: FileChange{
+				Path:      "config/i18n.go",
+				Status:    "M",
+				Additions: 2,
+				Hunks: []Hunk{{
+					Lines: []DiffLine{
+						{Kind: LineAdd, Text: "İİİpassword"},
+						{Kind: LineAdd, Text: `// İstanbullu; password = "S3cr3tPr0dP@ssw0rd99"`},
+					},
+				}},
+			},
+			wantLevel: RiskSecret,
+			wantHigh:  true,
+		},
+		{
+			name: "second keyword on same line after non-assignment mention is detected",
+			file: FileChange{
+				Path:      "config/auth.go",
+				Status:    "M",
+				Additions: 1,
+				Hunks: []Hunk{{
+					Lines: []DiffLine{{Kind: LineAdd, Text: `// set api_key in env; password = "S3cr3tPr0dP@ssw0rd99"`}},
+				}},
+			},
+			wantLevel: RiskSecret,
+			wantHigh:  true,
+		},
+		{
+			name: "second token prefix occurrence on same line is detected",
+			file: FileChange{
+				Path:      "cmd/client.go",
+				Status:    "M",
+				Additions: 1,
+				Hunks: []Hunk{{
+					Lines: []DiffLine{{Kind: LineAdd, Text: `if strings.HasPrefix(tok, "ghp_") { tok = "ghp_1234567890abcdef" }`}},
+				}},
+			},
+			wantLevel: RiskSecret,
+			wantHigh:  true,
+		},
+		{
+			name: "token placeholder and mid-identifier AKIA are ignored",
+			file: FileChange{
+				Path:      "cmd/client.go",
+				Status:    "M",
+				Additions: 2,
+				Hunks: []Hunk{{
+					Lines: []DiffLine{
+						{Kind: LineAdd, Text: `const sample = "ghp_xxxxxxxxxxxxxxxx"`},
+						{Kind: LineAdd, Text: `const MY_AKIA1234567890ABCDEF = 1`},
+					},
+				}},
+			},
+			wantLevel: RiskNone,
+			wantHigh:  false,
+		},
+		{
+			name: "unquoted env secret assignment is detected",
+			file: FileChange{
+				Path:      ".env.production",
+				Status:    "M",
+				Additions: 1,
+				Hunks: []Hunk{{
+					Lines: []DiffLine{{Kind: LineAdd, Text: `API_KEY=live_9f8e7d6c5b4a3210`}},
+				}},
+			},
+			wantLevel: RiskSecret,
+			wantHigh:  true,
+		},
+		{
+			name: "unquoted env var expansion and plain identifier are not flagged as secrets",
+			file: FileChange{
+				Path:      "config/app.yaml",
+				Status:    "M",
+				Additions: 2,
+				Hunks: []Hunk{{
+					Lines: []DiffLine{
+						{Kind: LineAdd, Text: `api_key: ${PROD_API_KEY_12345678}`},
+						{Kind: LineAdd, Text: `password: default_database_password`},
+					},
+				}},
+			},
+			wantLevel: RiskNone,
+			wantHigh:  false,
+		},
 	}
 
 	for _, tc := range tests {

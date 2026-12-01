@@ -37,7 +37,7 @@ func TestAsyncLoadSeqDiscardsStaleAndHandlesTrimmedGrep(t *testing.T) {
 	}
 
 	// Whitespace-padded grepQuery with matching seq updates grepHits.
-	m.grepMode = true
+	m.mode = modeGrep
 	m.grepInputFocused = true
 	m.grepQuery = "  target  "
 	m.grepSeq = 3
@@ -107,7 +107,7 @@ func TestMultiLineCommentSpanningDeletedLinesNotStale(t *testing.T) {
 
 	next, _ = m.Update(tea.KeyPressMsg{Text: "c"})
 	m = next.(Model)
-	if !m.commentMode {
+	if m.mode != modeComment {
 		t.Fatalf("expected commentMode active")
 	}
 	wantSnippet := "line1\nnewLine\nline3"

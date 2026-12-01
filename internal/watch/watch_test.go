@@ -99,10 +99,9 @@ func TestWatcherCoalescesEditsAndDetectsAtomicAndGitMeta(t *testing.T) {
 	assertNoEvent(t, w.Events(), 120*time.Millisecond)
 
 	// Atomic write (temp file + rename) must trigger an event.
-	if _, err := fsatomic.WriteFile(fsatomic.WriteRequest{
+	if err := fsatomic.WriteFile(fsatomic.WriteRequest{
 		Path:    filepath.Join(repo, "atomic.go"),
 		Content: []byte("package main\n"),
-		Actor:   "test",
 	}); err != nil {
 		t.Fatalf("fsatomic.WriteFile failed: %v", err)
 	}
@@ -184,10 +183,9 @@ func TestWatcherDegradedBudgetAndFocusFileAndSingleFile(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(repo, "other.md"), []byte("ignore"), 0o644)
 	assertNoEvent(t, sw.Events(), 120*time.Millisecond)
 
-	if _, err := fsatomic.WriteFile(fsatomic.WriteRequest{
+	if err := fsatomic.WriteFile(fsatomic.WriteRequest{
 		Path:    sfPath,
 		Content: []byte("# Updated Plan\n"),
-		Actor:   "test",
 	}); err != nil {
 		t.Fatalf("atomic update PLAN.md: %v", err)
 	}

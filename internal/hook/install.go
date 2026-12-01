@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,22 +136,13 @@ func installLockPath(cfgPath string) string {
 	if err != nil {
 		abs = filepath.Clean(cfgPath)
 	}
-	sum := fsatomic.HashBytes([]byte(abs))
-	if len(sum) > 16 {
-		sum = sum[:16]
-	}
+	sum := fsatomic.HashBytes([]byte(abs))[:16]
 	return filepath.Join(os.TempDir(), fmt.Sprintf("rexlens-install-%d-%s.lock", os.Getuid(), sum))
 }
 
 func withLockedJSONConfig(cfgPath string, createIfMissing, dryRun bool, mutate func(root map[string]any) (bool, error)) (bool, error) {
 	changed := false
 	err := fsatomic.WithLock(installLockPath(cfgPath), func() error {
-		if createIfMissing {
-			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-				return fmt.Errorf("creating hook config dir: %w", err)
-			}
-		}
-
 		root, exists, err := readJSONConfigIfPresent(cfgPath)
 		if err != nil {
 			return err
@@ -176,9 +168,17 @@ func withLockedJSONConfig(cfgPath string, createIfMissing, dryRun bool, mutate f
 			}
 			return nil
 		}
-		return fsatomic.WriteJSON(cfgPath, "install", root)
+		return fsatomic.WriteJSON(cfgPath, root)
 	})
 	return changed, err
+}
+
+func commandHook(command string) map[string]any {
+	return map[string]any{
+		"type":    "command",
+		"command": command,
+		"timeout": 10,
+	}
 }
 
 func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, includeMatcher bool) error {
@@ -201,29 +201,33 @@ func mergeClaudeStyleHooks(cfgPath string, agent Agent, binaryPath string, inclu
 }
 
 func upsertHookCommand(existing any, command string, includeMatcher bool) []any {
-	entries := []any{}
-	if list, ok := existing.([]any); ok {
-		for _, item := range list {
-			kept, ok, _ := filterWrapperEntryDetailed(item)
-			if ok {
-				entries = append(entries, kept)
-			}
-		}
-	}
-
-	hookObj := map[string]any{
-		"type":    "command",
-		"command": command,
-		"timeout": 10,
-	}
+	entries, _ := filterWrapperList(existing)
 	wrapper := map[string]any{
-		"hooks": []any{hookObj},
+		"hooks": []any{commandHook(command)},
 	}
 	if includeMatcher {
 		wrapper["matcher"] = ".*"
 	}
-
 	return append(entries, wrapper)
+}
+
+func filterWrapperList(existing any) ([]any, bool) {
+	list, ok := existing.([]any)
+	if !ok {
+		return nil, false
+	}
+	kept := make([]any, 0, len(list))
+	changed := false
+	for _, item := range list {
+		nextItem, keepWrapper, removed := filterWrapperEntryDetailed(item)
+		if removed {
+			changed = true
+		}
+		if keepWrapper {
+			kept = append(kept, nextItem)
+		}
+	}
+	return kept, changed
 }
 
 func filterWrapperEntryDetailed(entry any) (any, bool, bool) {
@@ -247,10 +251,7 @@ func filterWrapperEntryDetailed(entry any) (any, bool, bool) {
 	if len(keptHooks) == len(rawHooks) {
 		return entry, true, false
 	}
-	cloned := make(map[string]any, len(m))
-	for k, v := range m {
-		cloned[k] = v
-	}
+	cloned := maps.Clone(m)
 	cloned["hooks"] = keptHooks
 	return cloned, true, true
 }
@@ -299,20 +300,8 @@ func mergeAgyHooks(cfgPath, binaryPath string) error {
 		// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
 		// so --repo .. targets the repository root directly.
 		root["rexlens"] = map[string]any{
-			"PreInvocation": []any{
-				map[string]any{
-					"type":    "command",
-					"command": fmt.Sprintf("%s hook --agent agy --event turn-start --repo ..", quotedBin),
-					"timeout": 10,
-				},
-			},
-			"Stop": []any{
-				map[string]any{
-					"type":    "command",
-					"command": fmt.Sprintf("%s hook --agent agy --event turn-end --repo ..", quotedBin),
-					"timeout": 10,
-				},
-			},
+			"PreInvocation": []any{commandHook(fmt.Sprintf("%s hook --agent agy --event turn-start --repo ..", quotedBin))},
+			"Stop":          []any{commandHook(fmt.Sprintf("%s hook --agent agy --event turn-end --repo ..", quotedBin))},
 		}
 		return true, nil
 	})
@@ -349,21 +338,7 @@ func uninstallClaudeStyleHooks(cfgPath string, dryRun bool) (bool, error) {
 
 		changed := false
 		for _, ev := range []string{"UserPromptSubmit", "Stop"} {
-			list, hasEv := hooksMap[ev].([]any)
-			if !hasEv {
-				continue
-			}
-			kept := make([]any, 0, len(list))
-			evChanged := false
-			for _, item := range list {
-				nextItem, keepWrapper, removed := filterWrapperEntryDetailed(item)
-				if removed {
-					evChanged = true
-				}
-				if keepWrapper {
-					kept = append(kept, nextItem)
-				}
-			}
+			kept, evChanged := filterWrapperList(hooksMap[ev])
 			if !evChanged {
 				continue
 			}

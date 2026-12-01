@@ -2,7 +2,35 @@ package snapshot
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
+)
+
+var (
+	generatedSuffixes = []string{
+		".pb.go", "_pb2.py", "_pb2.pyi", ".pb.ts", ".pb.js", ".pb.cc", ".pb.h",
+		".gen.go", "_gen.go", ".generated.go",
+		".g.dart", ".freezed.dart",
+		".min.js", ".min.css",
+		".js.map", ".css.map", ".d.ts.map",
+		".snap",
+	}
+	skipMarkers = []string{
+		"t.Skip(", "t.Skipf(", "t.SkipNow(",
+		".skip(", "xit(", "xdescribe(",
+		"@pytest.mark.skip", "#[ignore]",
+	}
+	privateKeyHeaders = []string{
+		"-----BEGIN RSA PRIVATE KEY-----",
+		"-----BEGIN OPENSSH PRIVATE KEY-----",
+		"-----BEGIN PRIVATE KEY-----",
+		"-----BEGIN EC PRIVATE KEY-----",
+		"-----BEGIN DSA PRIVATE KEY-----",
+		"-----BEGIN PGP PRIVATE KEY BLOCK-----",
+	}
+	knownTokenPrefixes = []string{"ghp_", "gho_", "github_pat_", "sk-proj-", "sk-ant-", "xoxb-", "xoxp-"}
+	secretKeywords     = []string{"api_key", "apikey", "secret_key", "access_token", "password"}
+	secretPlaceholders = []string{"example", "dummy", "test", "fake", "placeholder", "your_", "changeme", "xxxx", "<"}
 )
 
 // RiskLevel ranks the review attention priority of a changed file.
@@ -46,19 +74,9 @@ func IsGeneratedOrLockfile(path string) bool {
 		"pubspec.lock", "packages.lock.json", "gradle.lockfile", "flake.lock", "mix.lock":
 		return true
 	}
-	for _, suf := range []string{
-		".pb.go", "_pb2.py", "_pb2.pyi", ".pb.ts", ".pb.js", ".pb.cc", ".pb.h",
-		".gen.go", "_gen.go", ".generated.go",
-		".g.dart", ".freezed.dart",
-		".min.js", ".min.css",
-		".js.map", ".css.map", ".d.ts.map",
-		".snap",
-	} {
-		if strings.HasSuffix(base, suf) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(generatedSuffixes, func(suf string) bool {
+		return strings.HasSuffix(base, suf)
+	})
 }
 
 // ClassifyFileRisk performs fast, pure-memory heuristics on a FileChange to highlight
@@ -66,27 +84,21 @@ func IsGeneratedOrLockfile(path string) bool {
 func ClassifyFileRisk(f FileChange) FileRisk {
 	var risk FileRisk
 	addSignal := func(lvl RiskLevel, reason string) {
-		if lvl > risk.Level {
-			risk.Level = lvl
-		}
-		for _, existing := range risk.Reasons {
-			if existing == reason {
-				return
-			}
-		}
+		risk.Level = max(risk.Level, lvl)
 		risk.Reasons = append(risk.Reasons, reason)
 	}
 
+	isGen := IsGeneratedOrLockfile(f.Path)
 	if hasPotentialSecret(f) {
 		addSignal(RiskSecret, "possible secret")
 	}
-	if isConfigOrInfraPath(f.Path) {
+	if !isGen && isConfigOrInfraPath(f.Path) {
 		addSignal(RiskConfig, "config/CI/infra")
 	}
 	if isTestDeletedOrSkipped(f) {
 		addSignal(RiskTestDel, "test deleted/skipped")
 	}
-	if IsGeneratedOrLockfile(f.Path) {
+	if isGen {
 		addSignal(RiskLockGen, "generated/lockfile")
 	}
 	return risk
@@ -98,24 +110,15 @@ func isTestFilePath(relPath string) bool {
 	if strings.Contains(slash, "/__tests__/") || strings.HasPrefix(slash, "__tests__/") {
 		return true
 	}
-	if strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, "_test.py") || strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py") {
+	if strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, "_test.py") || (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
 		return true
 	}
-	for _, marker := range []string{".test.", ".spec."} {
-		if strings.Contains(base, marker) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(base, ".test.") || strings.Contains(base, ".spec.")
 }
 
 func isConfigOrInfraPath(relPath string) bool {
 	slash := strings.ToLower(filepath.ToSlash(relPath))
 	base := filepath.Base(slash)
-
-	if IsGeneratedOrLockfile(relPath) {
-		return false
-	}
 
 	if base == ".env" || strings.HasPrefix(base, ".env.") {
 		return !strings.HasSuffix(base, ".example") && !strings.HasSuffix(base, ".sample") && !strings.HasSuffix(base, ".template")
@@ -145,34 +148,18 @@ func isTestDeletedOrSkipped(f FileChange) bool {
 	if !isTestFilePath(f.Path) {
 		return false
 	}
-	if f.Status == "D" {
-		return true
-	}
-	if f.Deletions >= 10 && f.Deletions > f.Additions*2 {
+	if f.Status == "D" || (f.Deletions >= 10 && f.Deletions > f.Additions*2) {
 		return true
 	}
 	if f.Binary || f.Truncated {
 		return false
 	}
-	skipMarkers := []string{
-		"t.Skip(",
-		"t.Skipf(",
-		"t.SkipNow(",
-		".skip(",
-		"xit(",
-		"xdescribe(",
-		"@pytest.mark.skip",
-		"#[ignore]",
-	}
 	for _, h := range f.Hunks {
 		for _, l := range h.Lines {
-			if l.Kind != LineAdd {
-				continue
-			}
-			for _, m := range skipMarkers {
-				if strings.Contains(l.Text, m) {
-					return true
-				}
+			if l.Kind == LineAdd && slices.ContainsFunc(skipMarkers, func(m string) bool {
+				return strings.Contains(l.Text, m)
+			}) {
+				return true
 			}
 		}
 	}
@@ -203,59 +190,67 @@ func hasPotentialSecret(f FileChange) bool {
 func isDocOrExamplePath(relPath string) bool {
 	slash := strings.ToLower(filepath.ToSlash(relPath))
 	base := filepath.Base(slash)
-	ext := filepath.Ext(base)
-	if ext == ".md" || ext == ".markdown" || ext == ".txt" || ext == ".rst" {
+	switch filepath.Ext(base) {
+	case ".md", ".markdown", ".txt", ".rst":
 		return true
 	}
 	return strings.Contains(base, "example") || strings.Contains(base, "sample") || strings.Contains(base, "template")
 }
 
 func containsPrivateKeyHeader(line string) bool {
-	for _, hdr := range []string{
-		"-----BEGIN RSA PRIVATE KEY-----",
-		"-----BEGIN OPENSSH PRIVATE KEY-----",
-		"-----BEGIN PRIVATE KEY-----",
-		"-----BEGIN EC PRIVATE KEY-----",
-		"-----BEGIN DSA PRIVATE KEY-----",
-		"-----BEGIN PGP PRIVATE KEY BLOCK-----",
-	} {
-		if strings.Contains(line, hdr) {
+	return slices.ContainsFunc(privateKeyHeaders, func(hdr string) bool {
+		return strings.Contains(line, hdr)
+	})
+}
+
+func containsKnownTokenPrefix(line string) bool {
+	for _, p := range knownTokenPrefixes {
+		if hasTokenPrefixMatch(line, p, 12, tokenRunLen) {
 			return true
 		}
+	}
+	if hasTokenPrefixMatch(line, "AKIA", 16, upperAlnumRunLen) {
+		return true
+	}
+	return hasTokenPrefixMatch(line, "AIza", 31, tokenRunLen)
+}
+
+func hasTokenPrefixMatch(line, prefix string, minRun int, runLen func(string) int) bool {
+	offset := 0
+	for offset < len(line) {
+		rel := strings.Index(line[offset:], prefix)
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		after := idx + len(prefix)
+		if idx == 0 || !isTokenByte(line[idx-1]) {
+			if n := runLen(line[after:]); n >= minRun {
+				val := strings.ToLower(line[after : after+n])
+				if !isSecretPlaceholder(val) {
+					return true
+				}
+			}
+		}
+		offset = after
 	}
 	return false
 }
 
-func containsKnownTokenPrefix(line string) bool {
-	for _, p := range []string{"ghp_", "gho_", "github_pat_", "sk-proj-", "sk-ant-", "xoxb-", "xoxp-"} {
-		if idx := strings.Index(line, p); idx >= 0 {
-			rest := line[idx+len(p):]
-			if tokenRunLen(rest) >= 12 {
-				return true
-			}
-		}
-	}
-	if idx := strings.Index(line, "AKIA"); idx >= 0 {
-		rest := line[idx+4:]
-		if upperAlnumRunLen(rest) >= 16 {
-			return true
-		}
-	}
-	if idx := strings.Index(line, "AIza"); idx >= 0 {
-		rest := line[idx+4:]
-		if tokenRunLen(rest) >= 31 {
-			return true
-		}
-	}
-	return false
+func isTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func isSecretPlaceholder(lowerVal string) bool {
+	return slices.ContainsFunc(secretPlaceholders, func(placeholder string) bool {
+		return strings.Contains(lowerVal, placeholder)
+	})
 }
 
 func tokenRunLen(s string) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isTok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-		if !isTok {
+		if !isTokenByte(s[i]) {
 			break
 		}
 		n++
@@ -278,42 +273,55 @@ func upperAlnumRunLen(s string) int {
 
 func containsHardcodedSecretAssign(line string) bool {
 	lower := strings.ToLower(line)
-	keyIdx := -1
-	for _, kw := range []string{"api_key", "apikey", "secret_key", "access_token", "password"} {
-		if idx := strings.Index(lower, kw); idx >= 0 {
-			keyIdx = idx + len(kw)
-			break
+	for _, kw := range secretKeywords {
+		offset := 0
+		for offset < len(lower) {
+			rel := strings.Index(lower[offset:], kw)
+			if rel < 0 {
+				break
+			}
+			after := offset + rel + len(kw)
+			if hasSecretAssignValue(lower[after:]) {
+				return true
+			}
+			offset = after
 		}
 	}
-	if keyIdx < 0 {
-		return false
-	}
-	rest := line[keyIdx:]
+	return false
+}
+
+func hasSecretAssignValue(rest string) bool {
 	sepIdx := strings.IndexAny(rest, "=:")
 	if sepIdx < 0 || sepIdx > 8 {
 		return false
 	}
 	after := strings.TrimSpace(rest[sepIdx+1:])
-	if len(after) < 18 {
+	if len(after) < 16 {
 		return false
 	}
 	quote := after[0]
-	if quote != '"' && quote != '\'' {
-		return false
-	}
-	endQ := strings.IndexByte(after[1:], quote)
-	if endQ < 16 {
-		return false
-	}
-	val := after[1 : 1+endQ]
-	if strings.ContainsAny(val, " \t${}") {
-		return false
-	}
-	lowerVal := strings.ToLower(val)
-	for _, placeholder := range []string{"example", "dummy", "test", "fake", "placeholder", "your_", "changeme", "xxxx", "<"} {
-		if strings.Contains(lowerVal, placeholder) {
+	if quote == '"' || quote == '\'' {
+		endQ := strings.IndexByte(after[1:], quote)
+		if endQ < 16 {
 			return false
 		}
+		val := after[1 : 1+endQ]
+		if strings.ContainsAny(val, " \t${}") {
+			return false
+		}
+		return !isSecretPlaceholder(val)
 	}
-	return true
+
+	end := strings.IndexAny(after, " \t\r\n,;#")
+	val := after
+	if end >= 0 {
+		val = after[:end]
+	}
+	if len(val) < 16 || strings.ContainsAny(val, "${}()[]<>\\/") {
+		return false
+	}
+	if !strings.ContainsAny(val, "0123456789") {
+		return false
+	}
+	return !isSecretPlaceholder(val)
 }

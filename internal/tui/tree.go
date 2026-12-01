@@ -1,9 +1,10 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -212,28 +213,24 @@ func buildSortedFileRows(
 		if hidePath != nil && hidePath(f.Path) {
 			continue
 		}
-		if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) {
+		if query != "" && !fuzzyMatchFold(f.Path, query) {
 			continue
 		}
 		indices = append(indices, idx)
 	}
 
-	sort.SliceStable(indices, func(i, j int) bool {
-		a := files[indices[i]]
-		b := files[indices[j]]
+	slices.SortStableFunc(indices, func(i, j int) int {
+		a := files[i]
+		b := files[j]
 		if sortMode == TreeSortRisk {
-			ra := fileRisks[a.Path].Level
-			rb := fileRisks[b.Path].Level
-			if ra != rb {
-				return ra > rb
+			if c := cmp.Compare(fileRisks[b.Path].Level, fileRisks[a.Path].Level); c != 0 {
+				return c
 			}
 		}
-		ca := a.Additions + a.Deletions
-		cb := b.Additions + b.Deletions
-		if ca != cb {
-			return ca > cb
+		if c := cmp.Compare(b.Additions+b.Deletions, a.Additions+a.Deletions); c != 0 {
+			return c
 		}
-		return a.Path < b.Path
+		return cmp.Compare(a.Path, b.Path)
 	})
 
 	rows := make([]treeRow, 0, len(indices))
@@ -299,11 +296,14 @@ func flattenNode(
 	for _, c := range parent.children {
 		children = append(children, c)
 	}
-	sort.Slice(children, func(i, j int) bool {
-		if children[i].isDir != children[j].isDir {
-			return children[i].isDir
+	slices.SortFunc(children, func(a, b *treeNode) int {
+		if a.isDir != b.isDir {
+			if a.isDir {
+				return -1
+			}
+			return 1
 		}
-		return children[i].lowerName < children[j].lowerName
+		return cmp.Compare(a.lowerName, b.lowerName)
 	})
 
 	for _, c := range children {
@@ -384,6 +384,23 @@ func fuzzyMatch(target, query string) bool {
 	return true
 }
 
+func appendFilteredFileRows(rows []treeRow, files []snapshot.FileChange, depth int, query string, matchAll bool) []treeRow {
+	for idx, f := range files {
+		if !matchAll && query != "" && !fuzzyMatchFold(f.Path, query) {
+			continue
+		}
+		rows = append(rows, treeRow{
+			path:       f.Path,
+			label:      f.Path,
+			depth:      depth,
+			fileIdx:    idx,
+			status:     f.Status,
+			hasChanges: true,
+		})
+	}
+	return rows
+}
+
 // buildTurnTreeRows builds a newest-first collapsible tree of agent turns and the active turn's changed files.
 func buildTurnTreeRows(
 	turns []snapshot.TurnRecord,
@@ -396,30 +413,15 @@ func buildTurnTreeRows(
 	query := strings.ToLower(strings.TrimSpace(filterQuery))
 
 	if len(turns) == 0 {
-		for idx, f := range activeFiles {
-			if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) {
-				continue
-			}
-			rows = append(rows, treeRow{
-				path:       f.Path,
-				label:      f.Path,
-				depth:      0,
-				fileIdx:    idx,
-				status:     f.Status,
-				hasChanges: true,
-			})
-		}
-		return rows
+		return appendFilteredFileRows(rows, activeFiles, 0, query, false)
 	}
 
 	for i := len(turns) - 1; i >= 0; i-- {
 		t := turns[i]
 		isActive := i == activeTurnIdx
-		isExpanded := false
+		isExpanded := isActive
 		if override, ok := expandedTurns[t.Index]; ok {
 			isExpanded = override && isActive
-		} else {
-			isExpanded = isActive
 		}
 
 		agentTag := ""
@@ -441,19 +443,7 @@ func buildTurnTreeRows(
 		})
 
 		if isActive && isExpanded {
-			for idx, f := range activeFiles {
-				if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) {
-					continue
-				}
-				rows = append(rows, treeRow{
-					path:       f.Path,
-					label:      f.Path,
-					depth:      1,
-					fileIdx:    idx,
-					status:     f.Status,
-					hasChanges: true,
-				})
-			}
+			rows = appendFilteredFileRows(rows, activeFiles, 1, query, false)
 		}
 	}
 
@@ -474,14 +464,13 @@ func buildCommitTreeRows(
 
 	for i, c := range commits {
 		isActive := i == activeCommitIdx
-		isExpanded := false
+		isExpanded := isActive
 		if override, ok := expandedCommits[c.Hash]; ok {
 			isExpanded = override && isActive
-		} else {
-			isExpanded = isActive
 		}
 
-		if query != "" && !isActive && !fuzzyMatch(strings.ToLower(c.ShortHash+" "+c.Subject), query) {
+		commitMatches := query == "" || fuzzyMatchFold(c.ShortHash+" "+c.Subject, query)
+		if !isActive && !commitMatches {
 			continue
 		}
 
@@ -499,20 +488,7 @@ func buildCommitTreeRows(
 		})
 
 		if isActive && isExpanded {
-			for idx, f := range activeFiles {
-				if query != "" && !fuzzyMatch(strings.ToLower(f.Path), query) &&
-					!fuzzyMatch(strings.ToLower(c.ShortHash+" "+c.Subject), query) {
-					continue
-				}
-				rows = append(rows, treeRow{
-					path:       f.Path,
-					label:      f.Path,
-					depth:      1,
-					fileIdx:    idx,
-					status:     f.Status,
-					hasChanges: true,
-				})
-			}
+			rows = appendFilteredFileRows(rows, activeFiles, 1, query, commitMatches)
 		}
 	}
 

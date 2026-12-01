@@ -149,7 +149,7 @@ func TestWorktreeCommonDirAndSymlinkAndRenamePrune(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close watcher failed: %v", err)
 	}
-	w.pruneWatchedSubtree(filepath.Join(wtRoot, "pkg"))
+	w.pruneSubtree(w.watchedDirs, filepath.Join(wtRoot, "pkg"))
 	for dir := range w.watchedDirs {
 		if strings.Contains(dir, string(filepath.Separator)+"pkg") {
 			t.Fatalf("expected pkg subtree pruned from watchedDirs, still had %q", dir)

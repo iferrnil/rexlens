@@ -49,33 +49,11 @@ func sanitizePastePayload(s string) string {
 			sb.WriteRune(r)
 		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
 			continue
-		case !unicode.IsPrint(r) && r != ' ':
+		case !unicode.IsPrint(r):
 			continue
 		default:
 			sb.WriteRune(r)
 		}
 	}
 	return sb.String()
-}
-
-// safeCodeFence returns a Markdown backtick fence longer than any contiguous
-// backtick sequence present in body (minimum 3).
-func safeCodeFence(body string) string {
-	longest := 0
-	run := 0
-	for i := 0; i < len(body); i++ {
-		if body[i] == '`' {
-			run++
-			if run > longest {
-				longest = run
-			}
-		} else {
-			run = 0
-		}
-	}
-	n := longest + 1
-	if n < 3 {
-		n = 3
-	}
-	return strings.Repeat("`", n)
 }

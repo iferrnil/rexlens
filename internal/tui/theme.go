@@ -49,14 +49,10 @@ func DefaultWatchConfig() WatchConfig {
 // NormalizeWatchConfig fills unset defaults and clamps debounce into [50ms, 5000ms].
 func NormalizeWatchConfig(cfg WatchConfig) WatchConfig {
 	cfg.Configured = true
-	switch {
-	case cfg.DebounceMs <= 0:
+	if cfg.DebounceMs <= 0 {
 		cfg.DebounceMs = 200
-	case cfg.DebounceMs < 50:
-		cfg.DebounceMs = 50
-	case cfg.DebounceMs > 5000:
-		cfg.DebounceMs = 5000
 	}
+	cfg.DebounceMs = min(max(cfg.DebounceMs, 50), 5000)
 	return cfg
 }
 
@@ -105,44 +101,45 @@ type diffPaletteSpec struct {
 
 var presetDiffPalettes = map[string][2]diffPaletteSpec{
 	// [0] = light, [1] = dark
+	// addGutterBg/delGutterBg default to addLine/delLine when omitted.
 	"github": {
 		{
-			addLine: "#e6ffec", addGutterBg: "#e6ffec", addGutterFg: "#2d7a47", addWord: "#abf2bc", addSign: "#1a7f37",
-			delLine: "#ffebe9", delGutterBg: "#ffebe9", delGutterFg: "#b03a43", delWord: "#ffaba8", delSign: "#cf222e",
+			addLine: "#e6ffec", addGutterFg: "#2d7a47", addWord: "#abf2bc", addSign: "#1a7f37",
+			delLine: "#ffebe9", delGutterFg: "#b03a43", delWord: "#ffaba8", delSign: "#cf222e",
 		},
 		{
-			addLine: "#1c382c", addGutterBg: "#1c382c", addGutterFg: "#7cc29a", addWord: "#2b6149", addSign: "#4ac26b",
-			delLine: "#3b2029", delGutterBg: "#3b2029", delGutterFg: "#d18a98", delWord: "#662f40", delSign: "#ff6b6b",
+			addLine: "#1c382c", addGutterFg: "#7cc29a", addWord: "#2b6149", addSign: "#4ac26b",
+			delLine: "#3b2029", delGutterFg: "#d18a98", delWord: "#662f40", delSign: "#ff6b6b",
 		},
 	},
 	"catppuccin": {
 		{
-			addLine: "#e5f6e8", addGutterBg: "#e5f6e8", addGutterFg: "#3c8241", addWord: "#a9e2b4", addSign: "#40a02b",
-			delLine: "#fce8ee", delGutterBg: "#fce8ee", delGutterFg: "#b03352", delWord: "#f3aec2", delSign: "#d20f39",
+			addLine: "#e5f6e8", addGutterFg: "#3c8241", addWord: "#a9e2b4", addSign: "#40a02b",
+			delLine: "#fce8ee", delGutterFg: "#b03352", delWord: "#f3aec2", delSign: "#d20f39",
 		},
 		{
-			addLine: "#213831", addGutterBg: "#213831", addGutterFg: "#86caa6", addWord: "#326352", addSign: "#a6e3a1",
-			delLine: "#3e2331", delGutterBg: "#3e2331", delGutterFg: "#d58fa6", delWord: "#6b3550", delSign: "#f38ba8",
+			addLine: "#213831", addGutterFg: "#86caa6", addWord: "#326352", addSign: "#a6e3a1",
+			delLine: "#3e2331", delGutterFg: "#d58fa6", delWord: "#6b3550", delSign: "#f38ba8",
 		},
 	},
 	"tokyo": {
 		{
-			addLine: "#e4f5f2", addGutterBg: "#e4f5f2", addGutterFg: "#1f7b6a", addWord: "#9fd8ce", addSign: "#118c74",
-			delLine: "#fde9ee", delGutterBg: "#fde9ee", delGutterFg: "#a83c59", delWord: "#f2a8bc", delSign: "#c6355a",
+			addLine: "#e4f5f2", addGutterFg: "#1f7b6a", addWord: "#9fd8ce", addSign: "#118c74",
+			delLine: "#fde9ee", delGutterFg: "#a83c59", delWord: "#f2a8bc", delSign: "#c6355a",
 		},
 		{
-			addLine: "#1c373b", addGutterBg: "#1c373b", addGutterFg: "#72bfb8", addWord: "#2b5e63", addSign: "#73daca",
-			delLine: "#3c2132", delGutterBg: "#3c2132", delGutterFg: "#cf83a0", delWord: "#693250", delSign: "#f7768e",
+			addLine: "#1c373b", addGutterFg: "#72bfb8", addWord: "#2b5e63", addSign: "#73daca",
+			delLine: "#3c2132", delGutterFg: "#cf83a0", delWord: "#693250", delSign: "#f7768e",
 		},
 	},
 	"nord": {
 		{
-			addLine: "#edf4e8", addGutterBg: "#edf4e8", addGutterFg: "#547041", addWord: "#bdd6ae", addSign: "#5a7a42",
-			delLine: "#f8ecee", delGutterBg: "#f8ecee", delGutterFg: "#8f4750", delWord: "#e1b2bb", delSign: "#a5424c",
+			addLine: "#edf4e8", addGutterFg: "#547041", addWord: "#bdd6ae", addSign: "#5a7a42",
+			delLine: "#f8ecee", delGutterFg: "#8f4750", delWord: "#e1b2bb", delSign: "#a5424c",
 		},
 		{
-			addLine: "#243832", addGutterBg: "#243832", addGutterFg: "#92b086", addWord: "#3b5d50", addSign: "#a3be8c",
-			delLine: "#3d262c", delGutterBg: "#3d262c", delGutterFg: "#c47d86", delWord: "#683c46", delSign: "#bf616a",
+			addLine: "#243832", addGutterFg: "#92b086", addWord: "#3b5d50", addSign: "#a3be8c",
+			delLine: "#3d262c", delGutterFg: "#c47d86", delWord: "#683c46", delSign: "#bf616a",
 		},
 	},
 	"minimal": {
@@ -344,22 +341,8 @@ type sidebarPaletteSpec struct {
 }
 
 var presetSidebarPalettes = map[string][2]sidebarPaletteSpec{
-	// [0] = light, [1] = dark
+	// [0] = light, [1] = dark ("minimal" falls back to "github")
 	"github": {
-		{
-			borderActive: "#0969da", borderInactive: "#d0d7de",
-			accent: "#0969da", accentBg: "#ddf4ff",
-			selectBg: "#dfe7f0", treeActiveBg: "#eef3f8",
-			treeGuide: "#d8dee4", treeDirFg: "#1f2328",
-		},
-		{
-			borderActive: "#58a6ff", borderInactive: "#30363d",
-			accent: "#58a6ff", accentBg: "#1b2838",
-			selectBg: "#263344", treeActiveBg: "#19212c",
-			treeGuide: "#2d333b", treeDirFg: "#e6edf3",
-		},
-	},
-	"minimal": {
 		{
 			borderActive: "#0969da", borderInactive: "#d0d7de",
 			accent: "#0969da", accentBg: "#ddf4ff",
@@ -417,6 +400,17 @@ var presetSidebarPalettes = map[string][2]sidebarPaletteSpec{
 	},
 }
 
+func applyDiffSideOverrides(lineRaw, wordRaw, gutterRaw, signRaw string, lineBg, wordBg, gutterBg, signFg *color.Color) {
+	*lineBg = parseOptionalColor(lineRaw, *lineBg)
+	*wordBg = parseOptionalColor(wordRaw, *wordBg)
+	if strings.TrimSpace(lineRaw) != "" && *lineBg != nil && strings.TrimSpace(gutterRaw) == "" {
+		*gutterBg = *lineBg
+	} else {
+		*gutterBg = parseOptionalColor(gutterRaw, *gutterBg)
+	}
+	*signFg = parseOptionalColor(signRaw, *signFg)
+}
+
 func newThemeWithConfig(isDark bool, cfg ThemeConfig) Theme {
 	presetName := NormalizeDiffTheme(cfg.DiffTheme)
 	idx := 0
@@ -424,49 +418,40 @@ func newThemeWithConfig(isDark bool, cfg ThemeConfig) Theme {
 		idx = 1
 	}
 	spec := presetDiffPalettes[presetName][idx]
-	sideSpec := presetSidebarPalettes[presetName][idx]
+	sidePair, ok := presetSidebarPalettes[presetName]
+	if !ok {
+		sidePair = presetSidebarPalettes["github"]
+	}
+	sideSpec := sidePair[idx]
 
-	var t Theme
+	t := Theme{
+		IsDark:         isDark,
+		DiffThemeName:  presetName,
+		BorderActive:   lipgloss.Color(sideSpec.borderActive),
+		BorderInactive: lipgloss.Color(sideSpec.borderInactive),
+		Accent:         lipgloss.Color(sideSpec.accent),
+		AccentBg:       lipgloss.Color(sideSpec.accentBg),
+		SelectBg:       lipgloss.Color(sideSpec.selectBg),
+		TreeGuide:      lipgloss.Color(sideSpec.treeGuide),
+		TreeActiveBg:   lipgloss.Color(sideSpec.treeActiveBg),
+		TreeDirFg:      lipgloss.Color(sideSpec.treeDirFg),
+	}
 	if !isDark {
-		t = Theme{
-			IsDark:         false,
-			DiffThemeName:  presetName,
-			BorderActive:   lipgloss.Color(sideSpec.borderActive),
-			BorderInactive: lipgloss.Color(sideSpec.borderInactive),
-			TextPrimary:    lipgloss.Color("#1f2328"),
-			TextMuted:      lipgloss.Color("#656d76"),
-			Accent:         lipgloss.Color(sideSpec.accent),
-			AccentBg:       lipgloss.Color(sideSpec.accentBg),
-			StatusMod:      lipgloss.Color("#9a6700"),
-			StatusRename:   lipgloss.Color("#8250df"),
-			HunkHeader:     lipgloss.Color(sideSpec.accent),
-			LineNumFg:      lipgloss.Color("#6e7781"),
-			SelectBg:       lipgloss.Color(sideSpec.selectBg),
-			VisualBg:       lipgloss.Color("#d2e4ff"),
-			TreeGuide:      lipgloss.Color(sideSpec.treeGuide),
-			TreeActiveBg:   lipgloss.Color(sideSpec.treeActiveBg),
-			TreeDirFg:      lipgloss.Color(sideSpec.treeDirFg),
-		}
+		t.TextPrimary = lipgloss.Color("#1f2328")
+		t.TextMuted = lipgloss.Color("#656d76")
+		t.StatusMod = lipgloss.Color("#9a6700")
+		t.StatusRename = lipgloss.Color("#8250df")
+		t.HunkHeader = t.Accent
+		t.LineNumFg = lipgloss.Color("#6e7781")
+		t.VisualBg = lipgloss.Color("#d2e4ff")
 	} else {
-		t = Theme{
-			IsDark:         true,
-			DiffThemeName:  presetName,
-			BorderActive:   lipgloss.Color(sideSpec.borderActive),
-			BorderInactive: lipgloss.Color(sideSpec.borderInactive),
-			TextPrimary:    lipgloss.Color("#c0caf5"),
-			TextMuted:      lipgloss.Color("#6b7394"),
-			Accent:         lipgloss.Color(sideSpec.accent),
-			AccentBg:       lipgloss.Color(sideSpec.accentBg),
-			StatusMod:      lipgloss.Color("#e0af68"),
-			StatusRename:   lipgloss.Color("#bb9af7"),
-			HunkHeader:     lipgloss.Color("#7dcfff"),
-			LineNumFg:      lipgloss.Color("#565f89"),
-			SelectBg:       lipgloss.Color(sideSpec.selectBg),
-			VisualBg:       lipgloss.Color("#263554"),
-			TreeGuide:      lipgloss.Color(sideSpec.treeGuide),
-			TreeActiveBg:   lipgloss.Color(sideSpec.treeActiveBg),
-			TreeDirFg:      lipgloss.Color(sideSpec.treeDirFg),
-		}
+		t.TextPrimary = lipgloss.Color("#c0caf5")
+		t.TextMuted = lipgloss.Color("#6b7394")
+		t.StatusMod = lipgloss.Color("#e0af68")
+		t.StatusRename = lipgloss.Color("#bb9af7")
+		t.HunkHeader = lipgloss.Color("#7dcfff")
+		t.LineNumFg = lipgloss.Color("#565f89")
+		t.VisualBg = lipgloss.Color("#263554")
 	}
 
 	t.AddLineBg = parseOptionalColor(spec.addLine, nil)
@@ -482,22 +467,10 @@ func newThemeWithConfig(isDark bool, cfg ThemeConfig) Theme {
 	t.DelSignFg = parseOptionalColor(spec.delSign, nil)
 
 	// Apply explicit color overrides on top of the selected preset.
-	t.AddLineBg = parseOptionalColor(cfg.Colors.AddLine, t.AddLineBg)
-	t.AddWordBg = parseOptionalColor(cfg.Colors.AddWord, t.AddWordBg)
-	if strings.TrimSpace(cfg.Colors.AddLine) != "" && t.AddLineBg != nil && strings.TrimSpace(cfg.Colors.AddGutter) == "" {
-		t.AddGutterBg = t.AddLineBg
-	} else {
-		t.AddGutterBg = parseOptionalColor(cfg.Colors.AddGutter, t.AddGutterBg)
-	}
-	t.AddSignFg = parseOptionalColor(cfg.Colors.AddSign, t.AddSignFg)
-	t.DelLineBg = parseOptionalColor(cfg.Colors.DelLine, t.DelLineBg)
-	t.DelWordBg = parseOptionalColor(cfg.Colors.DelWord, t.DelWordBg)
-	if strings.TrimSpace(cfg.Colors.DelLine) != "" && t.DelLineBg != nil && strings.TrimSpace(cfg.Colors.DelGutter) == "" {
-		t.DelGutterBg = t.DelLineBg
-	} else {
-		t.DelGutterBg = parseOptionalColor(cfg.Colors.DelGutter, t.DelGutterBg)
-	}
-	t.DelSignFg = parseOptionalColor(cfg.Colors.DelSign, t.DelSignFg)
+	applyDiffSideOverrides(cfg.Colors.AddLine, cfg.Colors.AddWord, cfg.Colors.AddGutter, cfg.Colors.AddSign,
+		&t.AddLineBg, &t.AddWordBg, &t.AddGutterBg, &t.AddSignFg)
+	applyDiffSideOverrides(cfg.Colors.DelLine, cfg.Colors.DelWord, cfg.Colors.DelGutter, cfg.Colors.DelSign,
+		&t.DelLineBg, &t.DelWordBg, &t.DelGutterBg, &t.DelSignFg)
 	t.VisualBg = parseOptionalColor(cfg.Colors.VisualBg, t.VisualBg)
 
 	t.StatusAdd = t.AddSignFg

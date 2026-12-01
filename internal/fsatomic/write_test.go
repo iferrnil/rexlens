@@ -14,36 +14,30 @@ func TestWriteFileOptimisticLock(t *testing.T) {
 	target := filepath.Join(dir, "sample.txt")
 
 	initial := []byte("hello\n")
-	res, err := WriteFile(WriteRequest{
+	if err := WriteFile(WriteRequest{
 		Path:    target,
 		Content: initial,
-		Actor:   "test",
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("initial write failed: %v", err)
 	}
 
-	if res.NewHash != HashBytes(initial) {
-		t.Fatalf("unexpected hash: got %s, want %s", res.NewHash, HashBytes(initial))
-	}
+	initialHash := HashBytes(initial)
 
 	// Valid expected hash succeeds.
 	updated := []byte("hello world\n")
-	if _, err := WriteFile(WriteRequest{
+	if err := WriteFile(WriteRequest{
 		Path:         target,
-		ExpectedHash: res.NewHash,
+		ExpectedHash: initialHash,
 		Content:      updated,
-		Actor:        "test",
 	}); err != nil {
 		t.Fatalf("expected matching hash write to succeed, got %v", err)
 	}
 
 	// Stale expected hash fails with ErrHashMismatch.
-	_, err = WriteFile(WriteRequest{
+	err := WriteFile(WriteRequest{
 		Path:         target,
-		ExpectedHash: res.NewHash,
+		ExpectedHash: initialHash,
 		Content:      []byte("stale\n"),
-		Actor:        "test",
 	})
 	if !errors.Is(err, ErrHashMismatch) {
 		t.Fatalf("expected ErrHashMismatch, got %v", err)
@@ -67,7 +61,7 @@ func TestWriteJSONAndReadRootFileLimited(t *testing.T) {
 		Name  string `json:"name"`
 		Count int    `json:"count"`
 	}
-	if err := WriteJSON(cfgPath, "test", sample{Name: "rexlens", Count: 2}); err != nil {
+	if err := WriteJSON(cfgPath, sample{Name: "rexlens", Count: 2}); err != nil {
 		t.Fatalf("WriteJSON failed: %v", err)
 	}
 

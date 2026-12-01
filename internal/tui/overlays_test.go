@@ -17,41 +17,41 @@ func TestPasteMsgWorksAcrossAllTextInputs(t *testing.T) {
 
 	m := newSizedTestModel(t, 120, 28, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
 
-	m.commentMode = true
+	m.mode = modeComment
 	m.commentTarget = &snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: 1, Text: "x"}
 	next, _ := m.Update(tea.PasteMsg{Content: "line1\nline2\x1b[31m!"})
 	m = next.(Model)
 	if m.commentInput != "line1 line2!" {
 		t.Fatalf("expected sanitized paste into commentInput, got %q", m.commentInput)
 	}
-	m.commentMode = false
+	m.mode = modeNone
 
-	m.filterMode = true
+	m.mode = modeFilter
 	next, _ = m.Update(tea.PasteMsg{Content: "main.go"})
 	m = next.(Model)
 	if m.filterQuery != "main.go" {
 		t.Fatalf("expected paste into filterQuery, got %q", m.filterQuery)
 	}
-	m.filterMode = false
+	m.mode = modeNone
 
-	m.searchMode = true
+	m.mode = modeSearch
 	next, _ = m.Update(tea.PasteMsg{Content: "token"})
 	m = next.(Model)
 	if m.searchQuery != "token" {
 		t.Fatalf("expected paste into searchQuery, got %q", m.searchQuery)
 	}
-	m.searchMode = false
+	m.mode = modeNone
 
-	m.grepMode = true
+	m.mode = modeGrep
 	m.grepInputFocused = true
 	next, _ = m.Update(tea.PasteMsg{Content: "Needle"})
 	m = next.(Model)
 	if m.grepQuery != "Needle" {
 		t.Fatalf("expected paste into grepQuery, got %q", m.grepQuery)
 	}
-	m.grepMode = false
+	m.mode = modeNone
 
-	m.paletteMode = true
+	m.mode = modePalette
 	m.paletteCursor = 3
 	next, _ = m.Update(tea.PasteMsg{Content: "split"})
 	m = next.(Model)
@@ -64,7 +64,7 @@ func TestGrepOverlayLoadingErrorTruncatedStates(t *testing.T) {
 	t.Parallel()
 
 	m := newSizedTestModel(t, 100, 24, Options{RepoDir: t.TempDir()}, snapshot.DiffSummary{})
-	m.grepMode = true
+	m.mode = modeGrep
 	m.grepInputFocused = true
 	m.grepQuery = "Needle"
 	m.grepCursorPos = len("Needle")
@@ -120,18 +120,18 @@ func TestCommentsOverlayLifecyclePreFocusConfirmWrapAndClicks(t *testing.T) {
 	// 2. Send lifecycle closes overlay only on non-err reload.
 	m := newModel(Options{RepoDir: t.TempDir()})
 	m.comments = []comments.Comment{{ID: "c1", Status: comments.StatusOpen, Body: "check"}}
-	m.commentsListMode = true
+	m.mode = modeCommentsList
 	m.sending = true
 	next, _ := m.Update(actionDoneMsg{fromSend: true, err: context.DeadlineExceeded})
 	m = next.(Model)
-	if !m.commentsListMode || m.sending {
-		t.Fatalf("expected failed send to keep commentsListMode open, mode=%v sending=%v", m.commentsListMode, m.sending)
+	if m.mode != modeCommentsList || m.sending {
+		t.Fatalf("expected failed send to keep commentsListMode open, mode=%v sending=%v", m.mode, m.sending)
 	}
 	m.sending = true
 	next, _ = m.Update(actionDoneMsg{fromSend: true, reload: true, keepCursor: true, status: "Pasted 1 open comment(s)"})
 	m = next.(Model)
-	if m.commentsListMode || m.sending {
-		t.Fatalf("expected successful send to close commentsListMode, mode=%v sending=%v", m.commentsListMode, m.sending)
+	if m.mode == modeCommentsList || m.sending {
+		t.Fatalf("expected successful send to close commentsListMode, mode=%v sending=%v", m.mode, m.sending)
 	}
 
 	// 3. Batch 2 P1 #11: pre-focus matching file/line, 2-step confirm for D/p, wrapped 2-line hints & multi-line body preview.
@@ -153,8 +153,8 @@ func TestCommentsOverlayLifecyclePreFocusConfirmWrapAndClicks(t *testing.T) {
 
 	next, _ = cm.Update(tea.KeyPressMsg{Text: "m"})
 	cm = next.(Model)
-	if !cm.commentsListMode || cm.commentsCursor != 1 {
-		t.Fatalf("expected m to pre-focus comment c2 for selectedPath=b.go (idx=1), got mode=%v cursor=%d", cm.commentsListMode, cm.commentsCursor)
+	if cm.mode != modeCommentsList || cm.commentsCursor != 1 {
+		t.Fatalf("expected m to pre-focus comment c2 for selectedPath=b.go (idx=1), got mode=%v cursor=%d", cm.mode, cm.commentsCursor)
 	}
 
 	// Narrower width wraps comments overlay hints to 2 lines and wraps preview body without single-line clipping.
@@ -215,8 +215,20 @@ func TestBranchPickerOverlayAndCustomRef(t *testing.T) {
 
 	next, _ := m.executePaletteAction("select-branch-base")
 	nm := next.(Model)
-	if !nm.branchPickerMode {
-		t.Fatal("expected branchPickerMode=true")
+	if nm.mode != modeBranchPicker {
+		t.Fatal("expected modeBranchPicker active")
+	}
+
+	// Horizontal wheel and right-click copy must be ignored while branch picker is open.
+	next, wheelCmd := nm.Update(tea.MouseWheelMsg{X: 60, Y: 10, Button: tea.MouseWheelRight})
+	nm = next.(Model)
+	if nm.hScroll != 0 || wheelCmd != nil {
+		t.Fatalf("expected MouseWheelRight ignored in modeBranchPicker, hScroll=%d cmd=%v", nm.hScroll, wheelCmd)
+	}
+	next, rightCmd := nm.Update(tea.MouseClickMsg{X: 60, Y: 10, Button: tea.MouseRight})
+	nm = next.(Model)
+	if rightCmd != nil {
+		t.Fatalf("expected MouseRight ignored in modeBranchPicker, got cmd=%v", rightCmd)
 	}
 
 	next, _ = nm.Update(branchRefsLoadedMsg{refs: []string{"main", "develop", "release/v2"}})
@@ -235,9 +247,9 @@ func TestBranchPickerOverlayAndCustomRef(t *testing.T) {
 
 	next, cmd := nm.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	nm = next.(Model)
-	if nm.branchPickerMode || nm.scope != snapshot.ScopeBranch || nm.branchBase != "develop" || cmd == nil {
-		t.Fatalf("expected ScopeBranch with branchBase=develop and reload cmd, got picker=%v scope=%s base=%q cmd=%v",
-			nm.branchPickerMode, nm.scope, nm.branchBase, cmd)
+	if nm.mode == modeBranchPicker || nm.scope != snapshot.ScopeBranch || nm.branchBase != "develop" || cmd == nil {
+		t.Fatalf("expected ScopeBranch with branchBase=develop and reload cmd, got mode=%v scope=%s base=%q cmd=%v",
+			nm.mode, nm.scope, nm.branchBase, cmd)
 	}
 }
 
@@ -290,7 +302,7 @@ func TestLipGlossCompositorFloatingModalsAndHelpLegend(t *testing.T) {
 	}
 	next, _ = hm.Update(tea.MouseClickMsg{X: 0, Y: hm.overlayHeaderLines(), Button: tea.MouseLeft})
 	hm = next.(Model)
-	if hm.showHelp {
+	if hm.mode == modeHelp {
 		t.Fatal("expected click outside floating help modal to close help")
 	}
 
@@ -305,7 +317,7 @@ func TestLipGlossCompositorFloatingModalsAndHelpLegend(t *testing.T) {
 	}
 	next, _ = bm.Update(tea.MouseClickMsg{X: 0, Y: bm.overlayHeaderLines(), Button: tea.MouseLeft})
 	bm = next.(Model)
-	if bm.branchPickerMode {
+	if bm.mode == modeBranchPicker {
 		t.Fatal("expected click outside floating branch picker to close it")
 	}
 
@@ -322,7 +334,7 @@ func TestLipGlossCompositorFloatingModalsAndHelpLegend(t *testing.T) {
 	}
 	next, _ = cm.Update(tea.MouseClickMsg{X: 0, Y: cm.overlayHeaderLines(), Button: tea.MouseLeft})
 	cm = next.(Model)
-	if cm.commentsListMode {
+	if cm.mode == modeCommentsList {
 		t.Fatal("expected click outside floating comments modal to close it")
 	}
 
@@ -338,7 +350,7 @@ func TestLipGlossCompositorFloatingModalsAndHelpLegend(t *testing.T) {
 	}
 	next, _ = gm.Update(tea.MouseClickMsg{X: 0, Y: gm.overlayHeaderLines(), Button: tea.MouseLeft})
 	gm = next.(Model)
-	if gm.grepMode {
+	if gm.mode == modeGrep {
 		t.Fatal("expected click outside floating grep modal to close it")
 	}
 
@@ -381,8 +393,8 @@ func TestQuickOpenCtrlPAndCtrlCQuitAcrossOverlays(t *testing.T) {
 	fm.activePane = focusFiles
 	next, _ = fm.Update(tea.KeyPressMsg{Text: "/"})
 	fm = next.(Model)
-	if !fm.filterMode || !fm.filterPersistent {
-		t.Fatalf("expected '/' in sidebar to enter persistent filterMode, got mode=%v persistent=%v", fm.filterMode, fm.filterPersistent)
+	if fm.mode != modeFilter || !fm.filterPersistent {
+		t.Fatalf("expected '/' in sidebar to enter persistent filterMode, got mode=%v persistent=%v", fm.mode, fm.filterPersistent)
 	}
 	for _, ch := range "mod_" {
 		next, _ = fm.Update(tea.KeyPressMsg{Text: string(ch)})
@@ -390,9 +402,9 @@ func TestQuickOpenCtrlPAndCtrlCQuitAcrossOverlays(t *testing.T) {
 	}
 	next, _ = fm.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	fm = next.(Model)
-	if fm.filterMode || fm.filterQuery != "mod_" || fm.selectedPath != "pkg/mod_a.go" {
+	if fm.mode == modeFilter || fm.filterQuery != "mod_" || fm.selectedPath != "pkg/mod_a.go" {
 		t.Fatalf("expected Enter in persistent filter to keep filterQuery='mod_' and open pkg/mod_a.go, got mode=%v query=%q path=%q",
-			fm.filterMode, fm.filterQuery, fm.selectedPath)
+			fm.mode, fm.filterQuery, fm.selectedPath)
 	}
 	next, _ = fm.Update(tea.KeyPressMsg{Text: "]"})
 	fm = next.(Model)
@@ -405,24 +417,15 @@ func TestQuickOpenCtrlPAndCtrlCQuitAcrossOverlays(t *testing.T) {
 		t.Fatalf("expected Esc to clear persistent tree filter, got query=%q persistent=%v", fm.filterQuery, fm.filterPersistent)
 	}
 
-	for _, mode := range []string{"filter", "grep", "search", "comment"} {
+	for _, mode := range []uiMode{modeFilter, modeGrep, modeSearch, modeComment} {
 		tm := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
-		switch mode {
-		case "filter":
-			tm.filterMode = true
-		case "grep":
-			tm.grepMode = true
-		case "search":
-			tm.searchMode = true
-		case "comment":
-			tm.commentMode = true
-		}
+		tm.mode = mode
 		_, cmd := tm.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 		if cmd == nil {
-			t.Fatalf("expected Ctrl+C to return quit cmd in %s mode", mode)
+			t.Fatalf("expected Ctrl+C to return quit cmd in mode %d", mode)
 		}
 		if _, isQuit := cmd().(tea.QuitMsg); !isQuit {
-			t.Fatalf("expected tea.QuitMsg for Ctrl+C in %s mode", mode)
+			t.Fatalf("expected tea.QuitMsg for Ctrl+C in mode %d", mode)
 		}
 	}
 }

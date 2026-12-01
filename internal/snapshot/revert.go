@@ -42,10 +42,7 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 	}
 	expectedHash := fsatomic.HashBytes(original)
 
-	patch, err := buildSingleHunkPatch(file, file.Hunks[hunkIdx])
-	if err != nil {
-		return fmt.Errorf("building reverse patch for %q: %w", file.Path, err)
-	}
+	patch := buildSingleHunkPatch(file, file.Hunks[hunkIdx])
 
 	isCRLF := isPredominantlyCRLF(original)
 	workContent := original
@@ -61,13 +58,11 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 		patched = bytes.ReplaceAll(patched, []byte("\n"), []byte("\r\n"))
 	}
 
-	_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
+	if err := fsatomic.WriteFile(fsatomic.WriteRequest{
 		Path:         targetPath,
 		ExpectedHash: expectedHash,
 		Content:      patched,
-		Actor:        "revert",
-	})
-	if err != nil {
+	}); err != nil {
 		return fmt.Errorf("writing reverted file %q: %w", file.Path, err)
 	}
 
@@ -120,9 +115,6 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		}
 		restorePath = oldTarget
 	}
-	if _, err := ValidateRelPath(srcPath); err != nil {
-		return err
-	}
 
 	baseMode := ""
 	if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", filepath.ToSlash(srcPath)); modeErr == nil {
@@ -155,22 +147,15 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 				return fmt.Errorf("removing symlink %q before restoring regular file: %w", srcPath, rmErr)
 			}
 		}
-		_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
+		if err := fsatomic.WriteFile(fsatomic.WriteRequest{
 			Path:    restorePath,
 			Content: content,
-			Actor:   "revert",
-		})
-		if err != nil {
+		}); err != nil {
 			return fmt.Errorf("restoring %q: %w", srcPath, err)
 		}
-		switch baseMode {
-		case "100755":
-			if chmodErr := os.Chmod(restorePath, 0o755); chmodErr != nil {
-				return fmt.Errorf("restoring executable permission on %q: %w", srcPath, chmodErr)
-			}
-		case "100644":
-			if chmodErr := os.Chmod(restorePath, 0o644); chmodErr != nil {
-				return fmt.Errorf("restoring regular permission on %q: %w", srcPath, chmodErr)
+		if mode, ok := map[string]os.FileMode{"100755": 0o755, "100644": 0o644}[baseMode]; ok {
+			if chmodErr := os.Chmod(restorePath, mode); chmodErr != nil {
+				return fmt.Errorf("restoring permission %04o on %q: %w", mode, srcPath, chmodErr)
 			}
 		}
 	}
@@ -211,31 +196,13 @@ func atomicWriteSymlink(targetPath, linkTarget string) error {
 	return nil
 }
 
-func buildSingleHunkPatch(file FileChange, hunk Hunk) (string, error) {
-	if _, err := ValidateRelPath(file.Path); err != nil {
-		return "", err
-	}
-	if file.OldPath != "" {
-		if _, err := ValidateRelPath(file.OldPath); err != nil {
-			return "", err
-		}
-	}
+func buildSingleHunkPatch(file FileChange, hunk Hunk) string {
 	patchPath := filepath.ToSlash(file.Path)
+	aPath := formatPatchSidePath("a/", patchPath)
+	bPath := formatPatchSidePath("b/", patchPath)
 
 	var sb strings.Builder
-	sb.WriteString("diff --git ")
-	sb.WriteString(formatPatchSidePath("a/", patchPath))
-	sb.WriteByte(' ')
-	sb.WriteString(formatPatchSidePath("b/", patchPath))
-	sb.WriteByte('\n')
-	sb.WriteString("--- ")
-	sb.WriteString(formatPatchSidePath("a/", patchPath))
-	sb.WriteByte('\n')
-	sb.WriteString("+++ ")
-	sb.WriteString(formatPatchSidePath("b/", patchPath))
-	sb.WriteByte('\n')
-	sb.WriteString(hunk.Header)
-	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "diff --git %s %s\n--- %s\n+++ %s\n%s\n", aPath, bPath, aPath, bPath, hunk.Header)
 
 	for _, l := range hunk.Lines {
 		switch l.Kind {
@@ -254,7 +221,7 @@ func buildSingleHunkPatch(file FileChange, hunk Hunk) (string, error) {
 		}
 	}
 
-	return sb.String(), nil
+	return sb.String()
 }
 
 func formatPatchSidePath(prefix, rel string) string {
@@ -268,10 +235,7 @@ func formatPatchSidePath(prefix, rel string) string {
 // applyReversePatchInTemp applies a reverse unified patch inside an isolated temp directory
 // so the user's real workspace is only modified via fsatomic.WriteFile after verification.
 func applyReversePatchInTemp(ctx context.Context, relPath string, content []byte, patch string) ([]byte, error) {
-	local, err := ValidateRelPath(relPath)
-	if err != nil {
-		return nil, err
-	}
+	local := filepath.Clean(filepath.FromSlash(relPath))
 	tmpDir, err := os.MkdirTemp("", "rexlens-revert-*")
 	if err != nil {
 		return nil, fmt.Errorf("creating temp revert dir: %w", err)

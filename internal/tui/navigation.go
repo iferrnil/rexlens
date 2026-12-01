@@ -17,20 +17,18 @@ type jumpPoint struct {
 }
 
 type cursorAnchor struct {
-	path       string
-	hadChanges bool
-	relOffset  int
-	hasLine    bool
-	lineKind   snapshot.LineKind
-	oldLine    int
-	newLine    int
+	path      string
+	relOffset int
+	hasLine   bool
+	lineKind  snapshot.LineKind
+	oldLine   int
+	newLine   int
 }
 
 func (m Model) captureCursorAnchor() cursorAnchor {
 	a := cursorAnchor{
-		path:       m.selectedPath,
-		hadChanges: len(m.summary.Files) > 0,
-		relOffset:  max(0, m.cursorRow-m.diffScroll),
+		path:      m.selectedPath,
+		relOffset: max(0, m.cursorRow-m.diffScroll),
 	}
 	if m.cursorRow >= 0 && m.cursorRow < len(m.rows) && m.rows[m.cursorRow].line != nil {
 		l := m.rows[m.cursorRow].line
@@ -43,10 +41,6 @@ func (m Model) captureCursorAnchor() cursorAnchor {
 }
 
 func (m *Model) restoreCursorAnchor(a cursorAnchor) {
-	if !a.hadChanges && len(m.summary.Files) > 0 && a.path != m.selectedPath {
-		m.jumpToFirstChange()
-		return
-	}
 	if m.selectedPath != a.path {
 		m.jumpToFirstChange()
 		return
@@ -88,6 +82,7 @@ func (m *Model) clearVisualSelection() {
 
 func (m *Model) selectChangedFile(idx int, path string) tea.Cmd {
 	m.clearVisualSelection()
+	m.pendingJumpPath = ""
 	m.pendingJumpLine = 0
 	m.hScroll = 0
 	m.selectedIdx = idx
@@ -115,13 +110,9 @@ func (m *Model) reconcileSelection() {
 			}
 		}
 		// Keep unchanged file selected if it still exists in AllFiles.
-		if showAll {
-			for _, p := range m.summary.AllFiles {
-				if p == m.selectedPath {
-					m.selectedIdx = -1
-					return
-				}
-			}
+		if showAll && slices.Contains(m.summary.AllFiles, m.selectedPath) {
+			m.selectedIdx = -1
+			return
 		}
 	}
 
@@ -254,13 +245,9 @@ func (m *Model) openFileAtLine(relPath string, lineNo int) tea.Cmd {
 			return nil
 		}
 	}
-	foundIdx := -1
-	for i, f := range m.summary.Files {
-		if f.Path == relPath {
-			foundIdx = i
-			break
-		}
-	}
+	foundIdx := slices.IndexFunc(m.summary.Files, func(f snapshot.FileChange) bool {
+		return f.Path == relPath
+	})
 	m.clearVisualSelection()
 	m.hScroll = 0
 	m.selectedIdx = foundIdx
@@ -303,6 +290,7 @@ func (m Model) switchScope(scope snapshot.Scope) (tea.Model, tea.Cmd) {
 		m.reviewedByScope[m.scope] = m.reviewedFiles
 	}
 	m.clearVisualSelection()
+	m.pendingJumpPath = ""
 	m.pendingJumpLine = 0
 	m.hScroll = 0
 	m.scope = scope
@@ -324,13 +312,7 @@ func (m Model) stepHistory(delta int) (tea.Model, tea.Cmd) {
 			m.statusMsg = "No earlier turns recorded yet"
 			return m, nil
 		}
-		next := m.turnIdx + delta
-		if next < 0 {
-			next = 0
-		}
-		if next >= len(m.turns) {
-			next = len(m.turns) - 1
-		}
+		next := clampIndex(m.turnIdx+delta, len(m.turns))
 		if next == m.turnIdx {
 			return m, nil
 		}
@@ -348,13 +330,7 @@ func (m Model) stepHistory(delta int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		// In commits list (newest first at index 0): ',' goes older (+1), '.' goes newer (-1).
-		next := m.commitIdx - delta
-		if next < 0 {
-			next = 0
-		}
-		if next >= len(m.commits) {
-			next = len(m.commits) - 1
-		}
+		next := clampIndex(m.commitIdx-delta, len(m.commits))
 		if next == m.commitIdx {
 			return m, nil
 		}
@@ -372,14 +348,7 @@ func (m *Model) moveTreeCursor(delta int) {
 	if len(m.treeRows) == 0 {
 		return
 	}
-	next := m.treeCursor + delta
-	if next < 0 {
-		next = 0
-	}
-	if next >= len(m.treeRows) {
-		next = len(m.treeRows) - 1
-	}
-	m.treeCursor = next
+	m.treeCursor = clampIndex(m.treeCursor+delta, len(m.treeRows))
 	m.ensureTreeVisible()
 }
 
@@ -483,13 +452,7 @@ func (m *Model) scrollDiffViewport(delta int) {
 	if len(m.rows) == 0 {
 		return
 	}
-	m.diffScroll += delta
-	if m.diffScroll < 0 {
-		m.diffScroll = 0
-	}
-	if maxS := m.maxDiffScroll(); m.diffScroll > maxS {
-		m.diffScroll = maxS
-	}
+	m.diffScroll = min(max(0, m.diffScroll+delta), m.maxDiffScroll())
 	if !m.visualMode {
 		h := m.contentHeight()
 		if m.cursorRow < m.diffScroll {
@@ -530,12 +493,7 @@ func (m *Model) clampCursor() {
 		m.diffScroll = 0
 		return
 	}
-	if m.cursorRow < 0 {
-		m.cursorRow = 0
-	}
-	if m.cursorRow >= len(m.rows) {
-		m.cursorRow = len(m.rows) - 1
-	}
+	m.cursorRow = clampIndex(m.cursorRow, len(m.rows))
 	h := m.contentHeight()
 	if m.cursorRow < m.diffScroll {
 		m.diffScroll = m.cursorRow
@@ -543,9 +501,7 @@ func (m *Model) clampCursor() {
 	if m.cursorRow >= m.diffScroll+h {
 		m.diffScroll = m.cursorRow - h + 1
 	}
-	if maxS := m.maxDiffScroll(); m.diffScroll > maxS {
-		m.diffScroll = maxS
-	}
+	m.diffScroll = min(m.diffScroll, m.maxDiffScroll())
 }
 
 func (m *Model) jumpToFirstChange() {
@@ -616,79 +572,63 @@ func (m *Model) jumpHunk(dir int) {
 	}
 }
 
+func (m *Model) setTreeRowExpanded(row treeRow, expanded bool) bool {
+	switch {
+	case row.groupKind == "turn":
+		if row.groupIdx >= 0 && row.groupIdx < len(m.turns) {
+			m.turnExpanded[m.turns[row.groupIdx].Index] = expanded
+		}
+		return true
+	case row.groupKind == "commit":
+		if row.groupIdx >= 0 && row.groupIdx < len(m.commits) {
+			m.commitExpanded[m.commits[row.groupIdx].Hash] = expanded
+		}
+		return true
+	case row.isDir && row.groupKind == "":
+		m.dirExpanded[row.path] = expanded
+		return true
+	default:
+		return false
+	}
+}
+
 func (m Model) handleTreeExpandKey(act KeyAction) (tea.Model, tea.Cmd) {
-	if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor < len(m.treeRows) {
+	if m.inSidebar() && m.treeCursor < len(m.treeRows) {
 		row := m.treeRows[m.treeCursor]
 		if act == actLeft {
-			switch {
-			case row.groupKind == "turn" && row.expanded:
-				if row.groupIdx >= 0 && row.groupIdx < len(m.turns) {
-					m.turnExpanded[m.turns[row.groupIdx].Index] = false
-				}
+			if row.expanded && m.setTreeRowExpanded(row, false) {
 				m.rebuildTree()
-			case row.groupKind == "commit" && row.expanded:
-				if row.groupIdx >= 0 && row.groupIdx < len(m.commits) {
-					m.commitExpanded[m.commits[row.groupIdx].Hash] = false
-				}
-				m.rebuildTree()
-			case row.isDir && row.groupKind == "" && row.expanded:
-				m.dirExpanded[row.path] = false
-				m.rebuildTree()
-			default:
-				if row.depth > 0 {
-					for i := m.treeCursor - 1; i >= 0; i-- {
-						if m.treeRows[i].depth < row.depth {
-							m.treeCursor = i
-							m.ensureTreeVisible()
-							break
-						}
+				return m, nil
+			}
+			if row.depth > 0 {
+				for i := m.treeCursor - 1; i >= 0; i-- {
+					if m.treeRows[i].depth < row.depth {
+						m.treeCursor = i
+						m.ensureTreeVisible()
+						break
 					}
 				}
 			}
 			return m, nil
 		}
 
-		switch {
-		case row.groupKind == "turn":
-			if row.groupIdx != m.turnIdx {
-				return m, m.activateTreeRow(m.treeCursor)
-			}
-			if !row.expanded {
-				if row.groupIdx >= 0 && row.groupIdx < len(m.turns) {
-					m.turnExpanded[m.turns[row.groupIdx].Index] = true
-				}
-				m.rebuildTree()
-			} else if m.treeCursor+1 < len(m.treeRows) && m.treeRows[m.treeCursor+1].depth > row.depth {
-				m.treeCursor++
-				m.ensureTreeVisible()
-			}
-		case row.groupKind == "commit":
-			if row.groupIdx != m.commitIdx {
-				return m, m.activateTreeRow(m.treeCursor)
-			}
-			if !row.expanded {
-				if row.groupIdx >= 0 && row.groupIdx < len(m.commits) {
-					m.commitExpanded[m.commits[row.groupIdx].Hash] = true
-				}
-				m.rebuildTree()
-			} else if m.treeCursor+1 < len(m.treeRows) && m.treeRows[m.treeCursor+1].depth > row.depth {
-				m.treeCursor++
-				m.ensureTreeVisible()
-			}
-		case row.isDir && row.groupKind == "":
-			if !row.expanded {
-				m.dirExpanded[row.path] = true
-				m.rebuildTree()
-			} else if m.treeCursor+1 < len(m.treeRows) && m.treeRows[m.treeCursor+1].depth > row.depth {
-				m.treeCursor++
-				m.ensureTreeVisible()
-			}
-		default:
-			cmd := m.activateTreeRow(m.treeCursor)
-			m.activePane = focusDiff
-			return m, cmd
+		if (row.groupKind == "turn" && row.groupIdx != m.turnIdx) ||
+			(row.groupKind == "commit" && row.groupIdx != m.commitIdx) {
+			return m, m.activateTreeRow(m.treeCursor)
 		}
-		return m, nil
+		if row.groupKind == "turn" || row.groupKind == "commit" || (row.isDir && row.groupKind == "") {
+			if !row.expanded {
+				m.setTreeRowExpanded(row, true)
+				m.rebuildTree()
+			} else if m.treeCursor+1 < len(m.treeRows) && m.treeRows[m.treeCursor+1].depth > row.depth {
+				m.treeCursor++
+				m.ensureTreeVisible()
+			}
+			return m, nil
+		}
+		cmd := m.activateTreeRow(m.treeCursor)
+		m.activePane = focusDiff
+		return m, cmd
 	}
 
 	if act == actLeft {
@@ -711,11 +651,7 @@ func (m Model) handleTreeExpandKey(act KeyAction) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) maxDiffScroll() int {
-	h := m.contentHeight()
-	if len(m.rows) <= h {
-		return 0
-	}
-	return len(m.rows) - h
+	return max(0, len(m.rows)-m.contentHeight())
 }
 
 func (m Model) isCompact() bool {
@@ -754,26 +690,15 @@ func (m Model) sidebarWidth() int {
 	if !m.sidebarVisible() {
 		return 0
 	}
-	w := (m.width * 21) / 100
 	minW := 22
 	if m.width < 80 {
 		minW = 20
 	}
-	if w < minW {
-		w = minW
-	}
-	if w > 34 {
-		w = 34
-	}
-	return w
+	return min(34, max(minW, (m.width*21)/100))
 }
 
 func (m Model) diffWidth() int {
-	w := m.width - m.sidebarWidth()
-	if w < 20 {
-		return 20
-	}
-	return w
+	return max(20, m.width-m.sidebarWidth())
 }
 
 func (m Model) contentHeight() int {
@@ -782,9 +707,5 @@ func (m Model) contentHeight() int {
 	if m.isCompact() {
 		reserved = 3
 	}
-	h := m.height - reserved
-	if h < 1 {
-		return 1
-	}
-	return h
+	return max(1, m.height-reserved)
 }

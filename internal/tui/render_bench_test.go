@@ -227,11 +227,11 @@ func BenchmarkViewFloatingModal(b *testing.B) {
 		m := buildBenchModel(2000, 12, 100, 100)
 		switch kind {
 		case "palette":
-			m.paletteMode = true
+			m.mode = modePalette
 		case "comments_100":
-			m.commentsListMode = true
+			m.mode = modeCommentsList
 		case "grep_150":
-			m.grepMode = true
+			m.mode = modeGrep
 			hits := make([]SearchHit, 150)
 			for i := range hits {
 				hits[i] = SearchHit{
@@ -243,7 +243,7 @@ func BenchmarkViewFloatingModal(b *testing.B) {
 			m.grepHits = hits
 			m.grepInputFocused = true
 		case "help":
-			m.showHelp = true
+			m.mode = modeHelp
 		}
 		return m
 	}

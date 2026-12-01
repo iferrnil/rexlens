@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,13 +31,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 }
 
 func runWithDeps(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
-	if len(args) == 0 {
+	runImplicit := func(flagArgs []string) error {
 		if preloaded, ok, err := tryReadImplicitPipedDiff(stdin); err != nil {
 			return err
 		} else if ok {
-			return runDiffWithSummary(ctx, nil, preloaded, stdin, stdout, stderr, launchUI, openTTY)
+			return runDiff(ctx, flagArgs, preloaded, stdin, stdout, stderr, launchUI, openTTY)
 		}
-		return runUI(ctx, nil, stdout, stderr, launchUI, openTTY)
+		return runUI(ctx, flagArgs, stdout, stderr, launchUI, openTTY)
+	}
+
+	if len(args) == 0 {
+		return runImplicit(nil)
 	}
 
 	subcmd := args[0]
@@ -46,7 +51,7 @@ func runWithDeps(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	case "ui":
 		return runUI(ctx, rest, stdout, stderr, launchUI, openTTY)
 	case "diff":
-		return runDiff(ctx, rest, stdin, stdout, stderr, launchUI, openTTY)
+		return runDiff(ctx, rest, nil, stdin, stdout, stderr, launchUI, openTTY)
 	case "review":
 		return runReview(ctx, rest, stdout, stderr, launchUI, openTTY)
 	case "version", "-v", "--version":
@@ -61,123 +66,11 @@ func runWithDeps(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return runInstall(ctx, rest, stdout, stderr)
 	default:
 		if strings.HasPrefix(subcmd, "-") {
-			if preloaded, ok, err := tryReadImplicitPipedDiff(stdin); err != nil {
-				return err
-			} else if ok {
-				return runDiffWithSummary(ctx, args, preloaded, stdin, stdout, stderr, launchUI, openTTY)
-			}
-			return runUI(ctx, args, stdout, stderr, launchUI, openTTY)
+			return runImplicit(args)
 		}
 		printUsage(stderr)
 		return fmt.Errorf("%w: %q", errUnknownCommand, subcmd)
 	}
-}
-
-func bindThemeFlags(fs *flag.FlagSet) *tui.ThemeConfig {
-	cfg := &tui.ThemeConfig{}
-	fs.StringVar(&cfg.DiffTheme, "diff-theme", os.Getenv("REXLENS_DIFF_THEME"), "diff color preset: github|catppuccin|tokyo|nord|minimal")
-	fs.StringVar(&cfg.Colors.AddLine, "add-line-bg", "", "hex background for added lines (or \"none\")")
-	fs.StringVar(&cfg.Colors.AddWord, "add-word-bg", "", "hex background for added words (or \"none\")")
-	fs.StringVar(&cfg.Colors.AddGutter, "add-gutter-bg", "", "hex background for added line gutter (or \"none\")")
-	fs.StringVar(&cfg.Colors.AddSign, "add-sign-fg", "", "hex foreground for '+' marker")
-	fs.StringVar(&cfg.Colors.DelLine, "del-line-bg", "", "hex background for deleted lines (or \"none\")")
-	fs.StringVar(&cfg.Colors.DelWord, "del-word-bg", "", "hex background for deleted words (or \"none\")")
-	fs.StringVar(&cfg.Colors.DelGutter, "del-gutter-bg", "", "hex background for deleted line gutter (or \"none\")")
-	fs.StringVar(&cfg.Colors.DelSign, "del-sign-fg", "", "hex foreground for '-' marker")
-	fs.StringVar(&cfg.Colors.VisualBg, "visual-bg", "", "hex background for multi-line visual selection")
-	return cfg
-}
-
-type watchFlagOverrides struct {
-	liveWatch  bool
-	debounceMs int
-}
-
-func bindWatchFlags(fs *flag.FlagSet) *watchFlagOverrides {
-	w := &watchFlagOverrides{liveWatch: true}
-	fs.BoolVar(&w.liveWatch, "live-watch", true, "enable real-time filesystem watching for live pane updates")
-	fs.IntVar(&w.debounceMs, "watch-debounce", 0, "filesystem watcher debounce window in milliseconds (default 200)")
-	return w
-}
-
-func resolveWatchConfig(fs *flag.FlagSet, base tui.WatchConfig, ov *watchFlagOverrides) tui.WatchConfig {
-	cfg := base
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "live-watch":
-			cfg.LiveWatch = ov.liveWatch
-		case "watch-debounce":
-			if ov.debounceMs > 0 {
-				cfg.DebounceMs = ov.debounceMs
-			}
-		}
-	})
-	return tui.NormalizeWatchConfig(cfg)
-}
-
-type exportFlagConfig struct {
-	stdoutComments bool
-	exportFormat   string
-	exportFile     string
-}
-
-func bindExportFlags(fs *flag.FlagSet) *exportFlagConfig {
-	cfg := &exportFlagConfig{}
-	fs.BoolVar(&cfg.stdoutComments, "stdout-comments", false, "export open review comments to stdout on exit (q)")
-	fs.StringVar(&cfg.exportFormat, "export-format", "markdown", "export format for --stdout-comments/--export-file: markdown|json")
-	fs.StringVar(&cfg.exportFile, "export-file", "", "optional file path to write open review comments on exit")
-	return cfg
-}
-
-func resolveExportConfig(cfg *exportFlagConfig, stdout io.Writer) (format string, out io.Writer, filePath string, err error) {
-	if cfg == nil {
-		return "", nil, "", nil
-	}
-	trimmedFile := strings.TrimSpace(cfg.exportFile)
-	if !cfg.stdoutComments && trimmedFile == "" {
-		return "", nil, "", nil
-	}
-	fmtNorm := strings.ToLower(strings.TrimSpace(cfg.exportFormat))
-	if fmtNorm == "" {
-		fmtNorm = "markdown"
-	}
-	switch fmtNorm {
-	case "markdown", "json":
-	default:
-		return "", nil, "", fmt.Errorf("invalid --export-format %q (expected: markdown|json)", cfg.exportFormat)
-	}
-	if cfg.stdoutComments {
-		out = stdout
-	}
-	return fmtNorm, out, trimmedFile, nil
-}
-
-type sourcePaneFlags struct {
-	sourceSession  string
-	sourceBlock    string
-	sourceTmuxPane string
-	keybindings    string
-}
-
-func bindSourceAndKeysFlags(fs *flag.FlagSet) *sourcePaneFlags {
-	s := &sourcePaneFlags{}
-	fs.StringVar(&s.sourceSession, "source-session", os.Getenv("REXLENS_SOURCE_SESSION"), "Rex session ID of the invoking pane")
-	fs.StringVar(&s.sourceBlock, "source-block", os.Getenv("REXLENS_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
-	fs.StringVar(&s.sourceTmuxPane, "source-tmux-pane", os.Getenv("REXLENS_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
-	fs.StringVar(&s.keybindings, "keybindings", "", "optional JSON object overriding TUI keybindings")
-	return s
-}
-
-func resolveKeyBindings(userCfg tui.UserConfig, rawCLI string) (tui.KeyBindingsConfig, error) {
-	kb := userCfg.KeyBindings
-	if strings.TrimSpace(rawCLI) == "" {
-		return kb, nil
-	}
-	overrideKeys, err := tui.ParseKeyBindingsJSON(rawCLI)
-	if err != nil {
-		return tui.KeyBindingsConfig{}, err
-	}
-	return tui.MergeKeyBindingsConfig(kb, overrideKeys), nil
 }
 
 func isPipedInput(r io.Reader) bool {
@@ -200,15 +93,12 @@ func isPipedInput(r io.Reader) bool {
 }
 
 func readBoundedDiffStream(r io.Reader, allowEmpty bool) (*snapshot.DiffSummary, bool, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxStdinDiffBytes+1))
+	data, err := io.ReadAll(io.LimitReader(r, maxStdinDiffBytes))
 	if err != nil {
 		return nil, false, fmt.Errorf("reading stdin diff: %w", err)
 	}
 	if allowEmpty && len(bytes.TrimSpace(data)) == 0 {
 		return nil, false, nil
-	}
-	if len(data) > maxStdinDiffBytes {
-		data = data[:maxStdinDiffBytes]
 	}
 	summary, err := snapshot.ParseDiffStream(bytes.NewReader(data), "stdin")
 	if err != nil {
@@ -304,72 +194,138 @@ func parseFlagsFlexible(fs *flag.FlagSet, args []string) error {
 	return fs.Parse(append(flagArgs, posArgs...))
 }
 
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+func parseSubcmdFlags(fs *flag.FlagSet, args []string, flexible bool) (help bool, err error) {
+	if flexible {
+		err = parseFlagsFlexible(fs, args)
+	} else {
+		err = fs.Parse(args)
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("parsing %s flags: %w", fs.Name(), err)
+	}
+	return false, nil
+}
+
 type commonTUIFlags struct {
-	repoDir     *string
-	treeSide    *string
-	iconsFlag   *string
-	srcFlags    *sourcePaneFlags
-	cliTheme    *tui.ThemeConfig
-	cliWatch    *watchFlagOverrides
-	exportFlags *exportFlagConfig
+	hasTree        bool
+	hasWatch       bool
+	repoDir        string
+	treeSide       string
+	icons          string
+	sourceSession  string
+	sourceBlock    string
+	sourceTmuxPane string
+	keybindings    string
+	theme          tui.ThemeConfig
+	liveWatch      bool
+	debounceMs     int
+	stdoutComments bool
+	exportFormat   string
+	exportFile     string
+
+	resolvedExportFmt  string
+	resolvedExportOut  io.Writer
+	resolvedExportFile string
 }
 
 func bindCommonTUIFlags(fs *flag.FlagSet, includeWatch, includeTree bool) *commonTUIFlags {
 	c := &commonTUIFlags{
-		srcFlags:    bindSourceAndKeysFlags(fs),
-		cliTheme:    bindThemeFlags(fs),
-		exportFlags: bindExportFlags(fs),
+		hasTree:   includeTree,
+		hasWatch:  includeWatch,
+		liveWatch: true,
 	}
+	fs.StringVar(&c.sourceSession, "source-session", os.Getenv("REXLENS_SOURCE_SESSION"), "Rex session ID of the invoking pane")
+	fs.StringVar(&c.sourceBlock, "source-block", os.Getenv("REXLENS_SOURCE_BLOCK"), "Rex block ID of the invoking pane")
+	fs.StringVar(&c.sourceTmuxPane, "source-tmux-pane", os.Getenv("REXLENS_SOURCE_TMUX_PANE"), "tmux pane ID of the invoking pane")
+	fs.StringVar(&c.keybindings, "keybindings", "", "optional JSON object overriding TUI keybindings")
+
+	fs.StringVar(&c.theme.DiffTheme, "diff-theme", os.Getenv("REXLENS_DIFF_THEME"), "diff color preset: github|catppuccin|tokyo|nord|minimal")
+	fs.StringVar(&c.theme.Colors.AddLine, "add-line-bg", "", "hex background for added lines (or \"none\")")
+	fs.StringVar(&c.theme.Colors.AddWord, "add-word-bg", "", "hex background for added words (or \"none\")")
+	fs.StringVar(&c.theme.Colors.AddGutter, "add-gutter-bg", "", "hex background for added line gutter (or \"none\")")
+	fs.StringVar(&c.theme.Colors.AddSign, "add-sign-fg", "", "hex foreground for '+' marker")
+	fs.StringVar(&c.theme.Colors.DelLine, "del-line-bg", "", "hex background for deleted lines (or \"none\")")
+	fs.StringVar(&c.theme.Colors.DelWord, "del-word-bg", "", "hex background for deleted words (or \"none\")")
+	fs.StringVar(&c.theme.Colors.DelGutter, "del-gutter-bg", "", "hex background for deleted line gutter (or \"none\")")
+	fs.StringVar(&c.theme.Colors.DelSign, "del-sign-fg", "", "hex foreground for '-' marker")
+	fs.StringVar(&c.theme.Colors.VisualBg, "visual-bg", "", "hex background for multi-line visual selection")
+
+	fs.BoolVar(&c.stdoutComments, "stdout-comments", false, "export open review comments to stdout on exit (q)")
+	fs.StringVar(&c.exportFormat, "export-format", "markdown", "export format for --stdout-comments/--export-file: markdown|json")
+	fs.StringVar(&c.exportFile, "export-file", "", "optional file path to write open review comments on exit")
+
 	if includeTree {
-		c.repoDir = fs.String("repo", ".", "path to git repository")
-		c.treeSide = fs.String("tree", string(tui.TreeRight), "file tree position: left|right")
-		c.iconsFlag = fs.String("icons", os.Getenv("REXLENS_ICONS"), "sidebar icon style: unicode|nerd|none")
+		fs.StringVar(&c.repoDir, "repo", ".", "path to git repository")
+		fs.StringVar(&c.treeSide, "tree", string(tui.TreeRight), "file tree position: left|right")
+		fs.StringVar(&c.icons, "icons", os.Getenv("REXLENS_ICONS"), "sidebar icon style: unicode|nerd|none")
 	}
 	if includeWatch {
-		c.cliWatch = bindWatchFlags(fs)
+		fs.BoolVar(&c.liveWatch, "live-watch", true, "enable real-time filesystem watching for live pane updates")
+		fs.IntVar(&c.debounceMs, "watch-debounce", 0, "filesystem watcher debounce window in milliseconds (default 200)")
 	}
 	return c
 }
 
-type resolvedExport struct {
-	format   string
-	out      io.Writer
-	filePath string
-}
-
-func (c *commonTUIFlags) validateAndExport(stdout io.Writer) (resolvedExport, error) {
-	if c.treeSide != nil {
-		switch tui.TreeSide(*c.treeSide) {
+func (c *commonTUIFlags) validate(stdout io.Writer) error {
+	if c.hasTree {
+		switch tui.TreeSide(c.treeSide) {
 		case tui.TreeLeft, tui.TreeRight:
 		default:
-			return resolvedExport{}, fmt.Errorf("invalid --tree %q (expected: left|right)", *c.treeSide)
+			return fmt.Errorf("invalid --tree %q (expected: left|right)", c.treeSide)
 		}
 	}
-	exportFmt, exportOut, exportFile, err := resolveExportConfig(c.exportFlags, stdout)
-	if err != nil {
-		return resolvedExport{}, err
+	trimmedFile := strings.TrimSpace(c.exportFile)
+	if !c.stdoutComments && trimmedFile == "" {
+		return nil
 	}
-	return resolvedExport{format: exportFmt, out: exportOut, filePath: exportFile}, nil
+	fmtNorm := strings.ToLower(strings.TrimSpace(c.exportFormat))
+	if fmtNorm == "" {
+		fmtNorm = "markdown"
+	}
+	switch fmtNorm {
+	case "markdown", "json":
+	default:
+		return fmt.Errorf("invalid --export-format %q (expected: markdown|json)", c.exportFormat)
+	}
+	c.resolvedExportFmt = fmtNorm
+	c.resolvedExportFile = trimmedFile
+	if c.stdoutComments {
+		c.resolvedExportOut = stdout
+	}
+	return nil
 }
 
-func (c *commonTUIFlags) prepareOptions(fs *flag.FlagSet, exp resolvedExport, stdout, stderr io.Writer, openTTY ttyOpener, needTTYIn bool) (tui.Options, func(), error) {
+func (c *commonTUIFlags) prepareOptions(fs *flag.FlagSet, stdout, stderr io.Writer, openTTY ttyOpener, needTTYIn bool) (tui.Options, func(), error) {
 	userCfg := tui.LoadUserConfig()
 
 	var iconMode string
-	if c.iconsFlag != nil {
+	if c.hasTree {
 		iconMode = userCfg.Icons
-		if v := strings.TrimSpace(*c.iconsFlag); v != "" {
+		if v := strings.TrimSpace(c.icons); v != "" {
 			iconMode = v
 		}
 		iconMode = tui.NormalizeIconMode(iconMode)
 	}
 
-	keyBindings, err := resolveKeyBindings(userCfg, c.srcFlags.keybindings)
-	if err != nil {
-		return tui.Options{}, func() {}, err
+	keyBindings := userCfg.KeyBindings
+	if strings.TrimSpace(c.keybindings) != "" {
+		overrideKeys, err := tui.ParseKeyBindingsJSON(c.keybindings)
+		if err != nil {
+			return tui.Options{}, func() {}, err
+		}
+		keyBindings = tui.MergeKeyBindingsConfig(keyBindings, overrideKeys)
 	}
 
-	needTTYOut := exp.out != nil || needTTYIn || (exp.format != "" && !isStdoutTTY(stdout))
+	needTTYOut := c.resolvedExportOut != nil || needTTYIn || (c.resolvedExportFmt != "" && !isStdoutTTY(stdout))
 	ttyIn, ttyOut, closeTTY, err := openTTY(needTTYIn, needTTYOut, stderr)
 	if err != nil {
 		return tui.Options{}, func() {}, err
@@ -377,43 +333,47 @@ func (c *commonTUIFlags) prepareOptions(fs *flag.FlagSet, exp resolvedExport, st
 
 	opts := tui.Options{
 		Icons:                iconMode,
-		SourceSession:        c.srcFlags.sourceSession,
-		SourceBlock:          c.srcFlags.sourceBlock,
-		SourceTmuxPane:       c.srcFlags.sourceTmuxPane,
-		ExportCommentsFormat: exp.format,
-		ExportCommentsOut:    exp.out,
-		ExportCommentsFile:   exp.filePath,
+		SourceSession:        c.sourceSession,
+		SourceBlock:          c.sourceBlock,
+		SourceTmuxPane:       c.sourceTmuxPane,
+		ExportCommentsFormat: c.resolvedExportFmt,
+		ExportCommentsOut:    c.resolvedExportOut,
+		ExportCommentsFile:   c.resolvedExportFile,
 		TTYInput:             ttyIn,
 		TTYOutput:            ttyOut,
-		Theme:                tui.MergeThemeConfig(userCfg.Theme(), *c.cliTheme),
+		Theme:                tui.MergeThemeConfig(userCfg.Theme(), c.theme),
 		KeyBindings:          keyBindings,
 	}
-	if c.repoDir != nil {
-		opts.RepoDir = *c.repoDir
+	if c.hasTree {
+		opts.RepoDir = c.repoDir
+		opts.TreeSide = tui.TreeSide(c.treeSide)
 	}
-	if c.treeSide != nil {
-		opts.TreeSide = tui.TreeSide(*c.treeSide)
-	}
-	if c.cliWatch != nil {
-		opts.Watch = resolveWatchConfig(fs, userCfg.Watch(), c.cliWatch)
+	if c.hasWatch {
+		watchCfg := userCfg.Watch()
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "live-watch":
+				watchCfg.LiveWatch = c.liveWatch
+			case "watch-debounce":
+				if c.debounceMs > 0 {
+					watchCfg.DebounceMs = c.debounceMs
+				}
+			}
+		})
+		opts.Watch = tui.NormalizeWatchConfig(watchCfg)
 	}
 	return opts, closeTTY, nil
 }
 
 func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
-	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
+	fs := newFlagSet("ui", stderr)
 	scope := fs.String("scope", string(snapshot.ScopeUncommitted), "diff scope: last-turn|uncommitted|branch|commit")
 	baseRef := fs.String("base", "", "override base git ref for branch diff (e.g. develop, origin/main)")
 	treeMode := fs.String("tree-mode", "all", "file tree content: all|changed")
 	common := bindCommonTUIFlags(fs, true, true)
 
-	if err := parseFlagsFlexible(fs, args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return fmt.Errorf("parsing ui flags: %w", err)
+	if help, err := parseSubcmdFlags(fs, args, true); help || err != nil {
+		return err
 	}
 
 	scopeExplicit := false
@@ -431,8 +391,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 	default:
 		return fmt.Errorf("invalid --scope %q (expected: last-turn|uncommitted|branch|commit)", *scope)
 	}
-	exp, err := common.validateAndExport(stdout)
-	if err != nil {
+	if err := common.validate(stdout); err != nil {
 		return err
 	}
 	switch *treeMode {
@@ -441,7 +400,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 		return fmt.Errorf("invalid --tree-mode %q (expected: all|changed)", *treeMode)
 	}
 
-	opts, closeTTY, err := common.prepareOptions(fs, exp, stdout, stderr, openTTY, false)
+	opts, closeTTY, err := common.prepareOptions(fs, stdout, stderr, openTTY, false)
 	if err != nil {
 		return err
 	}
@@ -453,25 +412,14 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 	return launchUI(ctx, opts)
 }
 
-func runDiff(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
-	return runDiffWithSummary(ctx, args, nil, stdin, stdout, stderr, launchUI, openTTY)
-}
-
-func runDiffWithSummary(ctx context.Context, args []string, preloaded *snapshot.DiffSummary, stdin io.Reader, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
-	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
+func runDiff(ctx context.Context, args []string, preloaded *snapshot.DiffSummary, stdin io.Reader, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
+	fs := newFlagSet("diff", stderr)
 	common := bindCommonTUIFlags(fs, false, true)
 
-	if err := parseFlagsFlexible(fs, args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return fmt.Errorf("parsing diff flags: %w", err)
+	if help, err := parseSubcmdFlags(fs, args, true); help || err != nil {
+		return err
 	}
-
-	exp, err := common.validateAndExport(stdout)
-	if err != nil {
+	if err := common.validate(stdout); err != nil {
 		return err
 	}
 
@@ -481,34 +429,26 @@ func runDiffWithSummary(ctx context.Context, args []string, preloaded *snapshot.
 
 	if stdinSummary == nil {
 		pos := fs.Args()
-		switch len(pos) {
-		case 0:
-			if !isPipedInput(stdin) {
-				return errors.New("diff requires a git range (e.g. rexlens diff main..HEAD) or piped unified diff on stdin")
-			}
+		var err error
+		switch {
+		case len(pos) == 0 && !isPipedInput(stdin):
+			return errors.New("diff requires a git range (e.g. rexlens diff main..HEAD) or piped unified diff on stdin")
+		case len(pos) == 0 || (len(pos) == 1 && pos[0] == "-"):
 			stdinSummary, err = readDiffFromStdin(stdin)
 			if err != nil {
 				return err
 			}
 			consumedStdin = true
-		case 1:
-			if pos[0] == "-" {
-				stdinSummary, err = readDiffFromStdin(stdin)
-				if err != nil {
-					return err
-				}
-				consumedStdin = true
-			} else {
-				diffRange = pos[0]
-			}
-		case 2:
+		case len(pos) == 1:
+			diffRange = pos[0]
+		case len(pos) == 2:
 			diffRange = pos[0] + ".." + pos[1]
 		default:
 			return errors.New("too many arguments for diff (expected [range | base head | -])")
 		}
 	}
 
-	opts, closeTTY, err := common.prepareOptions(fs, exp, stdout, stderr, openTTY, consumedStdin)
+	opts, closeTTY, err := common.prepareOptions(fs, stdout, stderr, openTTY, consumedStdin)
 	if err != nil {
 		return err
 	}
@@ -521,23 +461,16 @@ func runDiffWithSummary(ctx context.Context, args []string, preloaded *snapshot.
 }
 
 func runReview(ctx context.Context, args []string, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
-	fs := flag.NewFlagSet("review", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
+	fs := newFlagSet("review", stderr)
 	common := bindCommonTUIFlags(fs, true, false)
 
-	if err := parseFlagsFlexible(fs, args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return fmt.Errorf("parsing review flags: %w", err)
+	if help, err := parseSubcmdFlags(fs, args, true); help || err != nil {
+		return err
 	}
 	if fs.NArg() < 1 {
 		return errors.New("review requires a file path: rexlens review <file>")
 	}
-
-	exp, err := common.validateAndExport(stdout)
-	if err != nil {
+	if err := common.validate(stdout); err != nil {
 		return err
 	}
 
@@ -559,7 +492,7 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer, lau
 		return fmt.Errorf("%q is not a regular file", absFile)
 	}
 
-	opts, closeTTY, err := common.prepareOptions(fs, exp, stdout, stderr, openTTY, false)
+	opts, closeTTY, err := common.prepareOptions(fs, stdout, stderr, openTTY, false)
 	if err != nil {
 		return err
 	}
@@ -590,20 +523,17 @@ func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	hookCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
+	fs := newFlagSet("hook", stderr)
 	agent := fs.String("agent", "", "agent id: agy|claude|codex")
 	event := fs.String("event", "", "hook event: turn-start|turn-end")
 	repoDir := fs.String("repo", ".", "path to git repository")
 
 	if err := fs.Parse(args); err != nil {
 		_, _ = fmt.Fprintf(stderr, "rexlens hook flag warning: %v\n", err)
-		for i, a := range args {
-			if a == "agy" || a == "--agent=agy" || (a == "--agent" && i+1 < len(args) && args[i+1] == "agy") {
-				_, _ = fmt.Fprintln(stdout, "{}")
-				break
-			}
+		if slices.ContainsFunc(args, func(a string) bool {
+			return a == "agy" || a == "--agent=agy" || a == "-agent=agy"
+		}) {
+			_, _ = fmt.Fprintln(stdout, "{}")
 		}
 		return nil
 	}
@@ -627,20 +557,15 @@ func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error
 }
 
 func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("install", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-
+	fs := newFlagSet("install", stderr)
 	agent := fs.String("agent", "all", "agent to configure: agy|claude|codex|all")
 	repoDir := fs.String("repo", ".", "path to git repository")
 	dryRun := fs.Bool("dry-run", false, "preview files to be modified without writing")
 	uninstall := fs.Bool("uninstall", false, "remove rexlens hooks without affecting other settings")
 	binFlag := fs.String("bin", "", "override binary path recorded in hook commands")
 
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return fmt.Errorf("parsing install flags: %w", err)
+	if help, err := parseSubcmdFlags(fs, args, false); help || err != nil {
+		return err
 	}
 
 	resolvedRepo := snapshot.ResolveRepoRoot(ctx, *repoDir)
@@ -657,35 +582,25 @@ func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 
-	var targets []hook.Agent
+	targets := []hook.Agent{hook.Agent(*agent)}
 	if *agent == "all" {
-		targets = []hook.Agent{hook.AgentAgy, hook.AgentClaude, hook.AgentCodex}
-	} else {
-		targets = []hook.Agent{hook.Agent(*agent)}
+		targets = hook.AllAgents
+	}
+	op, verb := hook.Install, "installing"
+	if *uninstall {
+		op, verb = hook.Uninstall, "uninstalling"
 	}
 
 	results := make([]hook.InstallResult, 0, len(targets))
 	for _, a := range targets {
-		opts := hook.InstallOptions{
+		res, err := op(hook.InstallOptions{
 			RepoDir:    resolvedRepo,
 			Agent:      a,
 			BinaryPath: exePath,
 			DryRun:     *dryRun,
-		}
-		var (
-			res hook.InstallResult
-			err error
-		)
-		if *uninstall {
-			res, err = hook.Uninstall(opts)
-			if err != nil {
-				return fmt.Errorf("uninstalling %s hooks: %w", a, err)
-			}
-		} else {
-			res, err = hook.Install(opts)
-			if err != nil {
-				return fmt.Errorf("installing %s hooks: %w", a, err)
-			}
+		})
+		if err != nil {
+			return fmt.Errorf("%s %s hooks: %w", verb, a, err)
 		}
 		results = append(results, res)
 	}

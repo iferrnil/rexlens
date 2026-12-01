@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -74,14 +75,9 @@ func (m Model) startComment() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	hasNonDel := false
-	for _, l := range selected {
-		if l.Kind != snapshot.LineDel {
-			hasNonDel = true
-			break
-		}
-	}
-	useOldSide := !hasNonDel
+	useOldSide := !slices.ContainsFunc(selected, func(l *snapshot.DiffLine) bool {
+		return l.Kind != snapshot.LineDel
+	})
 
 	var firstRaw *snapshot.DiffLine
 	lastLineNo := 0
@@ -121,7 +117,7 @@ func (m Model) startComment() (tea.Model, tea.Cmd) {
 		lastLineNo = startNo
 	}
 
-	m.commentMode = true
+	m.mode = modeComment
 	m.commentGeneral = false
 	m.commentEditID = ""
 	m.commentKind = comments.KindIssue
@@ -135,8 +131,7 @@ func (m Model) startComment() (tea.Model, tea.Cmd) {
 }
 
 func (m Model) startGeneralComment() (tea.Model, tea.Cmd) {
-	m.commentsListMode = false
-	m.commentMode = true
+	m.mode = modeComment
 	m.commentGeneral = true
 	m.commentEditID = ""
 	m.commentKind = comments.KindIssue
@@ -152,13 +147,12 @@ func (m Model) startGeneralComment() (tea.Model, tea.Cmd) {
 func (m Model) startEditComment(id string) (tea.Model, tea.Cmd) {
 	for _, c := range m.comments {
 		if c.ID == id {
-			m.commentsListMode = false
-			m.commentMode = true
+			m.mode = modeComment
 			m.commentGeneral = false
 			m.commentEditID = id
 			m.commentKind = comments.NormalizeKind(c.Kind)
 			m.commentInput = c.Body
-			m.commentCursor = runeLen(c.Body)
+			m.commentCursor = utf8.RuneCountInString(c.Body)
 			m.commentTarget = nil
 			m.statusMsg = ""
 			return m, nil
@@ -167,8 +161,15 @@ func (m Model) startEditComment(id string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func formatLineRange(prefix string, lo, hi int) string {
+	if hi > lo {
+		return fmt.Sprintf("%s%d-%d", prefix, lo, hi)
+	}
+	return fmt.Sprintf("%s%d", prefix, lo)
+}
+
 func (m Model) copyCurrentLocation() (tea.Model, tea.Cmd) {
-	if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor >= 0 && m.treeCursor < len(m.treeRows) {
+	if m.inSidebar() && m.treeCursor >= 0 && m.treeCursor < len(m.treeRows) {
 		tr := m.treeRows[m.treeCursor]
 		if tr.groupKind == "" && tr.path != "" {
 			return m, copyAsyncCmd(tr.path, "Copied "+tr.path)
@@ -204,10 +205,8 @@ func (m Model) copyCurrentLocation() (tea.Model, tea.Cmd) {
 	}
 
 	loc := m.selectedPath
-	if startNo > 0 && endNo > startNo {
-		loc = fmt.Sprintf("%s:%d-%d", m.selectedPath, startNo, endNo)
-	} else if startNo > 0 {
-		loc = fmt.Sprintf("%s:%d", m.selectedPath, startNo)
+	if startNo > 0 {
+		loc = formatLineRange(m.selectedPath+":", startNo, endNo)
 	}
 
 	m.clearVisualSelection()
@@ -219,13 +218,9 @@ func (m Model) extractSelectedCode() (string, int) {
 		return "", 0
 	}
 	selected := m.selectedDiffLines()
-	hasNonDel := false
-	for _, l := range selected {
-		if l.Kind != snapshot.LineDel {
-			hasNonDel = true
-			break
-		}
-	}
+	hasNonDel := slices.ContainsFunc(selected, func(l *snapshot.DiffLine) bool {
+		return l.Kind != snapshot.LineDel
+	})
 	lines := make([]string, 0, len(selected))
 	skipDel := hasNonDel && (!m.isSplitActive() || !m.splitSelectLeft)
 	for _, l := range selected {
@@ -274,14 +269,18 @@ func (m Model) commentsStore() *comments.Store {
 	return comments.NewStore(m.repoDir)
 }
 
-func (m Model) copyOpenCommentsMarkdown() (tea.Model, tea.Cmd) {
-	open := make([]comments.Comment, 0, len(m.comments))
-	for _, c := range m.comments {
+func openComments(list []comments.Comment) []comments.Comment {
+	open := make([]comments.Comment, 0, len(list))
+	for _, c := range list {
 		if c.Status == comments.StatusOpen {
 			open = append(open, c)
 		}
 	}
-	return m.copyCommentsMarkdown(open, "open")
+	return open
+}
+
+func (m Model) copyOpenCommentsMarkdown() (tea.Model, tea.Cmd) {
+	return m.copyCommentsMarkdown(openComments(m.comments), "open")
 }
 
 func (m Model) copyCommentsMarkdown(targets []comments.Comment, label string) (tea.Model, tea.Cmd) {
@@ -294,12 +293,7 @@ func (m Model) copyCommentsMarkdown(targets []comments.Comment, label string) (t
 }
 
 func (m Model) sendOpenCommentsToPane() (tea.Model, tea.Cmd) {
-	open := make([]comments.Comment, 0, len(m.comments))
-	for _, c := range m.comments {
-		if c.Status == comments.StatusOpen {
-			open = append(open, c)
-		}
-	}
+	open := openComments(m.comments)
 	if len(open) == 0 {
 		if len(m.comments) > 0 {
 			m.statusMsg = fmt.Sprintf(
@@ -360,6 +354,100 @@ func codeFenceLangForFile(path, firstLine string) string {
 	return ""
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) == 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func cleanAgentMeta(raw string) string {
+	s := strings.TrimSpace(sanitizeSingleLine(raw))
+	return strings.ReplaceAll(s, "`", "'")
+}
+
+func (m Model) agentScopeAnnotation() string {
+	if m.reviewFile != "" || m.scope == snapshot.ScopeUncommitted {
+		return ""
+	}
+	switch m.scope {
+	case snapshot.ScopeCommit:
+		var shortHash, subject string
+		if m.commitIdx >= 0 && m.commitIdx < len(m.commits) {
+			c := m.commits[m.commitIdx]
+			shortHash = cleanAgentMeta(c.ShortHash)
+			if shortHash == "" && c.Hash != "" {
+				shortHash = cleanAgentMeta(c.Hash[:min(7, len(c.Hash))])
+			}
+			subject = truncateRunes(strings.ReplaceAll(cleanAgentMeta(c.Subject), `"`, "'"), 60)
+		}
+		if shortHash == "" {
+			shortHash = cleanAgentMeta(m.summary.Label)
+			if shortHash == "" && m.summary.HeadRef != "" {
+				shortHash = cleanAgentMeta(m.summary.HeadRef[:min(7, len(m.summary.HeadRef))])
+			}
+		}
+		switch {
+		case shortHash != "" && subject != "":
+			return fmt.Sprintf("[historical commit `%s`: \"%s\"; lines are from this commit, not current working tree]", shortHash, subject)
+		case shortHash != "":
+			return fmt.Sprintf("[historical commit `%s`; lines are from this commit, not current working tree]", shortHash)
+		default:
+			return "[historical commit snapshot; lines are from this commit, not current working tree]"
+		}
+	case snapshot.ScopeBranch:
+		base := strings.TrimSpace(strings.TrimPrefix(cleanAgentMeta(m.summary.Label), "vs "))
+		if base == "" {
+			base = cleanAgentMeta(m.branchBase)
+		}
+		if base == "" {
+			base = cleanAgentMeta(m.summary.BaseRef)
+		}
+		if base != "" {
+			return fmt.Sprintf("[branch diff vs `%s`; cumulative changes from `%s` to current working tree]", base, base)
+		}
+		return "[branch diff; cumulative changes vs base branch to current working tree]"
+	case snapshot.ScopeLastTurn:
+		turnDesc := "agent turn"
+		if m.turnIdx >= 0 && m.turnIdx < len(m.turns) {
+			tr := m.turns[m.turnIdx]
+			agent := cleanAgentMeta(tr.Agent)
+			if agent == "" {
+				agent = "agent"
+			}
+			turnDesc = fmt.Sprintf("%s turn #%d", agent, tr.Index)
+		}
+		if m.isReadOnlyScope() {
+			return fmt.Sprintf("[historical %s; snapshot from that turn, not current working tree]", turnDesc)
+		}
+		return fmt.Sprintf("[latest %s; changes from turn start to current working tree]", turnDesc)
+	case snapshot.ScopeRange:
+		spec := cleanAgentMeta(m.summary.Label)
+		if spec == "" {
+			spec = cleanAgentMeta(m.diffRange)
+		}
+		if spec != "" {
+			return fmt.Sprintf("[git diff `%s`; lines are from this diff range, not necessarily current working tree]", spec)
+		}
+		return "[git diff range; lines are not necessarily current working tree]"
+	case snapshot.ScopeStdin:
+		label := cleanAgentMeta(m.summary.Label)
+		if label != "" && label != "stdin" {
+			return fmt.Sprintf("[piped diff `%s`; external patch, not necessarily current working tree]", label)
+		}
+		return "[piped diff from stdin; external patch, not necessarily current working tree]"
+	default:
+		return ""
+	}
+}
+
 func (m Model) formatSelectedCodeForAgent() (string, int) {
 	if len(m.rows) == 0 || m.cursorRow < 0 || m.cursorRow >= len(m.rows) {
 		return "", 0
@@ -368,16 +456,12 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 	minNew, maxNew := 0, 0
 	minOld, maxOld := 0, 0
 	allDeleted := true
-	hasDel, hasAdd := false, false
+	hasDel := false
 
 	for _, l := range selected {
-		switch l.Kind {
-		case snapshot.LineDel:
+		if l.Kind == snapshot.LineDel {
 			hasDel = true
-		case snapshot.LineAdd:
-			hasAdd = true
-			allDeleted = false
-		default:
+		} else {
 			allDeleted = false
 		}
 		if l.NewLine > 0 {
@@ -401,7 +485,7 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 		return "", 0
 	}
 
-	isMixedDiff := hasDel && hasAdd
+	isMixedDiff := hasDel && !allDeleted && (!m.isSplitActive() || !m.splitSelectLeft)
 	lines := make([]string, 0, len(selected))
 	for _, l := range selected {
 		if !isMixedDiff {
@@ -421,29 +505,13 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 	loc := m.selectedPath
 	switch {
 	case allDeleted && minOld > 0:
-		if maxOld > minOld {
-			loc = fmt.Sprintf("%s:old L%d-%d (deleted)", m.selectedPath, minOld, maxOld)
-		} else {
-			loc = fmt.Sprintf("%s:old L%d (deleted)", m.selectedPath, minOld)
-		}
+		loc = formatLineRange(m.selectedPath+":old L", minOld, maxOld) + " (deleted)"
 	case m.isSplitActive() && m.splitSelectLeft && !isMixedDiff && minOld > 0:
-		if maxOld > minOld {
-			loc = fmt.Sprintf("%s:old L%d-%d", m.selectedPath, minOld, maxOld)
-		} else {
-			loc = fmt.Sprintf("%s:old L%d", m.selectedPath, minOld)
-		}
+		loc = formatLineRange(m.selectedPath+":old L", minOld, maxOld)
 	case minNew > 0:
-		if maxNew > minNew {
-			loc = fmt.Sprintf("%s:%d-%d", m.selectedPath, minNew, maxNew)
-		} else {
-			loc = fmt.Sprintf("%s:%d", m.selectedPath, minNew)
-		}
+		loc = formatLineRange(m.selectedPath+":", minNew, maxNew)
 	case minOld > 0:
-		if maxOld > minOld {
-			loc = fmt.Sprintf("%s:old L%d-%d", m.selectedPath, minOld, maxOld)
-		} else {
-			loc = fmt.Sprintf("%s:old L%d", m.selectedPath, minOld)
-		}
+		loc = formatLineRange(m.selectedPath+":old L", minOld, maxOld)
 	}
 
 	const maxLines = 30
@@ -463,10 +531,16 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 	if isMixedDiff {
 		lang = "diff"
 	}
-	fence := safeCodeFence(strings.Join(bodyLines, "\n"))
+	fence := comments.SafeCodeFence(strings.Join(bodyLines, "\n"))
 	var sb strings.Builder
-	if loc != "" {
+	ctxNote := m.agentScopeAnnotation()
+	switch {
+	case loc != "" && ctxNote != "":
+		fmt.Fprintf(&sb, "`%s` — %s\n", loc, ctxNote)
+	case loc != "":
 		fmt.Fprintf(&sb, "`%s`\n", loc)
+	case ctxNote != "":
+		fmt.Fprintf(&sb, "%s\n", ctxNote)
 	}
 	sb.WriteString(fence)
 	sb.WriteString(lang)
@@ -493,6 +567,13 @@ type pasteDeliveryRequest struct {
 	afterPaste      func(status string) tea.Msg
 }
 
+func sendFallbackMsg(clipErr error, fallbackStatus string, primaryErr error) actionDoneMsg {
+	if clipErr == nil {
+		return actionDoneMsg{status: fallbackStatus, fromSend: true}
+	}
+	return actionDoneMsg{err: primaryErr, fromSend: true}
+}
+
 func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.Msg {
 	// Always keep a bounded-timeout backup in the system clipboard.
 	clipCtx, clipCancel := context.WithTimeout(ctx, 2*time.Second)
@@ -513,50 +594,29 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 		)
 		probeCtx, probeCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		var wg sync.WaitGroup
-		wg.Add(3)
-		go func() {
-			defer wg.Done()
-			shellName, idle = isRexPaneIdleShell(probeCtx, sessionID, blockID)
-		}()
-		go func() {
-			defer wg.Done()
-			bpEnabled, bpKnown = rexPaneBracketedPaste(probeCtx, sessionID, blockID)
-		}()
-		go func() {
-			defer wg.Done()
-			progState, progApp, progStatus = rexPaneProgramStatus(probeCtx, sessionID, blockID)
-		}()
+		wg.Go(func() { shellName, idle = isRexPaneIdleShell(probeCtx, sessionID, blockID) })
+		wg.Go(func() { bpEnabled, bpKnown = rexPaneBracketedPaste(probeCtx, sessionID, blockID) })
+		wg.Go(func() { progState, progApp, progStatus = rexPaneProgramStatus(probeCtx, sessionID, blockID) })
 		wg.Wait()
 		probeCancel()
 
 		if idle {
-			if clipErr == nil {
-				return actionDoneMsg{
-					status:   fmt.Sprintf("Source pane is at idle %s prompt — copied %s to clipboard instead", shellName, req.itemDesc),
-					fromSend: true,
-				}
-			}
-			return actionDoneMsg{
-				err:      fmt.Errorf("source pane is at idle %s prompt and clipboard copy failed: %w", shellName, clipErr),
-				fromSend: true,
-			}
+			return sendFallbackMsg(
+				clipErr,
+				fmt.Sprintf("Source pane is at idle %s prompt — copied %s to clipboard instead", shellName, req.itemDesc),
+				fmt.Errorf("source pane is at idle %s prompt and clipboard copy failed: %w", shellName, clipErr),
+			)
 		}
 
-		useBP := true
-		if bpKnown && !bpEnabled {
-			useBP = false
-		}
+		useBP := !bpKnown || bpEnabled
 		if err := sendToRexPaneWithMode(ctx, sessionID, blockID, req.text, useBP); err != nil {
-			if clipErr == nil {
-				return actionDoneMsg{
-					status:   fmt.Sprintf("Rex send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
-					fromSend: true,
-				}
-			}
-			return actionDoneMsg{err: err, fromSend: true}
+			return sendFallbackMsg(
+				clipErr,
+				fmt.Sprintf("Rex send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
+				err,
+			)
 		}
 
-		minimized, focused := minimizeSelfAndFocusSource(ctx, sessionID, blockID)
 		if progStatus && progState == "working" {
 			paneDesc := "source pane"
 			if progApp != "" {
@@ -568,6 +628,7 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 				keepOverlay: true,
 			}
 		}
+		minimized, focused := minimizeSelfAndFocusSource(ctx, sessionID, blockID)
 		status := fmt.Sprintf("Pasted %s into source pane — press Cmd+Shift+F & Enter", req.itemDesc)
 		if minimized || focused {
 			status = fmt.Sprintf("Pasted %s into source pane — press Enter to send", req.itemDesc)
@@ -581,25 +642,18 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 	// 2. Fallback to tmux pane if running in a tmux popup or split.
 	if tmuxPane := resolveTmuxTargetPane(ctx, req.fallbackTmux); tmuxPane != "" {
 		if shellName, idle := isTmuxPaneIdleShell(ctx, tmuxPane); idle {
-			if clipErr == nil {
-				return actionDoneMsg{
-					status:   fmt.Sprintf("tmux pane %s is at idle %s prompt — copied %s to clipboard instead", tmuxPane, shellName, req.itemDesc),
-					fromSend: true,
-				}
-			}
-			return actionDoneMsg{
-				err:      fmt.Errorf("tmux pane %s is at idle %s prompt and clipboard copy failed: %w", tmuxPane, shellName, clipErr),
-				fromSend: true,
-			}
+			return sendFallbackMsg(
+				clipErr,
+				fmt.Sprintf("tmux pane %s is at idle %s prompt — copied %s to clipboard instead", tmuxPane, shellName, req.itemDesc),
+				fmt.Errorf("tmux pane %s is at idle %s prompt and clipboard copy failed: %w", tmuxPane, shellName, clipErr),
+			)
 		}
 		if err := sendToTmuxPane(ctx, tmuxPane, req.text); err != nil {
-			if clipErr == nil {
-				return actionDoneMsg{
-					status:   fmt.Sprintf("tmux send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
-					fromSend: true,
-				}
-			}
-			return actionDoneMsg{err: err, fromSend: true}
+			return sendFallbackMsg(
+				clipErr,
+				fmt.Sprintf("tmux send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
+				err,
+			)
 		}
 		status := fmt.Sprintf("Pasted %s into tmux pane %s — press Enter to send", req.itemDesc, tmuxPane)
 		if req.afterPaste != nil {
@@ -609,13 +663,27 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 	}
 
 	// 3. Plain terminal fallback: clipboard.
-	if clipErr != nil {
-		return actionDoneMsg{err: clipErr, fromSend: true}
+	return sendFallbackMsg(clipErr, fmt.Sprintf("Copied %s to clipboard (no Rex/tmux source pane)", req.itemDesc), clipErr)
+}
+
+func (m Model) startPaneDelivery(text, itemDesc string, afterPaste func(status string) tea.Msg) (tea.Model, tea.Cmd) {
+	m.sending = true
+	req := pasteDeliveryRequest{
+		repoDir:         m.repoDir,
+		fallbackSession: m.sourceSession,
+		fallbackBlock:   m.sourceBlock,
+		fallbackTmux:    m.sourceTmuxPane,
+		text:            text,
+		itemDesc:        itemDesc,
+		afterPaste:      afterPaste,
 	}
-	return actionDoneMsg{
-		status:   fmt.Sprintf("Copied %s to clipboard (no Rex/tmux source pane)", req.itemDesc),
-		fromSend: true,
+	m.statusMsg = fmt.Sprintf("Sending %s to source pane...", itemDesc)
+	deliverCmd := func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return deliverTextToSourcePane(ctx, req)
 	}
+	return m, tea.Batch(tea.SetClipboard(text), deliverCmd)
 }
 
 func (m Model) sendSelectedCodeToPane() (tea.Model, tea.Cmd) {
@@ -629,23 +697,7 @@ func (m Model) sendSelectedCodeToPane() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.clearVisualSelection()
-	m.sending = true
-
-	req := pasteDeliveryRequest{
-		repoDir:         m.repoDir,
-		fallbackSession: m.sourceSession,
-		fallbackBlock:   m.sourceBlock,
-		fallbackTmux:    m.sourceTmuxPane,
-		text:            payload,
-		itemDesc:        fmt.Sprintf("%d line(s) of code", count),
-	}
-	m.statusMsg = fmt.Sprintf("Sending %d line(s) of code to source pane...", count)
-	deliverCmd := func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return deliverTextToSourcePane(ctx, req)
-	}
-	return m, tea.Batch(tea.SetClipboard(payload), deliverCmd)
+	return m.startPaneDelivery(payload, fmt.Sprintf("%d line(s) of code", count), nil)
 }
 
 func (m Model) sendCommentsToPane(targets []comments.Comment, label string) (tea.Model, tea.Cmd) {
@@ -662,28 +714,10 @@ func (m Model) sendCommentsToPane(targets []comments.Comment, label string) (tea
 	for _, c := range targets {
 		sentIDs = append(sentIDs, c.ID)
 	}
-	cnt := len(sentIDs)
-	m.sending = true
 	store := m.commentsStore()
-	req := pasteDeliveryRequest{
-		repoDir:         m.repoDir,
-		fallbackSession: m.sourceSession,
-		fallbackBlock:   m.sourceBlock,
-		fallbackTmux:    m.sourceTmuxPane,
-		text:            md,
-		itemDesc:        fmt.Sprintf("%d %s comment(s)", cnt, label),
-		afterPaste: func(status string) tea.Msg {
-			return markCommentsSent(store, sentIDs, status)
-		},
-	}
-
-	m.statusMsg = fmt.Sprintf("Sending %d %s comment(s) to source pane...", cnt, label)
-	deliverCmd := func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return deliverTextToSourcePane(ctx, req)
-	}
-	return m, tea.Batch(tea.SetClipboard(md), deliverCmd)
+	return m.startPaneDelivery(md, fmt.Sprintf("%d %s comment(s)", len(sentIDs), label), func(status string) tea.Msg {
+		return markCommentsSent(store, sentIDs, status)
+	})
 }
 
 func markCommentsSent(store *comments.Store, sentIDs []string, status string) tea.Msg {
@@ -710,35 +744,31 @@ func markCommentsSent(store *comments.Store, sentIDs []string, status string) te
 	return actionDoneMsg{status: status, reload: true, keepCursor: true, fromSend: true}
 }
 
-func (m Model) saveGeneralCommentCmd(kind comments.Kind, body string) tea.Cmd {
+func (m Model) appendCommentCmd(item comments.Comment, status string) tea.Cmd {
 	store := m.commentsStore()
-	normKind := comments.NormalizeKind(kind)
 	return func() tea.Msg {
 		now := time.Now().UTC()
-		item := comments.Comment{
-			ID:        fmt.Sprintf("c-%d", now.UnixNano()),
-			Path:      "",
-			Side:      comments.SideNew,
-			StartLine: 0,
-			EndLine:   0,
-			Kind:      normKind,
-			Body:      body,
-			Status:    comments.StatusOpen,
-			Author:    "human",
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
+		item.ID = fmt.Sprintf("c-%d", now.UnixNano())
+		item.Kind = comments.NormalizeKind(item.Kind)
+		item.Status = comments.StatusOpen
+		item.Author = "human"
+		item.CreatedAt = now
+		item.UpdatedAt = now
 		if err := store.Update(func(existing []comments.Comment) ([]comments.Comment, bool, error) {
 			return append(existing, item), true, nil
 		}); err != nil {
 			return actionDoneMsg{err: err}
 		}
-		return actionDoneMsg{
-			status:     "Saved general review comment",
-			reload:     true,
-			keepCursor: true,
-		}
+		return actionDoneMsg{status: status, reload: true, keepCursor: true}
 	}
+}
+
+func (m Model) saveGeneralCommentCmd(kind comments.Kind, body string) tea.Cmd {
+	return m.appendCommentCmd(comments.Comment{
+		Side: comments.SideNew,
+		Kind: kind,
+		Body: body,
+	}, "Saved general review comment")
 }
 
 func (m Model) saveCommentCmd(target *snapshot.DiffLine, endLine int, kind comments.Kind, snippet, body string) tea.Cmd {
@@ -746,54 +776,26 @@ func (m Model) saveCommentCmd(target *snapshot.DiffLine, endLine int, kind comme
 	if filePath == "" {
 		return nil
 	}
-	store := m.commentsStore()
-
 	side := comments.SideNew
 	startLine := target.NewLine
 	if target.Kind == snapshot.LineDel {
 		side = comments.SideOld
 		startLine = target.OldLine
 	}
-	if endLine < startLine {
-		endLine = startLine
-	}
+	endLine = max(endLine, startLine)
 	if snippet == "" {
 		snippet = target.Text
 	}
-
-	return func() tea.Msg {
-		now := time.Now().UTC()
-		item := comments.Comment{
-			ID:          fmt.Sprintf("c-%d", now.UnixNano()),
-			Path:        filePath,
-			Side:        side,
-			StartLine:   startLine,
-			EndLine:     endLine,
-			Kind:        comments.NormalizeKind(kind),
-			Snippet:     snippet,
-			ContextHash: comments.HashContext(snippet),
-			Body:        body,
-			Status:      comments.StatusOpen,
-			Author:      "human",
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		}
-		loc := fmt.Sprintf("%s:%d", filepath.Base(filePath), startLine)
-		if endLine > startLine {
-			loc = fmt.Sprintf("%s:%d-%d", filepath.Base(filePath), startLine, endLine)
-		}
-		if err := store.Update(func(existing []comments.Comment) ([]comments.Comment, bool, error) {
-			return append(existing, item), true, nil
-		}); err != nil {
-			return actionDoneMsg{err: err}
-		}
-
-		return actionDoneMsg{
-			status:     "Saved comment on " + loc,
-			reload:     true,
-			keepCursor: true,
-		}
-	}
+	return m.appendCommentCmd(comments.Comment{
+		Path:        filePath,
+		Side:        side,
+		StartLine:   startLine,
+		EndLine:     endLine,
+		Kind:        kind,
+		Snippet:     snippet,
+		ContextHash: comments.HashContext(snippet),
+		Body:        body,
+	}, "Saved comment on "+formatLineRange(filepath.Base(filePath)+":", startLine, endLine))
 }
 
 func (m Model) updateCommentBodyCmd(id string, kind comments.Kind, body string) tea.Cmd {
@@ -826,12 +828,20 @@ func (m Model) updateCommentBodyCmd(id string, kind comments.Kind, body string) 
 	}
 }
 
-func (m Model) toggleCurrentCommentStatus() (tea.Model, tea.Cmd) {
+func (m *Model) currentCommentRowID(actionDesc string) (string, bool) {
 	if m.cursorRow < 0 || m.cursorRow >= len(m.rows) || !m.rows[m.cursorRow].isComment {
-		m.statusMsg = "Move cursor onto a comment row to toggle open/resolved"
+		m.statusMsg = "Move cursor onto a comment row to " + actionDesc
+		return "", false
+	}
+	return m.rows[m.cursorRow].commentID, true
+}
+
+func (m Model) toggleCurrentCommentStatus() (tea.Model, tea.Cmd) {
+	id, ok := m.currentCommentRowID("toggle open/resolved")
+	if !ok {
 		return m, nil
 	}
-	return m, m.toggleCommentStatusByID(m.rows[m.cursorRow].commentID)
+	return m, m.toggleCommentStatusByID(id)
 }
 
 func (m Model) toggleCommentStatusByID(id string) tea.Cmd {
@@ -864,24 +874,22 @@ func (m Model) toggleCommentStatusByID(id string) tea.Cmd {
 }
 
 func (m Model) deleteCurrentComment() (tea.Model, tea.Cmd) {
-	if m.cursorRow < 0 || m.cursorRow >= len(m.rows) || !m.rows[m.cursorRow].isComment {
-		m.statusMsg = "Move cursor onto a comment row to delete it"
+	id, ok := m.currentCommentRowID("delete it")
+	if !ok {
 		return m, nil
 	}
-	return m, m.deleteCommentByID(m.rows[m.cursorRow].commentID)
+	return m, m.deleteCommentByID(id)
 }
 
 func (m Model) deleteCommentByID(id string) tea.Cmd {
 	store := m.commentsStore()
 	return func() tea.Msg {
 		if err := store.Update(func(list []comments.Comment) ([]comments.Comment, bool, error) {
-			filtered := make([]comments.Comment, 0, len(list))
-			for _, c := range list {
-				if c.ID != id {
-					filtered = append(filtered, c)
-				}
-			}
-			return filtered, len(filtered) != len(list), nil
+			origLen := len(list)
+			filtered := slices.DeleteFunc(slices.Clone(list), func(c comments.Comment) bool {
+				return c.ID == id
+			})
+			return filtered, len(filtered) != origLen, nil
 		}); err != nil {
 			return actionDoneMsg{err: err}
 		}
@@ -898,14 +906,11 @@ func (m Model) pruneCompletedCommentsCmd() tea.Cmd {
 	return func() tea.Msg {
 		removed := 0
 		if err := store.Update(func(list []comments.Comment) ([]comments.Comment, bool, error) {
-			kept := make([]comments.Comment, 0, len(list))
-			for _, c := range list {
-				if c.Status == comments.StatusOpen {
-					kept = append(kept, c)
-				} else {
-					removed++
-				}
-			}
+			origLen := len(list)
+			kept := slices.DeleteFunc(slices.Clone(list), func(c comments.Comment) bool {
+				return c.Status != comments.StatusOpen
+			})
+			removed = origLen - len(kept)
 			return kept, removed > 0, nil
 		}); err != nil {
 			return actionDoneMsg{err: err}
@@ -936,7 +941,7 @@ func (m *Model) validateRevertAllowed() bool {
 		return false
 	}
 	if m.scope == snapshot.ScopeBranch {
-		m.statusMsg = fmt.Sprintf("Branch diff is read-only — switch to %s:Changes to revert", changesKey)
+		m.statusMsg = fmt.Sprintf("Revert applies to uncommitted changes only — switch to %s:Changes", changesKey)
 		return false
 	}
 	if !m.canRevert() {
@@ -985,10 +990,24 @@ func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
 	if !m.validateRevertAllowed() {
 		return m, nil
 	}
-	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+	idx := m.selectedIdx
+	if m.inSidebar() {
+		if m.treeCursor < 0 || m.treeCursor >= len(m.treeRows) {
+			m.statusMsg = "Select a changed file to revert"
+			return m, nil
+		}
+		tr := m.treeRows[m.treeCursor]
+		if tr.isDir || tr.groupKind != "" || tr.fileIdx < 0 {
+			m.statusMsg = "Select a changed file to revert"
+			return m, nil
+		}
+		idx = tr.fileIdx
+	}
+	if idx < 0 || idx >= len(m.summary.Files) {
+		m.statusMsg = "Select a changed file to revert"
 		return m, nil
 	}
-	file := m.summary.Files[m.selectedIdx]
+	file := m.summary.Files[idx]
 	if m.revertConfirmPath != file.Path {
 		m.revertConfirmPath = file.Path
 		m.statusMsg = fmt.Sprintf("Press %s again to revert entire file %s, Esc to cancel", m.keymap.Primary(actRevertFile), filepath.Base(file.Path))
@@ -1009,6 +1028,30 @@ func (m Model) revertCurrentFile() (tea.Model, tea.Cmd) {
 			reload: true,
 		}
 	}
+}
+
+func (m Model) nearestEditorLine() int {
+	rowNewLine := func(idx int) int {
+		if idx < 0 || idx >= len(m.rows) {
+			return 0
+		}
+		if l := m.rowLineForAction(m.rows[idx]); l != nil && l.NewLine > 0 {
+			return l.NewLine
+		}
+		return 0
+	}
+	if ln := rowNewLine(m.cursorRow); ln > 0 {
+		return ln
+	}
+	for delta := 1; delta < len(m.rows); delta++ {
+		if ln := rowNewLine(m.cursorRow + delta); ln > 0 {
+			return ln
+		}
+		if ln := rowNewLine(m.cursorRow - delta); ln > 0 {
+			return ln
+		}
+	}
+	return 1
 }
 
 func (m Model) openExternalEditor() (tea.Model, tea.Cmd) {
@@ -1054,12 +1097,7 @@ func (m Model) openExternalEditor() (tea.Model, tea.Cmd) {
 		rawEditor = strings.TrimSpace(os.Getenv("EDITOR"))
 	}
 
-	lineNo := 1
-	if m.cursorRow >= 0 && m.cursorRow < len(m.rows) && m.rows[m.cursorRow].line != nil {
-		if l := m.rows[m.cursorRow].line.NewLine; l > 0 {
-			lineNo = l
-		}
-	}
+	lineNo := m.nearestEditorLine()
 
 	editorBin, args := parseEditorCommand(rawEditor, absPath, lineNo)
 	cmd := exec.Command(editorBin, args...)
@@ -1169,14 +1207,7 @@ func buildEditorArgs(editorBin string, extraArgs []string, path string, lineNo i
 	case "hx", "helix":
 		return append(args, fmt.Sprintf("%s:%d", path, lineNo))
 	case "code", "cursor":
-		hasWait := false
-		for _, a := range extraArgs {
-			if a == "--wait" || a == "-w" {
-				hasWait = true
-				break
-			}
-		}
-		if !hasWait {
+		if !slices.Contains(extraArgs, "--wait") && !slices.Contains(extraArgs, "-w") {
 			args = append(args, "--wait")
 		}
 		return append(args, "--goto", fmt.Sprintf("%s:%d", path, lineNo))
@@ -1245,7 +1276,7 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	idx := m.selectedIdx
-	if m.activePane == focusFiles && m.sidebarVisible() && m.treeCursor < len(m.treeRows) {
+	if m.inSidebar() && m.treeCursor < len(m.treeRows) {
 		if fIdx := m.treeRows[m.treeCursor].fileIdx; fIdx >= 0 {
 			idx = fIdx
 		}
@@ -1295,42 +1326,28 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	order := m.visibleChangedFileIndices()
 	pos := slices.Index(order, idx)
-	if pos >= 0 && len(order) > 1 {
-		for offset := 1; offset < len(order); offset++ {
-			nextIdx := order[(pos+offset)%len(order)]
-			candidate := m.summary.Files[nextIdx]
-			if !m.isFileReviewed(candidate.Path) {
-				cmd = m.selectChangedFile(nextIdx, candidate.Path)
-				if m.hideReviewed {
-					m.rebuildTree()
-				}
-				m.syncTreeCursorToSelected()
-				break
-			}
+	if pos < 0 || len(order) <= 1 {
+		order = make([]int, total)
+		for i := range order {
+			order[i] = i
 		}
-	} else {
-		for offset := 1; offset < total; offset++ {
-			nextIdx := (idx + offset) % total
-			candidate := m.summary.Files[nextIdx]
-			if !m.isFileReviewed(candidate.Path) {
-				cmd = m.selectChangedFile(nextIdx, candidate.Path)
-				if m.hideReviewed {
-					m.rebuildTree()
-				}
-				m.syncTreeCursorToSelected()
-				break
+		pos = idx
+	}
+	for offset := 1; offset < len(order); offset++ {
+		nextIdx := order[(pos+offset)%len(order)]
+		candidate := m.summary.Files[nextIdx]
+		if !m.isFileReviewed(candidate.Path) {
+			cmd = m.selectChangedFile(nextIdx, candidate.Path)
+			if m.hideReviewed {
+				m.rebuildTree()
 			}
+			m.syncTreeCursorToSelected()
+			break
 		}
 	}
 	if cmd == nil && m.hideReviewed {
 		m.rebuildTree()
 	}
 	m.statusMsg = fmt.Sprintf("Marked %s reviewed (%d/%d)", filepath.Base(f.Path), done, total)
-	if saveCmd != nil && cmd != nil {
-		return m, tea.Batch(cmd, saveCmd)
-	}
-	if saveCmd != nil {
-		return m, saveCmd
-	}
-	return m, cmd
+	return m, tea.Batch(cmd, saveCmd)
 }

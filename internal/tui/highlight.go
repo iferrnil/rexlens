@@ -54,13 +54,14 @@ type fileTokenCache struct {
 }
 
 type syntaxHighlighter struct {
-	lexerCache   map[string]chroma.Lexer
-	styleCache   map[chromaStyleKey]lipgloss.Style
-	darkStyle    *chroma.Style
-	lightStyle   *chroma.Style
-	cachedSearch string
-	cachedRegex  *regexp.Regexp
-	fileTokens   *fileTokenCache
+	lexerCache    map[string]chroma.Lexer
+	styleCache    map[chromaStyleKey]lipgloss.Style
+	fallbackLexer chroma.Lexer
+	darkStyle     *chroma.Style
+	lightStyle    *chroma.Style
+	cachedSearch  string
+	cachedRegex   *regexp.Regexp
+	fileTokens    *fileTokenCache
 }
 
 func newSyntaxHighlighter() *syntaxHighlighter {
@@ -73,10 +74,11 @@ func newSyntaxHighlighter() *syntaxHighlighter {
 		light = styles.Fallback
 	}
 	return &syntaxHighlighter{
-		lexerCache: map[string]chroma.Lexer{},
-		styleCache: map[chromaStyleKey]lipgloss.Style{},
-		darkStyle:  dark,
-		lightStyle: light,
+		lexerCache:    map[string]chroma.Lexer{},
+		styleCache:    map[chromaStyleKey]lipgloss.Style{},
+		fallbackLexer: chroma.Coalesce(lexers.Fallback),
+		darkStyle:     dark,
+		lightStyle:    light,
 	}
 }
 
@@ -171,6 +173,13 @@ func matchLexerByPath(path, firstLine string) chroma.Lexer {
 	return matchShebangLexer(firstLine)
 }
 
+func (h *syntaxHighlighter) cacheLexer(key string, lex chroma.Lexer) {
+	if len(h.lexerCache) >= 512 {
+		clear(h.lexerCache)
+	}
+	h.lexerCache[key] = lex
+}
+
 func (h *syntaxHighlighter) lexerFor(path, firstLine string) chroma.Lexer {
 	baseKey := "base:" + strings.ToLower(filepath.Base(path))
 	if cached, ok := h.lexerCache[baseKey]; ok {
@@ -182,10 +191,7 @@ func (h *syntaxHighlighter) lexerFor(path, firstLine string) chroma.Lexer {
 		if lex != nil {
 			lex = chroma.Coalesce(lex)
 		}
-		if len(h.lexerCache) >= 512 {
-			clear(h.lexerCache)
-		}
-		h.lexerCache[baseKey] = lex
+		h.cacheLexer(baseKey, lex)
 		if lex != nil {
 			return lex
 		}
@@ -193,22 +199,20 @@ func (h *syntaxHighlighter) lexerFor(path, firstLine string) chroma.Lexer {
 
 	trimmedFirst := strings.TrimSpace(firstLine)
 	if trimmedFirst == "" {
-		return chroma.Coalesce(lexers.Fallback)
+		return h.fallbackLexer
 	}
 
-	key := "shebang:" + strings.ToLower(filepath.Base(path)) + "\x00" + trimmedFirst
+	key := "shebang:" + trimmedFirst
 	if cached, ok := h.lexerCache[key]; ok {
 		return cached
 	}
 	lex := matchShebangLexer(trimmedFirst)
 	if lex == nil {
-		lex = lexers.Fallback
+		lex = h.fallbackLexer
+	} else {
+		lex = chroma.Coalesce(lex)
 	}
-	lex = chroma.Coalesce(lex)
-	if len(h.lexerCache) >= 512 {
-		clear(h.lexerCache)
-	}
-	h.lexerCache[key] = lex
+	h.cacheLexer(key, lex)
 	return lex
 }
 
@@ -295,25 +299,12 @@ func (h *syntaxHighlighter) prepareFileTokensWithKey(path, cacheKey string, rawL
 		start := 0
 		for start < len(val) {
 			nl := strings.IndexByte(val[start:], '\n')
+			segLen := nl
 			if nl < 0 {
-				segLen := len(val) - start
-				if lineNo <= len(sanitized) {
-					maxLen := len(sanitized[lineNo-1])
-					end := min(col+segLen, maxLen)
-					if end > col {
-						lineTokens[lineNo-1] = append(lineTokens[lineNo-1], syntaxTokenSpan{
-							start: col,
-							end:   end,
-							tok:   tok.Type,
-						})
-					}
-					col += segLen
-				}
-				break
+				segLen = len(val) - start
 			}
-			if nl > 0 && lineNo <= len(sanitized) {
-				maxLen := len(sanitized[lineNo-1])
-				end := min(col+nl, maxLen)
+			if segLen > 0 && lineNo <= len(sanitized) {
+				end := min(col+segLen, len(sanitized[lineNo-1]))
 				if end > col {
 					lineTokens[lineNo-1] = append(lineTokens[lineNo-1], syntaxTokenSpan{
 						start: col,
@@ -321,6 +312,10 @@ func (h *syntaxHighlighter) prepareFileTokensWithKey(path, cacheKey string, rawL
 						tok:   tok.Type,
 					})
 				}
+			}
+			if nl < 0 {
+				col += segLen
+				break
 			}
 			lineNo++
 			col = 0

@@ -34,15 +34,16 @@ func captureTree(ctx context.Context, rc repoContext) (string, error) {
 	tmpIndex := filepath.Join(tmpDir, "index")
 
 	// Seed the temp index from the real .git/index stat cache (read-only) so git add -A
-	// skips re-hashing unchanged files; fall back to an empty temp index if unavailable.
+	// skips re-hashing unchanged files; preserve its mtime so Git's racy-git check still
+	// re-hashes files modified within the same second as the real index.
 	realIndex := filepath.Join(rc.gitDir, "index")
 	if src, openErr := os.Open(realIndex); openErr == nil {
+		srcInfo, statErr := src.Stat()
 		dst, dstErr := os.OpenFile(tmpIndex, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if dstErr == nil {
-			if _, cpErr := io.Copy(dst, src); cpErr != nil {
-				_ = dst.Close()
-				_ = os.Remove(tmpIndex)
-			} else if closeErr := dst.Close(); closeErr != nil {
+			_, cpErr := io.Copy(dst, src)
+			closeErr := dst.Close()
+			if cpErr != nil || closeErr != nil || statErr != nil || os.Chtimes(tmpIndex, srcInfo.ModTime(), srcInfo.ModTime()) != nil {
 				_ = os.Remove(tmpIndex)
 			}
 		}
@@ -196,7 +197,7 @@ func loadTurnHistoryFrom(stateDir string) (TurnHistory, error) {
 
 func saveTurnHistoryTo(stateDir string, hist TurnHistory) error {
 	path := filepath.Join(stateDir, "turns.json")
-	if err := fsatomic.WriteJSON(path, "snapshot", hist); err != nil {
+	if err := fsatomic.WriteJSON(path, hist); err != nil {
 		return fmt.Errorf("saving turn history: %w", err)
 	}
 	return nil
@@ -204,20 +205,19 @@ func saveTurnHistoryTo(stateDir string, hist TurnHistory) error {
 
 // ComputeTurnDiff computes the diff for a specific 0-based turn index in TurnHistory.
 func ComputeTurnDiff(ctx context.Context, repoDir string, turnPos int) (DiffSummary, error) {
-	root := ResolveRepoRoot(ctx, repoDir)
-	hist, err := LoadTurnHistory(root)
+	rc := resolveRepoContext(ctx, repoDir)
+	hist, err := loadTurnHistoryFrom(rc.stateDir)
 	if err != nil {
 		return DiffSummary{}, err
 	}
+	return computeTurnDiff(ctx, rc.root, hist, turnPos)
+}
+
+func computeTurnDiff(ctx context.Context, root string, hist TurnHistory, turnPos int) (DiffSummary, error) {
 	if len(hist.Turns) == 0 {
-		return ComputeDiff(ctx, root, ScopeUncommitted)
+		return diffWorktreeAgainstBase(ctx, root, ScopeUncommitted, resolveHeadOrEmpty(ctx, root), "")
 	}
-	if turnPos < 0 {
-		turnPos = 0
-	}
-	if turnPos >= len(hist.Turns) {
-		turnPos = len(hist.Turns) - 1
-	}
+	turnPos = max(0, min(turnPos, len(hist.Turns)-1))
 
 	turn := hist.Turns[turnPos]
 	agentTag := ""

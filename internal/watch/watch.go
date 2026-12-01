@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,8 +79,6 @@ type Watcher struct {
 	watchedDirs  map[string]bool
 	focusDir     string
 	lastFocusRel string
-	dirCount     int
-	fileCount    int
 }
 
 // New initializes and starts an adaptive Watcher. Call Close to release OS resources.
@@ -122,8 +122,7 @@ func New(ctx context.Context, cfg Config) (*Watcher, error) {
 		return nil, err
 	}
 
-	w.wg.Add(1)
-	go w.loop()
+	w.wg.Go(w.loop)
 	return w, nil
 }
 
@@ -236,18 +235,40 @@ func resolveCommonGitDir(gitDir string) string {
 	return common
 }
 
+func isNonSymlinkDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+}
+
+func (w *Watcher) watchCoreSubtree(dir string) bool {
+	if !isNonSymlinkDir(dir) {
+		return false
+	}
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || !d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		clean := filepath.Clean(path)
+		if !w.coreDirs[clean] {
+			if err := w.fsw.Add(clean); err == nil {
+				w.coreDirs[clean] = true
+			}
+		}
+		return nil
+	})
+	return true
+}
+
 func (w *Watcher) addGitDirWatches(baseDir string) {
 	if baseDir == "" {
 		return
 	}
-	candidates := []string{
+	for _, dir := range []string{
 		baseDir,
 		filepath.Join(baseDir, "refs"),
 		filepath.Join(baseDir, "rexlens"),
-	}
-	for _, dir := range candidates {
-		info, err := os.Lstat(dir)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	} {
+		if !isNonSymlinkDir(dir) {
 			continue
 		}
 		clean := filepath.Clean(dir)
@@ -255,31 +276,17 @@ func (w *Watcher) addGitDirWatches(baseDir string) {
 			w.coreDirs[clean] = true
 		}
 	}
-
-	headsDir := filepath.Join(baseDir, "refs", "heads")
-	if info, err := os.Lstat(headsDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		_ = filepath.WalkDir(headsDir, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil || !d.IsDir() || d.Type()&os.ModeSymlink != 0 {
-				return nil
-			}
-			clean := filepath.Clean(path)
-			if err := w.fsw.Add(clean); err == nil {
-				w.coreDirs[clean] = true
-			}
-			return nil
-		})
-	}
+	w.watchCoreSubtree(filepath.Join(baseDir, "refs", "heads"))
 }
 
 func (w *Watcher) addCoreGitWatches() {
 	w.addGitDirWatches(w.gitDir)
-	if w.commonGitDir != "" && w.commonGitDir != w.gitDir {
-		w.addGitDirWatches(w.commonGitDir)
-	}
+	w.addGitDirWatches(w.commonGitDir)
 }
 
 func (w *Watcher) walkAndWatchRepo() {
 	candidates := make([]string, 0, min(64, w.cfg.MaxDirs))
+	dirCount, fileCount := 0, 0
 	walkErr := filepath.WalkDir(w.repoDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -289,16 +296,16 @@ func (w *Watcher) walkAndWatchRepo() {
 			if clean != w.repoDir && (isIgnoredDirName(d.Name()) || (filepath.Dir(clean) == w.repoDir && isTopLevelIgnoredDirName(d.Name()))) {
 				return filepath.SkipDir
 			}
-			w.dirCount++
-			if w.dirCount > w.cfg.MaxDirs {
+			dirCount++
+			if dirCount > w.cfg.MaxDirs {
 				return errBudgetExceeded
 			}
 			candidates = append(candidates, clean)
 			return nil
 		}
 
-		w.fileCount++
-		if w.fileCount > w.cfg.MaxFiles {
+		fileCount++
+		if fileCount > w.cfg.MaxFiles {
 			return errBudgetExceeded
 		}
 		return nil
@@ -306,7 +313,6 @@ func (w *Watcher) walkAndWatchRepo() {
 
 	if errors.Is(walkErr, errBudgetExceeded) {
 		w.degraded.Store(true)
-		w.dirCount = 0
 		return
 	}
 
@@ -323,16 +329,16 @@ func (w *Watcher) walkAndWatchRepo() {
 }
 
 func (w *Watcher) loop() {
-	defer w.wg.Done()
 	defer close(w.events)
 	defer func() { _ = w.fsw.Close() }()
 
 	debounceTimer := time.NewTimer(time.Hour)
-	stopAndDrainTimer(debounceTimer)
+	debounceTimer.Stop()
+	defer debounceTimer.Stop()
+
 	maxWaitTimer := time.NewTimer(time.Hour)
-	stopAndDrainTimer(maxWaitTimer)
-	defer stopAndDrainTimer(debounceTimer)
-	defer stopAndDrainTimer(maxWaitTimer)
+	maxWaitTimer.Stop()
+	defer maxWaitTimer.Stop()
 
 	timerActive := false
 	dirty := false
@@ -341,8 +347,8 @@ func (w *Watcher) loop() {
 	var toSend *Event
 
 	flushDirty := func() {
-		stopAndDrainTimer(debounceTimer)
-		stopAndDrainTimer(maxWaitTimer)
+		debounceTimer.Stop()
+		maxWaitTimer.Stop()
 		timerActive = false
 		if !dirty {
 			return
@@ -392,13 +398,10 @@ func (w *Watcher) loop() {
 			if cleanPath != "" && len(dirtyPaths) < maxEventPaths {
 				dirtyPaths[cleanPath] = struct{}{}
 			}
+			debounceTimer.Reset(w.cfg.Debounce)
 			if !timerActive {
-				debounceTimer.Reset(w.cfg.Debounce)
 				maxWaitTimer.Reset(w.cfg.MaxWait)
 				timerActive = true
-			} else {
-				stopAndDrainTimer(debounceTimer)
-				debounceTimer.Reset(w.cfg.Debounce)
 			}
 
 		case watchErr, ok := <-w.fsw.Errors:
@@ -448,7 +451,7 @@ func (w *Watcher) updateFocusDir(relPath string) {
 	if targetDir == "" {
 		return
 	}
-	if info, err := os.Lstat(targetDir); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() && isSafeNonSymlinkDirWithin(targetDir, w.repoDir) {
+	if isSafeNonSymlinkDirWithin(targetDir, w.repoDir) {
 		if w.coreDirs[targetDir] {
 			w.focusDir = targetDir
 			return
@@ -468,17 +471,15 @@ func isSafeNonSymlinkDirWithin(targetDir, repoDir string) bool {
 		return false
 	}
 	if rel == "." {
-		info, statErr := os.Lstat(repoDir)
-		return statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+		return isNonSymlinkDir(repoDir)
 	}
 	cur := repoDir
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+	for seg := range strings.SplitSeq(rel, string(filepath.Separator)) {
 		if seg == "" || seg == "." {
 			continue
 		}
 		cur = filepath.Join(cur, seg)
-		info, statErr := os.Lstat(cur)
-		if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if !isNonSymlinkDir(cur) {
 			return false
 		}
 	}
@@ -519,35 +520,21 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) (EventKind, string, bool) {
 	}
 
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
-		w.pruneWatchedSubtree(clean)
+		w.pruneSubtree(w.watchedDirs, clean)
 	}
 
-	if ev.Has(fsnotify.Create) && !w.degraded.Load() && !w.watchedDirs[clean] {
-		if info, statErr := os.Lstat(clean); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			w.maybeWatchNewDir(clean)
-		}
+	if ev.Has(fsnotify.Create) && !w.degraded.Load() && !w.watchedDirs[clean] && isNonSymlinkDir(clean) {
+		w.maybeWatchNewDir(clean)
 	}
 
 	return EventWorktree, relSlash, true
 }
 
-func (w *Watcher) pruneWatchedSubtree(clean string) {
-	prefix := clean + string(filepath.Separator)
-	for dir := range w.watchedDirs {
-		if dir == clean || strings.HasPrefix(dir, prefix) {
+func (w *Watcher) pruneSubtree(set map[string]bool, clean string) {
+	for dir := range set {
+		if isWithinDir(dir, clean) {
 			_ = w.fsw.Remove(dir)
-			delete(w.watchedDirs, dir)
-		}
-	}
-	w.dirCount = len(w.watchedDirs)
-}
-
-func (w *Watcher) pruneCoreSubtree(clean string) {
-	prefix := clean + string(filepath.Separator)
-	for dir := range w.coreDirs {
-		if dir == clean || strings.HasPrefix(dir, prefix) {
-			_ = w.fsw.Remove(dir)
-			delete(w.coreDirs, dir)
+			delete(set, dir)
 		}
 	}
 }
@@ -560,31 +547,17 @@ func (w *Watcher) handleGitMetaEvent(ev fsnotify.Event, gitBase, clean string) (
 	relSlash := filepath.ToSlash(rel)
 
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
-		w.pruneCoreSubtree(clean)
+		w.pruneSubtree(w.coreDirs, clean)
 	}
 
 	// Dynamically add core metadata subdirs created after startup (e.g. .git/rexlens, refs/heads/a/b).
 	emittedNewState := false
 	if ev.Has(fsnotify.Create) && (relSlash == "rexlens" || relSlash == "refs" || relSlash == "refs/heads" || strings.HasPrefix(relSlash, "refs/heads/")) {
-		if info, statErr := os.Lstat(clean); statErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			_ = filepath.WalkDir(clean, func(path string, d fs.DirEntry, walkErr error) error {
-				if walkErr != nil || !d.IsDir() || d.Type()&os.ModeSymlink != 0 {
-					return nil
-				}
-				sub := filepath.Clean(path)
-				if !w.coreDirs[sub] {
-					if addErr := w.fsw.Add(sub); addErr == nil {
-						w.coreDirs[sub] = true
-					}
-				}
-				return nil
-			})
-			if relSlash == "rexlens" {
-				for _, f := range []string{"turns.json", "comments.json"} {
-					if _, statFileErr := os.Stat(filepath.Join(clean, f)); statFileErr == nil {
-						emittedNewState = true
-						break
-					}
+		if w.watchCoreSubtree(clean) && relSlash == "rexlens" {
+			for _, f := range []string{"turns.json", "comments.json"} {
+				if _, statFileErr := os.Stat(filepath.Join(clean, f)); statFileErr == nil {
+					emittedNewState = true
+					break
 				}
 			}
 		}
@@ -616,14 +589,13 @@ func (w *Watcher) degradeOnFDExhaustion() {
 		}
 	}
 	w.watchedDirs = map[string]bool{}
-	w.dirCount = 0
 	if w.lastFocusRel != "" {
 		w.updateFocusDir(w.lastFocusRel)
 	}
 }
 
 func (w *Watcher) maybeWatchNewDir(dir string) {
-	if w.dirCount >= w.cfg.MaxDirs {
+	if len(w.watchedDirs) >= w.cfg.MaxDirs {
 		w.degradeOnFDExhaustion()
 		return
 	}
@@ -638,7 +610,7 @@ func (w *Watcher) maybeWatchNewDir(dir string) {
 		if w.watchedDirs[clean] {
 			return nil
 		}
-		if w.dirCount >= w.cfg.MaxDirs {
+		if len(w.watchedDirs) >= w.cfg.MaxDirs {
 			w.degradeOnFDExhaustion()
 			return errBudgetExceeded
 		}
@@ -649,18 +621,13 @@ func (w *Watcher) maybeWatchNewDir(dir string) {
 			}
 			return nil
 		}
-		w.dirCount++
 		w.watchedDirs[clean] = true
 		return nil
 	})
 }
 
 func buildEvent(kind EventKind, pathSet map[string]struct{}) Event {
-	paths := make([]string, 0, len(pathSet))
-	for p := range pathSet {
-		paths = append(paths, p)
-	}
-	return Event{Kind: kind, Paths: paths}
+	return Event{Kind: kind, Paths: slices.Collect(maps.Keys(pathSet))}
 }
 
 func mergeEvents(a, b Event) Event {
@@ -686,15 +653,6 @@ func mergeEvents(a, b Event) Event {
 		}
 	}
 	return Event{Kind: kind, Paths: merged}
-}
-
-func stopAndDrainTimer(t *time.Timer) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
-	}
 }
 
 func isWithinDir(path, dir string) bool {
@@ -730,11 +688,11 @@ func isIgnoredRelPath(relSlash string) bool {
 	if base == ".DS_Store" || strings.HasSuffix(base, ".swp") || strings.HasSuffix(base, ".swo") || base == "4913" {
 		return true
 	}
-	segs := strings.Split(relSlash, "/")
-	if len(segs) > 0 && isTopLevelIgnoredDirName(segs[0]) {
+	first, _, _ := strings.Cut(relSlash, "/")
+	if isTopLevelIgnoredDirName(first) {
 		return true
 	}
-	for _, seg := range segs {
+	for seg := range strings.SplitSeq(relSlash, "/") {
 		if isIgnoredDirName(seg) {
 			return true
 		}

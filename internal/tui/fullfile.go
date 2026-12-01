@@ -20,17 +20,8 @@ func stitchFullFileDiff(file snapshot.FileChange, fullLines []string) []stitched
 	curOld := 1
 	curNew := 1
 
-	for hunkIdx, h := range file.Hunks {
-		targetNew := h.NewStart
-		if h.NewCount == 0 && h.NewStart > 0 {
-			targetNew = h.NewStart + 1
-		}
-		if targetNew < 1 {
-			targetNew = 1
-		}
-
-		// Emit unchanged lines before this hunk.
-		for curNew < targetNew && curNew <= len(fullLines) {
+	emitUnchangedUntil := func(limit int) {
+		for curNew < limit && curNew <= len(fullLines) {
 			out = append(out, stitchedLine{
 				line: snapshot.DiffLine{
 					Kind:    snapshot.LineContext,
@@ -43,6 +34,19 @@ func stitchFullFileDiff(file snapshot.FileChange, fullLines []string) []stitched
 			curOld++
 			curNew++
 		}
+	}
+
+	for hunkIdx, h := range file.Hunks {
+		targetNew := h.NewStart
+		if h.NewCount == 0 && h.NewStart > 0 {
+			targetNew = h.NewStart + 1
+		}
+		if targetNew < 1 {
+			targetNew = 1
+		}
+
+		// Emit unchanged lines before this hunk.
+		emitUnchangedUntil(targetNew)
 
 		inChangeBlock := false
 		for _, l := range h.Lines {
@@ -86,19 +90,7 @@ func stitchFullFileDiff(file snapshot.FileChange, fullLines []string) []stitched
 	}
 
 	// Emit remaining unchanged lines to EOF.
-	for curNew <= len(fullLines) {
-		out = append(out, stitchedLine{
-			line: snapshot.DiffLine{
-				Kind:    snapshot.LineContext,
-				OldLine: curOld,
-				NewLine: curNew,
-				Text:    fullLines[curNew-1],
-			},
-			hunkIdx: -1,
-		})
-		curOld++
-		curNew++
-	}
+	emitUnchangedUntil(len(fullLines) + 1)
 
 	return out
 }

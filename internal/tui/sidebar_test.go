@@ -341,3 +341,33 @@ func TestSidebarWidthRatioAndToggleShortcuts(t *testing.T) {
 		t.Fatalf("expected Ctrl+B to restore sidebar, got visible=%v sw=%d", m.sidebarVisible(), m.sidebarWidth())
 	}
 }
+
+func TestTruncatePathPrefixLeftRespectsWidthBudget(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		prefix string
+		maxW   int
+		want   string
+	}{
+		{"a/b/c/d/", 0, ""},
+		{"a/b/c/d/", 1, "…"},
+		{"a/b/c/d/", 2, "…/"},
+		{"a/b/c/d/", 3, "…/"},
+		{"a/b/c/d/", 5, "…/d/"},
+		{"a/b/c/d/", 6, "…/c/d/"},
+		{"a/b/c/d/", 8, "a/b/c/d/"},
+		{"internal/tui/", 8, "…/l/tui/"},
+		{"中文目录/子目录/", 10, "…/子目录/"},
+	}
+
+	for _, tc := range cases {
+		got := truncatePathPrefixLeft(tc.prefix, tc.maxW)
+		if got != tc.want {
+			t.Fatalf("truncatePathPrefixLeft(%q, %d) = %q, want %q", tc.prefix, tc.maxW, got, tc.want)
+		}
+		if w := ansi.StringWidth(got); w > tc.maxW {
+			t.Fatalf("truncatePathPrefixLeft(%q, %d) = %q has width %d > %d", tc.prefix, tc.maxW, got, w, tc.maxW)
+		}
+	}
+}

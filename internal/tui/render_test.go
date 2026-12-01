@@ -97,10 +97,10 @@ func TestSplitDeletionActionsLeftSearchWrapDedupAndAlignedDivider(t *testing.T) 
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Text: "c"})
 	m = next.(Model)
-	if !m.commentMode || m.commentTarget == nil || m.commentTarget.OldLine != 2 {
-		t.Fatalf("expected 'c' on pure-deletion split row to open comment targeting OldLine 2, got mode=%v target=%+v", m.commentMode, m.commentTarget)
+	if m.mode != modeComment || m.commentTarget == nil || m.commentTarget.OldLine != 2 {
+		t.Fatalf("expected 'c' on pure-deletion split row to open comment targeting OldLine 2, got mode=%v target=%+v", m.mode, m.commentTarget)
 	}
-	m.commentMode = false
+	m.mode = modeNone
 
 	m.searchQuery = "oldOnlyDeletedNeedle"
 	m.computeSearchMatches()

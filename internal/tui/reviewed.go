@@ -96,17 +96,7 @@ func saveReviewedEntryCmd(repoDir string, scope snapshot.Scope, relPath, digest 
 				}
 			}
 
-			raw, err := json.MarshalIndent(payload, "", "  ")
-			if err != nil {
-				return err
-			}
-			raw = append(raw, '\n')
-			_, err = fsatomic.WriteFile(fsatomic.WriteRequest{
-				Path:    path,
-				Content: raw,
-				Actor:   "tui",
-			})
-			return err
+			return fsatomic.WriteJSON(path, payload)
 		})
 		return nil
 	}

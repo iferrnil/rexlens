@@ -139,43 +139,26 @@ func streamSearchCmd(ctx context.Context, dir string, maxHits, perFileMax int, b
 }
 
 func parseSearchHitLine(line string) (SearchHit, bool) {
-	if nul := strings.IndexByte(line, 0); nul > 0 {
-		path := strings.TrimPrefix(line[:nul], "./")
-		rest := line[nul+1:]
-		i := 0
-		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
-			i++
-		}
-		if i == 0 || i >= len(rest) || (rest[i] != ':' && rest[i] != 0) {
-			return SearchHit{}, false
-		}
-		lineNo, convErr := strconv.Atoi(rest[:i])
-		if convErr != nil {
-			return SearchHit{}, false
-		}
-		return SearchHit{
-			Path: path,
-			Line: lineNo,
-			Text: strings.TrimSpace(rest[i+1:]),
-		}, true
-	}
-
-	firstColon := strings.IndexByte(line, ':')
-	if firstColon <= 0 {
+	nul := strings.IndexByte(line, 0)
+	if nul <= 0 {
 		return SearchHit{}, false
 	}
-	rest := line[firstColon+1:]
-	secondColon := strings.IndexByte(rest, ':')
-	if secondColon <= 0 {
+	path := strings.TrimPrefix(line[:nul], "./")
+	rest := line[nul+1:]
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(rest) || (rest[i] != ':' && rest[i] != 0) {
 		return SearchHit{}, false
 	}
-	lineNo, convErr := strconv.Atoi(rest[:secondColon])
+	lineNo, convErr := strconv.Atoi(rest[:i])
 	if convErr != nil {
 		return SearchHit{}, false
 	}
 	return SearchHit{
-		Path: strings.TrimPrefix(line[:firstColon], "./"),
+		Path: path,
 		Line: lineNo,
-		Text: strings.TrimSpace(rest[secondColon+1:]),
+		Text: strings.TrimSpace(rest[i+1:]),
 	}, true
 }

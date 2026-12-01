@@ -131,9 +131,6 @@ func (p *diffParser) flushFile() {
 		p.cur.Hunks = append(p.cur.Hunks, *p.curHunk)
 		p.curHunk = nil
 	}
-	if p.cur.Status == "" {
-		p.cur.Status = "M"
-	}
 	if n := len(p.files); n > 0 && p.files[n-1].Path == p.cur.Path && p.files[n-1].Status == "D" && p.cur.Status == "A" {
 		prev := &p.files[n-1]
 		if prev.OldKind == "" {
@@ -199,50 +196,47 @@ func (p *diffParser) processLine(line string) {
 }
 
 func (p *diffParser) parseHeaderLine(line string) {
-	switch {
-	case strings.HasPrefix(line, "new file mode "):
+	if rest, ok := strings.CutPrefix(line, "new file mode "); ok {
 		p.cur.Status = "A"
-		if k := kindFromGitMode(strings.TrimPrefix(line, "new file mode ")); k != "" {
+		if k := kindFromGitMode(rest); k != "" {
 			p.cur.Kind = k
 		}
-	case strings.HasPrefix(line, "deleted file mode "):
+	} else if rest, ok := strings.CutPrefix(line, "deleted file mode "); ok {
 		p.cur.Status = "D"
-		if k := kindFromGitMode(strings.TrimPrefix(line, "deleted file mode ")); k != "" {
+		if k := kindFromGitMode(rest); k != "" {
 			p.cur.OldKind = k
 			p.cur.Kind = k
 		}
-	case strings.HasPrefix(line, "old mode "):
-		if k := kindFromGitMode(strings.TrimPrefix(line, "old mode ")); k != "" {
+	} else if rest, ok := strings.CutPrefix(line, "old mode "); ok {
+		if k := kindFromGitMode(rest); k != "" {
 			p.cur.OldKind = k
 		}
-	case strings.HasPrefix(line, "new mode "):
-		if k := kindFromGitMode(strings.TrimPrefix(line, "new mode ")); k != "" {
+	} else if rest, ok := strings.CutPrefix(line, "new mode "); ok {
+		if k := kindFromGitMode(rest); k != "" {
 			p.cur.Kind = k
 		}
-	case strings.HasPrefix(line, "rename from "):
-		p.cur.OldPath = unquoteGitPath(strings.TrimPrefix(line, "rename from "))
+	} else if rest, ok := strings.CutPrefix(line, "rename from "); ok {
+		p.cur.OldPath = unquoteGitPath(rest)
 		p.cur.Status = "R"
-	case strings.HasPrefix(line, "rename to "):
-		p.cur.Path = unquoteGitPath(strings.TrimPrefix(line, "rename to "))
+	} else if rest, ok := strings.CutPrefix(line, "rename to "); ok {
+		p.cur.Path = unquoteGitPath(rest)
 		p.cur.Status = "R"
-	case strings.HasPrefix(line, "--- "):
-		rawOld := strings.TrimPrefix(line, "--- ")
+	} else if rawOld, ok := strings.CutPrefix(line, "--- "); ok {
 		if rawOld != "/dev/null" {
 			oldPath := strings.TrimPrefix(unquoteGitPath(rawOld), "a/")
 			if oldPath != "" && p.cur.Status == "R" && p.cur.OldPath == "" {
 				p.cur.OldPath = oldPath
 			}
 		}
-	case strings.HasPrefix(line, "+++ "):
-		rawNew := strings.TrimPrefix(line, "+++ ")
+	} else if rawNew, ok := strings.CutPrefix(line, "+++ "); ok {
 		if rawNew != "/dev/null" {
 			if newPath := strings.TrimPrefix(unquoteGitPath(rawNew), "b/"); newPath != "" {
 				p.cur.Path = newPath
 			}
 		}
-	case strings.HasPrefix(line, "Binary files "), strings.HasPrefix(line, "GIT binary patch"):
+	} else if strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch") {
 		p.cur.Binary = true
-	case strings.HasPrefix(line, "@@ "):
+	} else if strings.HasPrefix(line, "@@ ") {
 		if h, ok := parseHunkHeader(line); ok {
 			p.curHunk = &h
 			p.oldLine = h.OldStart
@@ -367,12 +361,12 @@ func parseDiffGitHeader(line string) (string, string) {
 		}
 	}
 
-	parts := strings.SplitN(trimmed, " b/", 2)
-	if len(parts) != 2 {
+	oldRaw, newRaw, ok := strings.Cut(trimmed, " b/")
+	if !ok {
 		return "", unquoteGitPath(trimmed)
 	}
-	oldPath := strings.TrimPrefix(unquoteGitPath(strings.TrimSpace(parts[0])), "a/")
-	newPath := unquoteGitPath(strings.TrimSpace(parts[1]))
+	oldPath := strings.TrimPrefix(unquoteGitPath(strings.TrimSpace(oldRaw)), "a/")
+	newPath := unquoteGitPath(strings.TrimSpace(newRaw))
 	return oldPath, newPath
 }
 
@@ -409,11 +403,10 @@ func unquoteGitPath(p string) string {
 
 func parseHunkHeader(line string) (Hunk, bool) {
 	// Format: @@ -oldStart[,oldCount] +newStart[,newCount] @@[ optional context]
-	endIdx := strings.Index(line[3:], " @@")
-	if endIdx < 0 {
+	meta, _, ok := strings.Cut(line[3:], " @@")
+	if !ok {
 		return Hunk{}, false
 	}
-	meta := line[3 : 3+endIdx]
 	fields := strings.Fields(meta)
 	if len(fields) < 2 {
 		return Hunk{}, false
@@ -436,14 +429,14 @@ func parseHunkHeader(line string) (Hunk, bool) {
 }
 
 func parseRange(spec string) (int, int, bool) {
-	parts := strings.SplitN(spec, ",", 2)
-	start, err := strconv.Atoi(parts[0])
+	startStr, countStr, hasCount := strings.Cut(spec, ",")
+	start, err := strconv.Atoi(startStr)
 	if err != nil {
 		return 0, 0, false
 	}
 	count := 1
-	if len(parts) == 2 {
-		c, err := strconv.Atoi(parts[1])
+	if hasCount {
+		c, err := strconv.Atoi(countStr)
 		if err != nil {
 			return 0, 0, false
 		}
@@ -502,10 +495,6 @@ func computeWordDiff(oldText, newText string) ([]WordSpan, []WordSpan) {
 	var oldBuf, newBuf [64]wordRange
 	oldTokens := tokenizeWordRanges(oldText, oldBuf[:0])
 	newTokens := tokenizeWordRanges(newText, newBuf[:0])
-
-	if len(oldTokens) == 0 && len(newTokens) == 0 {
-		return nil, nil
-	}
 
 	prefixLen := 0
 	minLen := min(len(oldTokens), len(newTokens))
@@ -654,29 +643,23 @@ func (a *spanAccumulator) finish() []WordSpan {
 	return a.spans
 }
 
+func decodeRuneFast(s string) (rune, int) {
+	if b := s[0]; b < utf8.RuneSelf {
+		return rune(b), 1
+	}
+	return utf8.DecodeRuneInString(s)
+}
+
 func tokenizeWordRanges(s string, dst []wordRange) []wordRange {
 	if s == "" {
 		return dst[:0]
 	}
-	var r0 rune
-	var size int
-	if b := s[0]; b < utf8.RuneSelf {
-		r0, size = rune(b), 1
-	} else {
-		r0, size = utf8.DecodeRuneInString(s)
-	}
+	r0, pos := decodeRuneFast(s)
 	start := 0
 	kind := runeKind(r0)
-	pos := size
 
 	for pos < len(s) {
-		var r rune
-		var sz int
-		if b := s[pos]; b < utf8.RuneSelf {
-			r, sz = rune(b), 1
-		} else {
-			r, sz = utf8.DecodeRuneInString(s[pos:])
-		}
+		r, sz := decodeRuneFast(s[pos:])
 		k := runeKind(r)
 		// Keep punctuation as individual tokens so syntax symbols diff cleanly.
 		if k != kind || k == 2 {

@@ -32,6 +32,23 @@ local M = {}
 local shell = "com.superlogical.terminal.shell"
 local label_prefix = "rexlens · "
 
+local color_flags = {
+  add_line = "--add-line-bg",
+  add_word = "--add-word-bg",
+  add_gutter = "--add-gutter-bg",
+  add_sign = "--add-sign-fg",
+  del_line = "--del-line-bg",
+  del_word = "--del-word-bg",
+  del_gutter = "--del-gutter-bg",
+  del_sign = "--del-sign-fg",
+  visual_bg = "--visual-bg",
+}
+
+local json_escapes = {
+  ["\\"] = "\\\\", ['"'] = '\\"', ["\b"] = "\\b", ["\f"] = "\\f",
+  ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
+}
+
 local defaults = {
   bin = "rexlens",
   default_mode = "float", -- "float" | "split"
@@ -92,18 +109,13 @@ local function short_repo_id(path)
 end
 
 local function exec_run(argv)
-  if type(rex.exec) == "table" and type(rex.exec.run) == "function" then
-    local ok, res = pcall(rex.exec.run, argv)
-    if ok then
-      return res
-    end
+  local fn = (type(rex.exec) == "table" and rex.exec.run) or rex.exec
+  if type(fn) ~= "function" then
     return nil
-  elseif type(rex.exec) == "function" then
-    local ok, res = pcall(rex.exec, argv)
-    if ok then
-      return res
-    end
-    return nil
+  end
+  local ok, res = pcall(fn, argv)
+  if ok then
+    return res
   end
   return nil
 end
@@ -172,17 +184,21 @@ end
 
 local function json_escape(s)
   local escaped = tostring(s):gsub('[\\"\0-\31]', function(ch)
-    local b = string.byte(ch)
-    if ch == "\\" then return "\\\\" end
-    if ch == '"' then return '\\"' end
-    if ch == "\b" then return "\\b" end
-    if ch == "\f" then return "\\f" end
-    if ch == "\n" then return "\\n" end
-    if ch == "\r" then return "\\r" end
-    if ch == "\t" then return "\\t" end
-    return string.format("\\u%04x", b)
+    return json_escapes[ch] or string.format("\\u%04x", string.byte(ch))
   end)
   return '"' .. escaped .. '"'
+end
+
+local function call_terminal(ctx, method)
+  local ok, res = pcall(rex.call, "com.superlogical.terminal." .. method, {
+    session_id = ctx.session_id,
+    block_id = ctx.block_id,
+    args = {},
+  })
+  if ok and type(res) == "table" then
+    return res
+  end
+  return nil
 end
 
 -- Resolve the Git repository root and git dir for cwd in a single git call.
@@ -209,12 +225,8 @@ local function resolve_focused_cwd(ctx)
   end
 
   local cwd = nil
-  local ok_proc, pres = pcall(rex.call, "com.superlogical.terminal.process", {
-    session_id = ctx.session_id,
-    block_id = ctx.block_id,
-    args = {},
-  })
-  if ok_proc and type(pres) == "table" then
+  local pres = call_terminal(ctx, "process")
+  if pres then
     if type(pres.foreground) == "table" and type(pres.foreground.cwd) == "string" and pres.foreground.cwd ~= "" then
       cwd = pres.foreground.cwd
     elseif type(pres.child) == "table" and type(pres.child.cwd) == "string" and pres.child.cwd ~= "" then
@@ -223,12 +235,8 @@ local function resolve_focused_cwd(ctx)
   end
 
   if not cwd then
-    local ok_pwd, pwd_res = pcall(rex.call, "com.superlogical.terminal.pwd", {
-      session_id = ctx.session_id,
-      block_id = ctx.block_id,
-      args = {},
-    })
-    if ok_pwd and type(pwd_res) == "table" and type(pwd_res.pwd) == "string" then
+    local pwd_res = call_terminal(ctx, "pwd")
+    if pwd_res and type(pwd_res.pwd) == "string" then
       cwd = parse_file_url(pwd_res.pwd)
     end
   end
@@ -293,12 +301,8 @@ local function estimate_window_size(ctx, active_win)
     return nil, nil
   end
 
-  local ok_sz, sz = pcall(rex.call, "com.superlogical.terminal.size", {
-    session_id = ctx.session_id,
-    block_id = ctx.block_id,
-    args = {},
-  })
-  if not ok_sz or type(sz) ~= "table" or type(sz.columns) ~= "number" or type(sz.rows) ~= "number" then
+  local sz = call_terminal(ctx, "size")
+  if not sz or type(sz.columns) ~= "number" or type(sz.rows) ~= "number" then
     return nil, nil
   end
 
@@ -350,46 +354,39 @@ local function adaptive_float_bounds(ctx, config, active_win)
   return centered_bounds(fw, fh)
 end
 
-local function is_rexlens_block_in_win(active_win, block_id)
-  if not active_win or type(active_win.layers) ~= "table" or type(block_id) ~= "string" or block_id == "" then
-    return false
-  end
-  for _, layer in ipairs(active_win.layers) do
-    if type(layer.blocks) == "table" then
-      for _, blk in ipairs(layer.blocks) do
-        if blk.block_id == block_id and is_rexlens_label(blk.label) then
-          return true
-        end
-      end
-    end
-  end
-  return false
-end
-
--- Locate an existing rexlens block in the active window (either floating or tiled).
+-- Locate an existing rexlens block in the active window (either floating or tiled),
+-- and report whether ctx.block_id itself is a rexlens block.
 local function find_rexlens_block_anywhere(ctx, target_label, active_win)
   active_win = active_win or get_active_window(ctx)
   if not active_win or type(active_win.layers) ~= "table" then
-    return nil, false, nil
+    return nil, false, nil, false
   end
 
+  local ctx_blk = type(ctx.block_id) == "string" and ctx.block_id ~= "" and ctx.block_id or nil
+  local focused_blk = type(active_win.focused_block_id) == "string" and active_win.focused_block_id ~= "" and active_win.focused_block_id or nil
+  local focused_id, focused_float, focused_layer = nil, false, nil
   local matched_id, matched_float, matched_layer = nil, false, nil
   for _, layer in ipairs(active_win.layers) do
     if type(layer.blocks) == "table" then
       local layer_float = layer.kind ~= "tiled"
       for _, blk in ipairs(layer.blocks) do
         if is_rexlens_label(blk.label) then
-          if blk.block_id == ctx.block_id or blk.block_id == active_win.focused_block_id then
-            return blk.block_id, layer_float, layer
+          if ctx_blk and blk.block_id == ctx_blk then
+            return blk.block_id, layer_float, layer, true
           end
-          if not matched_id and matches_repo_label(blk.label, target_label) then
+          if focused_blk and not focused_id and blk.block_id == focused_blk then
+            focused_id, focused_float, focused_layer = blk.block_id, layer_float, layer
+          elseif not matched_id and matches_repo_label(blk.label, target_label) then
             matched_id, matched_float, matched_layer = blk.block_id, layer_float, layer
           end
         end
       end
     end
   end
-  return matched_id, matched_float, matched_layer
+  if focused_id then
+    return focused_id, focused_float, focused_layer, false
+  end
+  return matched_id, matched_float, matched_layer, false
 end
 
 -- Pick a non-rexlens tiled block in active_win to dock next to when moving float -> split.
@@ -399,183 +396,190 @@ local function find_dock_anchor_block(active_win, exclude_block_id)
   end
 
   local win_focused = active_win.focused_block_id
-  if type(win_focused) == "string" and win_focused ~= "" and
-     win_focused ~= exclude_block_id and not is_rexlens_block_in_win(active_win, win_focused) then
-    for _, layer in ipairs(active_win.layers) do
-      if layer.kind == "tiled" and type(layer.blocks) == "table" then
-        for _, blk in ipairs(layer.blocks) do
-          if blk.block_id == win_focused then
-            return win_focused
+  local layer_focused, first_tiled = nil, nil
+  for _, layer in ipairs(active_win.layers) do
+    if layer.kind == "tiled" and type(layer.blocks) == "table" then
+      for _, blk in ipairs(layer.blocks) do
+        local id = blk.block_id
+        if type(id) == "string" and id ~= "" and id ~= exclude_block_id and not is_rexlens_label(blk.label) then
+          if id == win_focused then
+            return id
+          end
+          if not layer_focused and id == layer.focused_block_id then
+            layer_focused = id
+          end
+          if not first_tiled then
+            first_tiled = id
           end
         end
       end
     end
+  end
+  return layer_focused or first_tiled
+end
+
+local function make_label(cwd)
+  local id = short_repo_id(cwd)
+  if id and id ~= "" then
+    return label_prefix .. id
+  end
+  return "rexlens"
+end
+
+local function encode_keybindings_json(tbl)
+  if type(tbl) ~= "table" then
+    return nil
+  end
+  local keys = {}
+  for k in pairs(tbl) do
+    if type(k) == "string" and k ~= "" then
+      table.insert(keys, k)
+    end
+  end
+  table.sort(keys)
+  local parts = {}
+  for _, k in ipairs(keys) do
+    local v = tbl[k]
+    if v == false then
+      table.insert(parts, json_escape(k) .. ":false")
+    elseif type(v) == "string" then
+      table.insert(parts, json_escape(k) .. ":" .. json_escape(v))
+    elseif type(v) == "table" then
+      local arr = {}
+      for _, item in ipairs(v) do
+        if type(item) == "string" then
+          table.insert(arr, json_escape(item))
+        end
+      end
+      table.insert(parts, json_escape(k) .. ":[" .. table.concat(arr, ",") .. "]")
+    end
+  end
+  if #parts == 0 then
+    return nil
+  end
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function set_layer_state(session_id, layer_id, state, focus)
+  local opts = {
+    session_id = session_id,
+    layer_id = layer_id,
+    state = state,
+  }
+  if focus ~= nil then
+    opts.focus = focus
+  end
+  return pcall(rex.session.set_layer_state, opts)
+end
+
+local function focus_block(session_id, block_id)
+  return pcall(rex.session.focus_block, {
+    session_id = session_id,
+    block_id = block_id,
+  })
+end
+
+local function restore_float(ctx, t)
+  return t.layer and t.layer.layer_id and set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true)
+end
+
+local function minimize_float(ctx, t)
+  if t.layer and t.layer.layer_id then
+    set_layer_state(ctx.session_id, t.layer.layer_id, "minimized")
+    return true
+  end
+  return false
+end
+
+local function record_source_pane(ctx, t)
+  if not t.source_valid or not t.cwd or t.cwd == "" or not t.git_dir or t.git_dir == "" then
+    return
   end
 
-  for _, layer in ipairs(active_win.layers) do
-    if layer.kind == "tiled" then
-      if type(layer.focused_block_id) == "string" and layer.focused_block_id ~= "" and
-         layer.focused_block_id ~= exclude_block_id and not is_rexlens_block_in_win(active_win, layer.focused_block_id) then
-        return layer.focused_block_id
-      end
-      if type(layer.blocks) == "table" then
-        for _, blk in ipairs(layer.blocks) do
-          if blk.block_id and blk.block_id ~= exclude_block_id and not is_rexlens_label(blk.label) then
-            return blk.block_id
-          end
-        end
-      end
-    end
+  local state_dir = t.git_dir .. "/rexlens"
+  exec_run({ "mkdir", "-p", "--", state_dir })
+
+  local target = state_dir .. "/source-pane.json"
+  local tmp = string.format("%s/.source-pane.%d-%d.tmp", state_dir, os.time(), math.random(100000, 999999))
+  local f = io.open(tmp, "w")
+  if not f then
+    return
   end
-  return nil
+  local payload = string.format('{"session_id":%s,"block_id":%s}\n', json_escape(ctx.session_id), json_escape(ctx.block_id))
+  local ok_w = f:write(payload)
+  local ok_c = f:close()
+  if not ok_w or not ok_c then
+    os.remove(tmp)
+    return
+  end
+  local ok_r = os.rename(tmp, target)
+  if not ok_r then
+    os.remove(tmp)
+  end
+end
+
+local function resolve_target_context(ctx)
+  if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
+    return nil
+  end
+  local cwd, git_dir = resolve_focused_cwd(ctx)
+  local active_win = get_active_window(ctx)
+  local blk_id, is_floating, layer, ctx_is_rexlens = find_rexlens_block_anywhere(ctx, make_label(cwd), active_win)
+  local is_focused = blk_id ~= nil and ((blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id))
+  local source_valid = type(ctx.block_id) == "string" and ctx.block_id ~= "" and not ctx_is_rexlens
+  return {
+    cwd = cwd,
+    git_dir = git_dir,
+    active_win = active_win,
+    blk_id = blk_id,
+    is_floating = is_floating,
+    layer = layer,
+    is_focused = is_focused,
+    source_valid = source_valid,
+  }
 end
 
 function M.setup(user_opts)
   local config = merge_tables(defaults, user_opts)
 
-  local function make_label(cwd)
-    local id = short_repo_id(cwd)
-    if id and id ~= "" then
-      return label_prefix .. id
-    end
-    return "rexlens"
-  end
-
-  local function encode_keybindings_json(tbl)
-    if type(tbl) ~= "table" then
-      return nil
-    end
-    local keys = {}
-    for k in pairs(tbl) do
-      if type(k) == "string" and k ~= "" then
-        table.insert(keys, k)
-      end
-    end
-    table.sort(keys)
-    local parts = {}
-    for _, k in ipairs(keys) do
-      local v = tbl[k]
-      if v == false then
-        table.insert(parts, json_escape(k) .. ":false")
-      elseif type(v) == "string" then
-        table.insert(parts, json_escape(k) .. ":" .. json_escape(v))
-      elseif type(v) == "table" then
-        local arr = {}
-        for _, item in ipairs(v) do
-          if type(item) == "string" then
-            table.insert(arr, json_escape(item))
-          end
-        end
-        table.insert(parts, json_escape(k) .. ":[" .. table.concat(arr, ",") .. "]")
-      end
-    end
-    if #parts == 0 then
-      return nil
-    end
-    return "{" .. table.concat(parts, ",") .. "}"
-  end
-
-  local function rexlens_block(cwd, ctx, active_win)
+  local function rexlens_block(ctx, t)
     local cmd = { config.bin, "ui", "--tree", config.tree_side, "--tree-mode", config.tree_mode }
     local opts = { command = cmd }
-
-    if cwd and cwd ~= "" then
-      opts.cwd = cwd
-      table.insert(cmd, "--repo")
-      table.insert(cmd, cwd)
-    end
-    if type(ctx) == "table" and type(ctx.session_id) == "string" and ctx.session_id ~= "" and
-       type(ctx.block_id) == "string" and ctx.block_id ~= "" and
-       not is_rexlens_block_in_win(active_win, ctx.block_id) then
-      table.insert(cmd, "--source-session")
-      table.insert(cmd, ctx.session_id)
-      table.insert(cmd, "--source-block")
-      table.insert(cmd, ctx.block_id)
+    local function add_flag(flag, val)
+      if type(val) == "string" and val ~= "" then
+        table.insert(cmd, flag)
+        table.insert(cmd, val)
+      end
     end
 
-    if type(config.icons) == "string" and config.icons ~= "" then
-      table.insert(cmd, "--icons")
-      table.insert(cmd, config.icons)
+    if type(t.cwd) == "string" and t.cwd ~= "" then
+      opts.cwd = t.cwd
+      add_flag("--repo", t.cwd)
     end
-    if type(config.diff_theme) == "string" and config.diff_theme ~= "" then
-      table.insert(cmd, "--diff-theme")
-      table.insert(cmd, config.diff_theme)
+    if t.source_valid then
+      add_flag("--source-session", ctx.session_id)
+      add_flag("--source-block", ctx.block_id)
     end
+    add_flag("--icons", config.icons)
+    add_flag("--diff-theme", config.diff_theme)
     if type(config.live_watch) == "boolean" then
       table.insert(cmd, "--live-watch=" .. tostring(config.live_watch))
     end
     if type(config.watch_debounce_ms) == "number" and config.watch_debounce_ms > 0 then
-      table.insert(cmd, "--watch-debounce")
-      table.insert(cmd, tostring(math.floor(config.watch_debounce_ms)))
+      add_flag("--watch-debounce", tostring(math.floor(config.watch_debounce_ms)))
     end
     if type(config.colors) == "table" then
-      local color_flags = {
-        add_line = "--add-line-bg",
-        add_word = "--add-word-bg",
-        add_gutter = "--add-gutter-bg",
-        add_sign = "--add-sign-fg",
-        del_line = "--del-line-bg",
-        del_word = "--del-word-bg",
-        del_gutter = "--del-gutter-bg",
-        del_sign = "--del-sign-fg",
-        visual_bg = "--visual-bg",
-      }
       for key, flag in pairs(color_flags) do
-        local val = config.colors[key]
-        if type(val) == "string" and val ~= "" then
-          table.insert(cmd, flag)
-          table.insert(cmd, val)
-        end
+        add_flag(flag, config.colors[key])
       end
     end
-    local keybindings_json = encode_keybindings_json(config.keybindings)
-    if keybindings_json then
-      table.insert(cmd, "--keybindings")
-      table.insert(cmd, keybindings_json)
-    end
+    add_flag("--keybindings", encode_keybindings_json(config.keybindings))
 
     return rex.layout.block({
       flavor = shell,
-      label = make_label(cwd),
+      label = make_label(t.cwd),
       options = opts,
     })
-  end
-
-  local function record_source_pane(cwd, git_dir, ctx, active_win)
-    if not cwd or cwd == "" or type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" or type(ctx.block_id) ~= "string" or ctx.block_id == "" then
-      return
-    end
-    if is_rexlens_block_in_win(active_win, ctx.block_id) then
-      return
-    end
-    if not git_dir or git_dir == "" then
-      local _, resolved_git = resolve_git_paths(cwd)
-      git_dir = resolved_git
-    end
-    if not git_dir or git_dir == "" then
-      return
-    end
-
-    local state_dir = git_dir .. "/rexlens"
-    exec_run({ "mkdir", "-p", "--", state_dir })
-
-    local target = state_dir .. "/source-pane.json"
-    local tmp = string.format("%s/.source-pane.%d-%d.tmp", state_dir, os.time(), math.random(100000, 999999))
-    local f = io.open(tmp, "w")
-    if not f then
-      return
-    end
-    local payload = string.format('{"session_id":%s,"block_id":%s}\n', json_escape(ctx.session_id), json_escape(ctx.block_id))
-    local ok_w = f:write(payload)
-    local ok_c = f:close()
-    if not ok_w or not ok_c then
-      os.remove(tmp)
-      return
-    end
-    local ok_r = os.rename(tmp, target)
-    if not ok_r then
-      os.remove(tmp)
-    end
   end
 
   local function split_before_ratio()
@@ -583,157 +587,49 @@ function M.setup(user_opts)
     return math.max(0.20, math.min(0.80, 1.0 - sw))
   end
 
-  local function resolve_target_context(ctx)
-    if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
-      return nil
-    end
-    local cwd, git_dir = resolve_focused_cwd(ctx)
-    local target_label = make_label(cwd)
-    local active_win = get_active_window(ctx)
-    local blk_id, is_floating, layer = find_rexlens_block_anywhere(ctx, target_label, active_win)
-    local is_focused = blk_id ~= nil and ((blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id))
-    return {
-      cwd = cwd,
-      git_dir = git_dir,
-      active_win = active_win,
-      blk_id = blk_id,
-      is_floating = is_floating,
-      layer = layer,
-      is_focused = is_focused,
-    }
-  end
-
-  local function set_layer_state(session_id, layer_id, state, focus)
-    local opts = {
-      session_id = session_id,
-      layer_id = layer_id,
-      state = state,
-    }
-    if focus ~= nil then
-      opts.focus = focus
-    end
-    return pcall(rex.session.set_layer_state, opts)
-  end
-
-  local function focus_block(session_id, block_id)
-    return pcall(rex.session.focus_block, {
-      session_id = session_id,
-      block_id = block_id,
-    })
-  end
-
-  local function dock_to_split(ctx, active_win, blk_id)
-    local anchor_id = find_dock_anchor_block(active_win, blk_id)
+  local function dock_to_split(ctx, t)
+    local anchor_id = find_dock_anchor_block(t.active_win, t.blk_id)
     if not anchor_id then
       return false
     end
     local ok_mv = pcall(rex.session.move_block, {
       session_id = ctx.session_id,
-      block_id = blk_id,
+      block_id = t.blk_id,
       anchor_block_id = anchor_id,
       direction = "horizontal",
       side = "after",
       ratio = split_before_ratio(),
     })
     if ok_mv then
-      focus_block(ctx.session_id, blk_id)
+      focus_block(ctx.session_id, t.blk_id)
       return true
     end
     return false
   end
 
-  local function float_block_with_bounds(ctx, active_win, blk_id, focus)
+  local function float_block_with_bounds(ctx, t, focus)
     local ok_f, res_f = pcall(rex.session.float_block, {
       session_id = ctx.session_id,
-      block_id = blk_id,
-      bounds = adaptive_float_bounds(ctx, config, active_win),
+      block_id = t.blk_id,
+      bounds = adaptive_float_bounds(ctx, config, t.active_win),
     })
     if focus then
-      focus_block(ctx.session_id, blk_id)
+      focus_block(ctx.session_id, t.blk_id)
     end
     return ok_f, res_f
   end
 
-  local function open_or_toggle_float(ctx)
-    local t = resolve_target_context(ctx)
-    if not t then
+  local function spawn_rexlens(ctx, t, mode)
+    record_source_pane(ctx, t)
+    if mode == "float" then
+      pcall(rex.session.new_layer, {
+        session_id = ctx.session_id,
+        bounds = adaptive_float_bounds(ctx, config, t.active_win),
+        focus = true,
+        layout = rexlens_block(ctx, t),
+      })
       return
     end
-
-    if t.blk_id then
-      if t.is_floating and t.layer and t.layer.layer_id then
-        if t.is_focused and t.layer.state ~= "minimized" then
-          set_layer_state(ctx.session_id, t.layer.layer_id, "minimized")
-          return
-        end
-
-        record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-        if set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true) then
-          return
-        end
-      else
-        if t.is_focused then
-          float_block_with_bounds(ctx, t.active_win, t.blk_id, true)
-          return
-        end
-        record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-        if focus_block(ctx.session_id, t.blk_id) then
-          return
-        end
-      end
-    end
-
-    record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-    pcall(rex.session.new_layer, {
-      session_id = ctx.session_id,
-      bounds = adaptive_float_bounds(ctx, config, t.active_win),
-      focus = true,
-      layout = rexlens_block(t.cwd, ctx, t.active_win),
-    })
-  end
-
-  local function open_right_split(ctx)
-    local t = resolve_target_context(ctx)
-    if not t then
-      return
-    end
-
-    if t.blk_id then
-      if t.is_floating then
-        if t.layer and t.layer.state == "minimized" then
-          record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-          if dock_to_split(ctx, t.active_win, t.blk_id) then
-            return
-          end
-          if t.layer.layer_id and set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true) then
-            return
-          end
-        else
-          if t.is_focused and t.layer and t.layer.layer_id then
-            set_layer_state(ctx.session_id, t.layer.layer_id, "minimized")
-            return
-          end
-          record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-          if t.layer and t.layer.layer_id and set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true) then
-            return
-          end
-        end
-      else
-        if t.is_focused then
-          local ok_f, res_f = float_block_with_bounds(ctx, t.active_win, t.blk_id, false)
-          if ok_f and type(res_f) == "table" and res_f.layer_id then
-            set_layer_state(ctx.session_id, res_f.layer_id, "minimized")
-            return
-          end
-        end
-        record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-        if focus_block(ctx.session_id, t.blk_id) then
-          return
-        end
-      end
-    end
-
-    record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
     local anchor_id = ctx.block_id
     if type(anchor_id) ~= "string" or anchor_id == "" then
       anchor_id = find_dock_anchor_block(t.active_win, nil)
@@ -748,8 +644,52 @@ function M.setup(user_opts)
       side = "after",
       ratio = split_before_ratio(),
       focus = true,
-      layout = rexlens_block(t.cwd, ctx, t.active_win),
+      layout = rexlens_block(ctx, t),
     })
+  end
+
+  local function open_rexlens(ctx, mode)
+    local t = resolve_target_context(ctx)
+    if not t then
+      return
+    end
+    local want_split = mode ~= "float"
+
+    if t.blk_id then
+      if t.is_floating and (want_split or (t.layer and t.layer.layer_id)) then
+        local minimized = t.layer and t.layer.state == "minimized"
+        if want_split and minimized then
+          record_source_pane(ctx, t)
+          if dock_to_split(ctx, t) or restore_float(ctx, t) then
+            return
+          end
+        elseif t.is_focused and not minimized and minimize_float(ctx, t) then
+          return
+        else
+          record_source_pane(ctx, t)
+          if restore_float(ctx, t) then
+            return
+          end
+        end
+      else
+        if t.is_focused then
+          local ok_f, res_f = float_block_with_bounds(ctx, t, not want_split)
+          if not want_split then
+            return
+          end
+          if ok_f and type(res_f) == "table" and res_f.layer_id then
+            set_layer_state(ctx.session_id, res_f.layer_id, "minimized")
+            return
+          end
+        end
+        record_source_pane(ctx, t)
+        if focus_block(ctx.session_id, t.blk_id) then
+          return
+        end
+      end
+    end
+
+    spawn_rexlens(ctx, t, mode)
   end
 
   -- Toggle seamlessly between floating layer and right split without restarting the rexlens process.
@@ -760,37 +700,32 @@ function M.setup(user_opts)
     end
 
     if not t.blk_id then
-      if config.default_mode == "float" then
-        open_or_toggle_float(ctx)
-      else
-        open_right_split(ctx)
-      end
+      spawn_rexlens(ctx, t, config.default_mode)
       return
     end
 
-    record_source_pane(t.cwd, t.git_dir, ctx, t.active_win)
-
+    record_source_pane(ctx, t)
     if t.is_floating then
-      if not dock_to_split(ctx, t.active_win, t.blk_id) and t.layer and t.layer.layer_id and t.layer.state == "minimized" then
-        set_layer_state(ctx.session_id, t.layer.layer_id, "normal", true)
+      if not dock_to_split(ctx, t) and t.layer and t.layer.state == "minimized" then
+        restore_float(ctx, t)
       end
       return
     end
 
-    float_block_with_bounds(ctx, t.active_win, t.blk_id, true)
+    float_block_with_bounds(ctx, t, true)
   end
 
   -- Rex requires custom action names in init.lua to have NO dots.
   rex.action({
     name = "rexlens_float",
     title = "rexlens: Toggle Floating Diff Pane",
-    run = open_or_toggle_float,
+    run = function(ctx) open_rexlens(ctx, "float") end,
   })
 
   rex.action({
     name = "rexlens_split",
     title = "rexlens: Open Right Split Diff Pane",
-    run = open_right_split,
+    run = function(ctx) open_rexlens(ctx, "split") end,
   })
 
   rex.action({
@@ -802,13 +737,7 @@ function M.setup(user_opts)
   rex.action({
     name = "rexlens_open",
     title = "rexlens: Open Diff",
-    run = function(ctx)
-      if config.default_mode == "float" then
-        open_or_toggle_float(ctx)
-      else
-        open_right_split(ctx)
-      end
-    end,
+    run = function(ctx) open_rexlens(ctx, config.default_mode) end,
   })
 
   if config.keymap then

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,12 +33,12 @@ func resolveRepoContext(ctx context.Context, dir string) repoContext {
 	gitDir := ""
 	out, err := runGit(ctx, dir, nil, "rev-parse", "--show-toplevel", "--absolute-git-dir")
 	if err == nil {
-		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if len(lines) >= 1 && strings.TrimSpace(lines[0]) != "" {
-			root = strings.TrimSpace(lines[0])
+		first, second, _ := strings.Cut(strings.TrimSpace(out), "\n")
+		if s := strings.TrimSpace(first); s != "" {
+			root = s
 		}
-		if len(lines) >= 2 && strings.TrimSpace(lines[1]) != "" {
-			gitDir = strings.TrimSpace(lines[1])
+		if s := strings.TrimSpace(second); s != "" {
+			gitDir = s
 		}
 	}
 	if gitDir == "" {
@@ -85,14 +86,14 @@ func ComputeFingerprint(ctx context.Context, repoDir string) string {
 	defer cancel()
 
 	rc := resolveRepoContext(ctx, repoDir)
-	head, _ := runGit(ctx, rc.root, nil, "rev-parse", "--verify", "HEAD")
+	head := HeadHash(ctx, rc.root)
 	statusBytes, stErr := runGitBytes(ctx, rc.root, nil, "status", "--porcelain=v1", "-z", "-uall")
 	if stErr != nil || ctx.Err() != nil {
 		return ""
 	}
 
 	var meta strings.Builder
-	meta.WriteString(strings.TrimSpace(head))
+	meta.WriteString(head)
 	meta.WriteByte('|')
 	meta.Write(statusBytes)
 
@@ -127,14 +128,29 @@ func ComputeFingerprint(ctx context.Context, repoDir string) string {
 	return fsatomic.HashBytes([]byte(meta.String()))
 }
 
+func currentBranch(ctx context.Context, repoDir, fallback string) string {
+	if out, err := runGit(ctx, repoDir, nil, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		if trimmed := strings.TrimSpace(out); trimmed != "" {
+			return trimmed
+		}
+	}
+	return fallback
+}
+
+func commitsAhead(ctx context.Context, repoDir, baseRef string) int {
+	if cntOut, err := runGit(ctx, repoDir, nil, "rev-list", "--count", baseRef+"..HEAD"); err == nil {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(cntOut)); convErr == nil && n >= 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 // ListBranchRefs returns local and remote branch refs in repoDir (excluding HEAD and the
 // current branch), with common default branches promoted to the front.
 func ListBranchRefs(ctx context.Context, repoDir string) ([]string, error) {
 	root := ResolveRepoRoot(ctx, repoDir)
-	curBranch := ""
-	if out, err := runGit(ctx, root, nil, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		curBranch = strings.TrimSpace(out)
-	}
+	curBranch := currentBranch(ctx, root, "")
 
 	out, err := runGit(
 		ctx,
@@ -153,7 +169,7 @@ func ListBranchRefs(ctx context.Context, repoDir string) ([]string, error) {
 
 	seen := make(map[string]bool)
 	raw := make([]string, 0, 32)
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		ref := strings.TrimSpace(line)
 		if ref == "" || ref == "HEAD" || strings.HasSuffix(ref, "/HEAD") || ref == curBranch || seen[ref] {
 			continue
@@ -165,15 +181,13 @@ func ListBranchRefs(ctx context.Context, repoDir string) ([]string, error) {
 	// Promote common default base branches so users find them immediately.
 	preferred := []string{"main", "master", "develop", "origin/main", "origin/master", "origin/develop"}
 	ordered := make([]string, 0, len(raw))
-	used := make(map[string]bool, len(raw))
 	for _, pref := range preferred {
 		if seen[pref] {
 			ordered = append(ordered, pref)
-			used[pref] = true
 		}
 	}
 	for _, ref := range raw {
-		if !used[ref] {
+		if !slices.Contains(preferred, ref) {
 			ordered = append(ordered, ref)
 		}
 	}
@@ -189,12 +203,7 @@ func resolveHeadOrEmpty(ctx context.Context, repoDir string) string {
 }
 
 func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
-	curBranch := "HEAD"
-	if out, err := runGit(ctx, repoDir, nil, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		if trimmed := strings.TrimSpace(out); trimmed != "" {
-			curBranch = trimmed
-		}
-	}
+	curBranch := currentBranch(ctx, repoDir, "HEAD")
 
 	defaultRemoteRef := ""
 	defShort := ""
@@ -258,11 +267,7 @@ func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
 
 	ahead := 0
 	if baseRef != emptyTreeHash && baseName != "HEAD" {
-		if cntOut, err := runGit(ctx, repoDir, nil, "rev-list", "--count", baseRef+"..HEAD"); err == nil {
-			if n, convErr := strconv.Atoi(strings.TrimSpace(cntOut)); convErr == nil && n >= 0 {
-				ahead = n
-			}
-		}
+		ahead = commitsAhead(ctx, repoDir, baseRef)
 	}
 
 	return baseRef, formatBranchLabel(curBranch, baseName, ahead)
@@ -289,12 +294,7 @@ func resolveExplicitBranchBase(ctx context.Context, repoDir, baseName string) (s
 		return "", "", err
 	}
 
-	curBranch := "HEAD"
-	if out, brErr := runGit(ctx, repoDir, nil, "rev-parse", "--abbrev-ref", "HEAD"); brErr == nil {
-		if trimmed := strings.TrimSpace(out); trimmed != "" {
-			curBranch = trimmed
-		}
-	}
+	curBranch := currentBranch(ctx, repoDir, "HEAD")
 
 	baseRef := resolvedCommit
 	if mbOut, mbErr := runGit(ctx, repoDir, nil, "merge-base", "--end-of-options", "HEAD", baseName); mbErr == nil {
@@ -303,12 +303,7 @@ func resolveExplicitBranchBase(ctx context.Context, repoDir, baseName string) (s
 		}
 	}
 
-	ahead := 0
-	if cntOut, cntErr := runGit(ctx, repoDir, nil, "rev-list", "--count", baseRef+"..HEAD"); cntErr == nil {
-		if n, convErr := strconv.Atoi(strings.TrimSpace(cntOut)); convErr == nil && n >= 0 {
-			ahead = n
-		}
-	}
+	ahead := commitsAhead(ctx, repoDir, baseRef)
 
 	return baseRef, formatBranchLabel(curBranch, baseName, ahead), nil
 }
@@ -327,16 +322,19 @@ func formatBranchLabel(curBranch, baseName string, ahead int) string {
 }
 
 func gitCommandEnv(env []string) []string {
-	var base []string
-	if env != nil {
-		base = make([]string, len(env), len(env)+1)
-		copy(base, env)
-	} else {
-		sysEnv := os.Environ()
-		base = make([]string, len(sysEnv), len(sysEnv)+1)
-		copy(base, sysEnv)
+	if env == nil {
+		env = os.Environ()
 	}
-	return append(base, "GIT_OPTIONAL_LOCKS=0")
+	return append(slices.Clip(env), "GIT_OPTIONAL_LOCKS=0")
+}
+
+func gitCmd(ctx context.Context, repoDir string, env []string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-C", repoDir)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = gitCommandEnv(env)
+	return cmd
 }
 
 func gitTreeExists(ctx context.Context, repoDir, ref string) bool {
@@ -354,12 +352,7 @@ func runGitBytesLimited(ctx context.Context, repoDir string, env []string, limit
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", repoDir)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(cmdCtx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(env)
+	cmd := gitCmd(cmdCtx, repoDir, env, args...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -389,12 +382,7 @@ func runGitBytesLimited(ctx context.Context, repoDir string, env []string, limit
 }
 
 func runGitBytes(ctx context.Context, repoDir string, env []string, args ...string) ([]byte, error) {
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", repoDir)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(env)
+	cmd := gitCmd(ctx, repoDir, env, args...)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

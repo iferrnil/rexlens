@@ -1,13 +1,15 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
+
+var singleLineReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 
 func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
@@ -41,26 +43,14 @@ func nextWordPos(runes []rune, pos int) int {
 // Returns true if the event was handled.
 func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 	runes := []rune(*text)
-	pos := *cursor
-	if pos < 0 {
-		pos = 0
-	}
-	if pos > len(runes) {
-		pos = len(runes)
-	}
+	pos := min(max(*cursor, 0), len(runes))
 
 	switch msg.String() {
 	case "left", "ctrl+b":
-		if pos > 0 {
-			pos--
-		}
-		*cursor = pos
+		*cursor = max(0, pos-1)
 		return true
 	case "right", "ctrl+f":
-		if pos < len(runes) {
-			pos++
-		}
-		*cursor = pos
+		*cursor = min(len(runes), pos+1)
 		return true
 	case "alt+left", "alt+b", "ctrl+left":
 		*cursor = prevWordPos(runes, pos)
@@ -75,22 +65,14 @@ func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 		*cursor = len(runes)
 		return true
 	case "ctrl+w", "alt+backspace", "ctrl+backspace":
-		prev := prevWordPos(runes, pos)
-		if prev < pos {
-			next := make([]rune, 0, len(runes)-(pos-prev))
-			next = append(next, runes[:prev]...)
-			next = append(next, runes[pos:]...)
-			*text = string(next)
+		if prev := prevWordPos(runes, pos); prev < pos {
+			*text = string(slices.Delete(runes, prev, pos))
 			*cursor = prev
 		}
 		return true
 	case "alt+d", "alt+delete":
-		nextEnd := nextWordPos(runes, pos)
-		if nextEnd > pos {
-			next := make([]rune, 0, len(runes)-(nextEnd-pos))
-			next = append(next, runes[:pos]...)
-			next = append(next, runes[nextEnd:]...)
-			*text = string(next)
+		if nextEnd := nextWordPos(runes, pos); nextEnd > pos {
+			*text = string(slices.Delete(runes, pos, nextEnd))
 		}
 		*cursor = pos
 		return true
@@ -108,38 +90,21 @@ func editTextCursor(text *string, cursor *int, msg tea.KeyPressMsg) bool {
 		return true
 	case "backspace":
 		if pos > 0 {
-			next := make([]rune, 0, len(runes)-1)
-			next = append(next, runes[:pos-1]...)
-			next = append(next, runes[pos:]...)
-			*text = string(next)
+			*text = string(slices.Delete(runes, pos-1, pos))
 			*cursor = pos - 1
 		}
 		return true
 	case "delete", "ctrl+d":
 		if pos < len(runes) {
-			next := make([]rune, 0, len(runes)-1)
-			next = append(next, runes[:pos]...)
-			next = append(next, runes[pos+1:]...)
-			*text = string(next)
+			*text = string(slices.Delete(runes, pos, pos+1))
 		}
 		*cursor = pos
 		return true
 	default:
-		if msg.Text != "" {
-			san := sanitizeSingleLine(msg.Text)
-			if san == "" {
-				return false
-			}
-			ins := []rune(san)
-			next := make([]rune, 0, len(runes)+len(ins))
-			next = append(next, runes[:pos]...)
-			next = append(next, ins...)
-			next = append(next, runes[pos:]...)
-			*text = string(next)
-			*cursor = pos + len(ins)
-			return true
+		if msg.Text == "" {
+			return false
 		}
-		return false
+		return insertSanitizedAtCursor(text, cursor, sanitizeSingleLine(msg.Text))
 	}
 }
 
@@ -148,28 +113,17 @@ func insertTextAtCursor(text *string, cursor *int, raw string) bool {
 	if raw == "" {
 		return false
 	}
-	collapsed := strings.ReplaceAll(raw, "\r\n", " ")
-	collapsed = strings.ReplaceAll(collapsed, "\n", " ")
-	collapsed = strings.ReplaceAll(collapsed, "\r", " ")
-	san := sanitizeSingleLine(collapsed)
+	return insertSanitizedAtCursor(text, cursor, sanitizeSingleLine(singleLineReplacer.Replace(raw)))
+}
+
+func insertSanitizedAtCursor(text *string, cursor *int, san string) bool {
 	if san == "" {
 		return false
 	}
-
 	runes := []rune(*text)
-	pos := *cursor
-	if pos < 0 {
-		pos = 0
-	}
-	if pos > len(runes) {
-		pos = len(runes)
-	}
+	pos := min(max(*cursor, 0), len(runes))
 	ins := []rune(san)
-	next := make([]rune, 0, len(runes)+len(ins))
-	next = append(next, runes[:pos]...)
-	next = append(next, ins...)
-	next = append(next, runes[pos:]...)
-	*text = string(next)
+	*text = string(slices.Insert(runes, pos, ins...))
 	*cursor = pos + len(ins)
 	return true
 }
@@ -179,12 +133,7 @@ func insertTextAtCursor(text *string, cursor *int, raw string) bool {
 // 0-based display-column offset within visible.
 func sliceTextWindow(text string, cursor, maxWidth int) (string, int) {
 	runes := []rune(text)
-	if cursor < 0 {
-		cursor = 0
-	}
-	if cursor > len(runes) {
-		cursor = len(runes)
-	}
+	cursor = min(max(cursor, 0), len(runes))
 
 	if maxWidth <= 0 || ansi.StringWidth(text)+1 <= maxWidth {
 		return text, ansi.StringWidth(string(runes[:cursor]))
@@ -229,8 +178,4 @@ func newBarCursor(x, y int) *tea.Cursor {
 	cur.Shape = tea.CursorBar
 	cur.Blink = true
 	return cur
-}
-
-func runeLen(s string) int {
-	return utf8.RuneCountInString(s)
 }

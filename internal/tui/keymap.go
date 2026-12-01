@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -330,13 +331,7 @@ func NewKeymap(cfg KeyBindingsConfig) Keymap {
 
 	overrides := make(map[KeyAction]KeySpec, len(cfg))
 	if len(cfg) > 0 {
-		names := make([]string, 0, len(cfg))
-		for k := range cfg {
-			names = append(names, k)
-		}
-		slices.Sort(names)
-
-		for _, rawName := range names {
+		for _, rawName := range slices.Sorted(maps.Keys(cfg)) {
 			spec, ok := actionLookupByAlias[normalizeActionAlias(rawName)]
 			if !ok {
 				km.warnings = append(km.warnings, fmt.Sprintf("unknown action %q", rawName))
@@ -452,12 +447,7 @@ func (k Keymap) Matches(act KeyAction, rawKey string) bool {
 	if nk == "" {
 		return false
 	}
-	for _, bound := range k.bindings[act] {
-		if bound == nk {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(k.bindings[act], nk)
 }
 
 // ResolveMain resolves a key press in the main TUI view (including fixed navigation fallbacks).

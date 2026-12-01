@@ -130,9 +130,9 @@ func TestCaptureTreeAndLastTurnDoesNotTouchRealIndex(t *testing.T) {
 		t.Fatalf("expected turn 2 diff to contain only b.go, got %+v (err=%v)", turn2Diff, err)
 	}
 
-	commits, err := ListCommits(ctx, repo, 10)
-	if err != nil || len(commits) != 1 {
-		t.Fatalf("expected 1 commit, got %+v (err=%v)", commits, err)
+	commits := ListCommits(ctx, repo, 10)
+	if len(commits) != 1 {
+		t.Fatalf("expected 1 commit, got %+v", commits)
 	}
 	commitDiff, err := ComputeCommitDiff(ctx, repo, commits[0].Hash)
 	if err != nil || commitDiff.TotalFiles != 1 || commitDiff.Files[0].Path != "a.go" {

@@ -271,7 +271,7 @@ func TestGlobalCommentsOverlayPreviewFilterAndJump(t *testing.T) {
 	// Open global comments panel with m.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "m"})
 	m = next.(Model)
-	if !m.commentsListMode {
+	if m.mode != modeCommentsList {
 		t.Fatalf("expected commentsListMode to be active")
 	}
 
@@ -290,7 +290,7 @@ func TestGlobalCommentsOverlayPreviewFilterAndJump(t *testing.T) {
 	// Press Enter to jump across files to b.go:10.
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if m.commentsListMode {
+	if m.mode == modeCommentsList {
 		t.Fatalf("expected commentsListMode to close after Enter")
 	}
 	if m.selectedPath != "b.go" {
@@ -316,7 +316,7 @@ func TestMainstreamKeybindingsNoConflict(t *testing.T) {
 	// h scrolls left instead of opening help.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "h"})
 	m = next.(Model)
-	if m.showHelp {
+	if m.mode == modeHelp {
 		t.Fatalf("h must not open help overlay")
 	}
 	if m.hScroll != 8 {
@@ -326,28 +326,28 @@ func TestMainstreamKeybindingsNoConflict(t *testing.T) {
 	// ? opens help and ? closes help.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "?"})
 	m = next.(Model)
-	if !m.showHelp {
+	if m.mode != modeHelp {
 		t.Fatalf("expected ? to open help overlay")
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Text: "?"})
 	m = next.(Model)
-	if m.showHelp {
+	if m.mode == modeHelp {
 		t.Fatalf("expected ? to close help overlay")
 	}
 
 	// / in diff pane opens in-file search; Ctrl+P opens file tree filter.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "/"})
 	m = next.(Model)
-	if !m.searchMode || m.filterMode {
-		t.Fatalf("expected / in diff pane to open searchMode, got search=%v filter=%v", m.searchMode, m.filterMode)
+	if m.mode != modeSearch {
+		t.Fatalf("expected / in diff pane to open searchMode, got mode=%v", m.mode)
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
 
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
 	m = next.(Model)
-	if !m.filterMode || m.activePane != focusFiles {
-		t.Fatalf("expected Ctrl+P to open file filter, got filter=%v pane=%v", m.filterMode, m.activePane)
+	if m.mode != modeFilter || m.activePane != focusFiles {
+		t.Fatalf("expected Ctrl+P to open file filter, got mode=%v pane=%v", m.mode, m.activePane)
 	}
 }
 
@@ -366,7 +366,7 @@ func TestHelpScrollAndCommandPalette(t *testing.T) {
 
 	next, _ = m.Update(tea.KeyPressMsg{Text: "?"})
 	m = next.(Model)
-	if !m.showHelp || m.helpScroll != 0 {
+	if m.mode != modeHelp || m.helpScroll != 0 {
 		t.Fatalf("expected help open at scroll 0")
 	}
 	topView := m.View().Content
@@ -390,7 +390,7 @@ func TestHelpScrollAndCommandPalette(t *testing.T) {
 	m = next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Text: ":"})
 	m = next.(Model)
-	if !m.paletteMode {
+	if m.mode != modePalette {
 		t.Fatalf("expected paletteMode active after ':'")
 	}
 	for _, ch := range "split" {
@@ -399,7 +399,7 @@ func TestHelpScrollAndCommandPalette(t *testing.T) {
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if m.paletteMode {
+	if m.mode == modePalette {
 		t.Fatalf("expected paletteMode closed after Enter")
 	}
 	if !m.splitMode {
@@ -634,11 +634,11 @@ func TestEditCommentInPlaceAndMultilineBadge(t *testing.T) {
 	}
 
 	// Edit from comments overlay via e.
-	m.commentsListMode = true
+	m.mode = modeCommentsList
 	next, _ := m.Update(tea.KeyPressMsg{Text: "e"})
 	m = next.(Model)
-	if !m.commentMode || m.commentEditID != "c-edit" || m.commentInput != "old body" {
-		t.Fatalf("expected comment edit mode armed, got mode=%v id=%q input=%q", m.commentMode, m.commentEditID, m.commentInput)
+	if m.mode != modeComment || m.commentEditID != "c-edit" || m.commentInput != "old body" {
+		t.Fatalf("expected comment edit mode armed, got mode=%v id=%q input=%q", m.mode, m.commentEditID, m.commentInput)
 	}
 
 	// Move Home, Ctrl+K clear, type updated body, Enter saves via updateCommentBodyCmd.
@@ -706,7 +706,7 @@ func TestOverlayMouseClickSelectsAndActivates(t *testing.T) {
 
 	next, _ = m.Update(tea.KeyPressMsg{Text: ":"})
 	m = next.(Model)
-	if !m.paletteMode || m.paletteCursor != 0 {
+	if m.mode != modePalette || m.paletteCursor != 0 {
 		t.Fatalf("expected palette open at cursor 0")
 	}
 
@@ -716,15 +716,15 @@ func TestOverlayMouseClickSelectsAndActivates(t *testing.T) {
 	clickY := m.overlayHeaderLines() + rect.y + 1 + 3 + 2
 	next, _ = m.Update(tea.MouseClickMsg{X: clickX, Y: clickY, Button: tea.MouseLeft})
 	m = next.(Model)
-	if m.paletteCursor != 2 || !m.paletteMode {
-		t.Fatalf("expected single click to move cursor to 2 without closing, got cursor=%d mode=%v", m.paletteCursor, m.paletteMode)
+	if m.paletteCursor != 2 || m.mode != modePalette {
+		t.Fatalf("expected single click to move cursor to 2 without closing, got cursor=%d mode=%v", m.paletteCursor, m.mode)
 	}
 
 	// Clicking outside the centered floating modal closes the palette cleanly.
 	if rect.floating {
 		next, _ = m.Update(tea.MouseClickMsg{X: 0, Y: m.overlayHeaderLines(), Button: tea.MouseLeft})
 		m = next.(Model)
-		if m.paletteMode {
+		if m.mode == modePalette {
 			t.Fatalf("expected click outside modal to close palette")
 		}
 	}
@@ -833,17 +833,17 @@ func TestBranchScopeKeyAndReadOnlyRevertGuard(t *testing.T) {
 		t.Fatalf("expected header to render 3:Branch and vs main, got %q", header)
 	}
 
-	// Both hunk revert and file revert must be blocked as read-only in Branch scope.
+	// Both hunk revert and file revert must be blocked as uncommitted-only in Branch scope.
 	next, cmd = m.Update(tea.KeyPressMsg{Text: "x"})
 	m = next.(Model)
-	if cmd != nil || !strings.Contains(m.statusMsg, "read-only") {
-		t.Fatalf("expected hunk revert read-only guard in branch scope, got cmd=%v status=%q", cmd, m.statusMsg)
+	if cmd != nil || !strings.Contains(m.statusMsg, "uncommitted changes only") {
+		t.Fatalf("expected hunk revert uncommitted-only guard in branch scope, got cmd=%v status=%q", cmd, m.statusMsg)
 	}
 
 	next, cmd = m.Update(tea.KeyPressMsg{Text: "X"})
 	m = next.(Model)
-	if cmd != nil || !strings.Contains(m.statusMsg, "read-only") {
-		t.Fatalf("expected file revert read-only guard in branch scope, got cmd=%v status=%q", cmd, m.statusMsg)
+	if cmd != nil || !strings.Contains(m.statusMsg, "uncommitted changes only") {
+		t.Fatalf("expected file revert uncommitted-only guard in branch scope, got cmd=%v status=%q", cmd, m.statusMsg)
 	}
 }
 
@@ -877,7 +877,7 @@ func TestCommentKindTabCycleSaveAndRender(t *testing.T) {
 	// Open comment input with c, press Tab once -> question.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "c"})
 	m = next.(Model)
-	if !m.commentMode || m.commentKind != comments.KindIssue {
+	if m.mode != modeComment || m.commentKind != comments.KindIssue {
 		t.Fatalf("expected commentMode with default KindIssue")
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
@@ -932,13 +932,13 @@ func TestGeneralCommentCreationAndOverlay(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	m = next.(Model)
 	m.comments, _ = store.Load()
-	m.commentsListMode = true
+	m.mode = modeCommentsList
 
 	// Press 'a' to add a general (overall) comment.
 	next, _ = m.Update(tea.KeyPressMsg{Text: "a"})
 	m = next.(Model)
-	if !m.commentMode || !m.commentGeneral || m.commentsListMode {
-		t.Fatalf("expected commentGeneral mode active, got mode=%v general=%v list=%v", m.commentMode, m.commentGeneral, m.commentsListMode)
+	if m.mode != modeComment || !m.commentGeneral {
+		t.Fatalf("expected commentGeneral mode active, got mode=%v general=%v", m.mode, m.commentGeneral)
 	}
 	if !strings.Contains(ansi.Strip(m.renderFooter()), "General") {
 		t.Fatalf("expected footer to show General prompt")
@@ -1045,7 +1045,7 @@ func TestUXSemanticPolish(t *testing.T) {
 	m = next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Text: "m"})
 	m = next.(Model)
-	if !m.commentsListMode {
+	if m.mode != modeCommentsList {
 		t.Fatalf("expected 'm' to open comments panel even when 0 comments exist")
 	}
 	emptyView := ansi.Strip(m.renderCommentsOverlay(20))
@@ -1088,7 +1088,7 @@ func TestUXSemanticPolish(t *testing.T) {
 	m = next.(Model)
 
 	// 3. Wide terminal comment footer shows all 4 segmented intent pills.
-	m.commentMode = true
+	m.mode = modeComment
 	m.commentGeneral = true
 	m.commentKind = comments.KindSuggestion
 	wideFooter := ansi.Strip(m.renderFooter())
@@ -1097,7 +1097,7 @@ func TestUXSemanticPolish(t *testing.T) {
 			t.Fatalf("expected segmented pill %q in wide comment footer, got %q", pill, wideFooter)
 		}
 	}
-	m.commentMode = false
+	m.mode = modeNone
 	m.commentGeneral = false
 
 	// 5. Reviewed file shows [✓ reviewed] badge in footer.
@@ -1336,7 +1336,7 @@ func TestMouseDragSelectHeaderTabClickAndOverlayWheel(t *testing.T) {
 	}
 
 	// Mouse wheel scrolls grep overlay cursor.
-	m.grepMode = true
+	m.mode = modeGrep
 	m.grepInputFocused = true
 	m.grepHits = []SearchHit{
 		{Path: "a.go", Line: 1, Text: "hit1"},
@@ -1520,7 +1520,14 @@ func TestBusyDeferFlushSingleFlightAndSingleFileWatchRefresh(t *testing.T) {
 
 	// Commit cache reuse check inside loadDiffCmd.
 	sentinel := []snapshot.CommitInfo{{Hash: m.cachedHead, ShortHash: "cached", Subject: "sentinel"}}
-	loadedMsg := loadDiffCmdWithRange(0, repo, snapshot.ScopeUncommitted, "", "", -1, "", "", nil, m.cachedHead, sentinel, false, true)()
+	loadedMsg := loadDiffCmdWithRange(diffLoadParams{
+		repoDir:       repo,
+		scope:         snapshot.ScopeUncommitted,
+		turnIdx:       -1,
+		cachedHead:    m.cachedHead,
+		cachedCommits: sentinel,
+		silent:        true,
+	})()
 	dlm, ok := loadedMsg.(diffLoadedMsg)
 	if !ok || dlm.err != nil {
 		t.Fatalf("unexpected loadDiffCmd msg: %+v", loadedMsg)
@@ -1574,7 +1581,7 @@ func TestCommentsMultiSelectSingleSendAndSmartSend(t *testing.T) {
 		fingerprint: "fp-1",
 	})
 	m = next.(Model)
-	m.commentsListMode = true
+	m.mode = modeCommentsList
 
 	// Space checks c1 and advances cursor to c2.
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace})
@@ -1591,8 +1598,8 @@ func TestCommentsMultiSelectSingleSendAndSmartSend(t *testing.T) {
 	// Esc clears selection before closing the overlay.
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
-	if !m.commentsListMode || m.selectedCommentsCount() != 0 {
-		t.Fatalf("expected Esc to clear selection without closing overlay, mode=%v sel=%d", m.commentsListMode, m.selectedCommentsCount())
+	if m.mode != modeCommentsList || m.selectedCommentsCount() != 0 {
+		t.Fatalf("expected Esc to clear selection without closing overlay, mode=%v sel=%d", m.mode, m.selectedCommentsCount())
 	}
 
 	// Re-select c1 only and press 's': must send 1 selected comment and clear selection.
@@ -1840,7 +1847,7 @@ func TestScopeAwareCapabilitiesAndDynamicTabs(t *testing.T) {
 	for _, k := range []string{"c", "t", "D", "m", "e"} {
 		next, cmd = m.Update(tea.KeyPressMsg{Text: k})
 		m = next.(Model)
-		if cmd != nil || m.commentMode || m.commentsListMode || !strings.Contains(m.statusMsg, "read-only") {
+		if cmd != nil || m.mode == modeComment || m.mode == modeCommentsList || !strings.Contains(m.statusMsg, "read-only") {
 			t.Fatalf("expected key %q blocked as read-only in Commits, cmd=%v status=%q", k, cmd, m.statusMsg)
 		}
 	}
@@ -2144,10 +2151,10 @@ func TestVisualLifecycleAndPureViewportMouseWheel(t *testing.T) {
 	m.visualMode = true
 	next, _ = m.Update(tea.KeyPressMsg{Text: ":"})
 	m = next.(Model)
-	if m.visualMode || !m.paletteMode {
+	if m.visualMode || m.mode != modePalette {
 		t.Fatalf("expected ':' to clear visualMode and open palette")
 	}
-	m.paletteMode = false
+	m.mode = modeNone
 	m.visualMode = true
 	next, _ = m.Update(tea.KeyPressMsg{Text: "]"})
 	m = next.(Model)
@@ -2178,30 +2185,29 @@ func TestMouseClicksDoNotDisruptBottomBarInputs(t *testing.T) {
 	m = next.(Model)
 
 	// commentMode ignores mouse clicks & drags completely.
-	m.commentMode = true
+	m.mode = modeComment
 	m.commentInput = "keep typing"
 	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: m.width - 5, Y: 4})
 	m = next.(Model)
 	next, _ = m.Update(tea.MouseMotionMsg{Button: tea.MouseLeft, X: m.width - 5, Y: 5})
 	m = next.(Model)
-	if !m.commentMode || m.commentInput != "keep typing" || m.mouseDragging {
-		t.Fatalf("expected commentMode preserved across mouse click/drag, mode=%v input=%q drag=%v", m.commentMode, m.commentInput, m.mouseDragging)
+	if m.mode != modeComment || m.commentInput != "keep typing" || m.mouseDragging {
+		t.Fatalf("expected commentMode preserved across mouse click/drag, mode=%v input=%q drag=%v", m.mode, m.commentInput, m.mouseDragging)
 	}
 
 	// Left-click exits searchMode & filterMode cleanly without starting drag.
-	m.commentMode = false
-	m.searchMode = true
+	m.mode = modeSearch
 	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: m.width - 5, Y: 4})
 	m = next.(Model)
-	if m.searchMode || m.mouseDragging {
-		t.Fatalf("expected left click to close searchMode without drag, search=%v drag=%v", m.searchMode, m.mouseDragging)
+	if m.mode == modeSearch || m.mouseDragging {
+		t.Fatalf("expected left click to close searchMode without drag, mode=%v drag=%v", m.mode, m.mouseDragging)
 	}
 
-	m.filterMode = true
+	m.mode = modeFilter
 	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: m.width - 5, Y: 4})
 	m = next.(Model)
-	if m.filterMode || m.mouseDragging {
-		t.Fatalf("expected left click to close filterMode without drag, filter=%v drag=%v", m.filterMode, m.mouseDragging)
+	if m.mode == modeFilter || m.mouseDragging {
+		t.Fatalf("expected left click to close filterMode without drag, mode=%v drag=%v", m.mode, m.mouseDragging)
 	}
 }
 
@@ -2282,8 +2288,8 @@ func TestSidebarFocusKeybindingsAndGuards(t *testing.T) {
 	for _, k := range []string{"c", "t", "D", "v", "x"} {
 		next, cmd := m.Update(tea.KeyPressMsg{Text: k})
 		m = next.(Model)
-		if cmd != nil || m.commentMode || m.visualMode {
-			t.Fatalf("expected diff-line key %q ignored in focusFiles, cmd=%v comment=%v visual=%v", k, cmd, m.commentMode, m.visualMode)
+		if cmd != nil || m.mode == modeComment || m.visualMode {
+			t.Fatalf("expected diff-line key %q ignored in focusFiles, cmd=%v mode=%v visual=%v", k, cmd, m.mode, m.visualMode)
 		}
 	}
 }
@@ -2313,7 +2319,7 @@ func TestReviewModeAndUnchangedFilePaletteGuards(t *testing.T) {
 	} {
 		next, _ = rev.Update(msg)
 		rev = next.(Model)
-		if rev.showSidebar || rev.treeSide != origSide || rev.splitMode || rev.fullContext != origFull || rev.filterMode || rev.grepMode {
+		if rev.showSidebar || rev.treeSide != origSide || rev.splitMode || rev.fullContext != origFull || rev.mode == modeFilter || rev.mode == modeGrep {
 			t.Fatalf("expected review mode to block key %q", msg.String())
 		}
 	}
@@ -2368,7 +2374,7 @@ func TestQuickOpenCtrlPEnterOpensFirstMatchedFile(t *testing.T) {
 
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
 	m = next.(Model)
-	if !m.filterMode {
+	if m.mode != modeFilter {
 		t.Fatalf("expected Ctrl+P to enter filterMode")
 	}
 	for _, ch := range "target" {
@@ -2381,8 +2387,8 @@ func TestQuickOpenCtrlPEnterOpensFirstMatchedFile(t *testing.T) {
 
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(Model)
-	if m.filterMode || m.filterQuery != "" {
-		t.Fatalf("expected Enter in filterMode to exit and clear query, mode=%v query=%q", m.filterMode, m.filterQuery)
+	if m.mode == modeFilter || m.filterQuery != "" {
+		t.Fatalf("expected Enter in filterMode to exit and clear query, mode=%v query=%q", m.mode, m.filterQuery)
 	}
 	if m.selectedPath != "sub/target.go" || m.activePane != focusDiff {
 		t.Fatalf("expected Quick Open Enter to open sub/target.go in focusDiff, path=%q pane=%v", m.selectedPath, m.activePane)
@@ -2504,7 +2510,7 @@ func TestFocusFilesNavigationAndPaneTransitions(t *testing.T) {
 		m.statusMsg = ""
 		next, cmd := m.Update(tea.KeyPressMsg{Text: k})
 		m = next.(Model)
-		if cmd != nil || m.commentMode || m.visualMode || !strings.Contains(m.statusMsg, "Switch to diff pane") {
+		if cmd != nil || m.mode == modeComment || m.visualMode || !strings.Contains(m.statusMsg, "Switch to diff pane") {
 			t.Fatalf("expected %q in focusFiles to show focus hint without acting, cmd=%v status=%q", k, cmd, m.statusMsg)
 		}
 	}
@@ -2552,13 +2558,13 @@ func TestQuickOpenEscRestoresPaneAndSidebar(t *testing.T) {
 	// Ctrl+P opens sidebar in filterMode, then Esc restores previous pane & hidden sidebar.
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
 	m = next.(Model)
-	if !m.filterMode || !m.showSidebar || m.activePane != focusFiles {
-		t.Fatalf("expected Ctrl+P to show sidebar in filterMode, filter=%v show=%v pane=%v", m.filterMode, m.showSidebar, m.activePane)
+	if m.mode != modeFilter || !m.showSidebar || m.activePane != focusFiles {
+		t.Fatalf("expected Ctrl+P to show sidebar in filterMode, mode=%v show=%v pane=%v", m.mode, m.showSidebar, m.activePane)
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
-	if m.filterMode || m.showSidebar || m.activePane != focusDiff {
-		t.Fatalf("expected Esc to restore focusDiff & hidden sidebar, filter=%v show=%v pane=%v", m.filterMode, m.showSidebar, m.activePane)
+	if m.mode == modeFilter || m.showSidebar || m.activePane != focusDiff {
+		t.Fatalf("expected Esc to restore focusDiff & hidden sidebar, mode=%v show=%v pane=%v", m.mode, m.showSidebar, m.activePane)
 	}
 }
 
@@ -2603,7 +2609,7 @@ func TestOverlayNavigationConsistency(t *testing.T) {
 	}
 
 	// 2. Repo Search: down from focused input focuses list when hits exist; End/Home/q work cleanly.
-	m.grepMode = true
+	m.mode = modeGrep
 	m.grepInputFocused = true
 	m.grepHits = []SearchHit{
 		{Path: "main.go", Line: 1, Text: "a"},
@@ -2628,7 +2634,7 @@ func TestOverlayNavigationConsistency(t *testing.T) {
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Text: "q"})
 	m = next.(Model)
-	if m.grepMode {
+	if m.mode == modeGrep {
 		t.Fatalf("expected 'q' in grep result list to close overlay")
 	}
 
@@ -2638,7 +2644,7 @@ func TestOverlayNavigationConsistency(t *testing.T) {
 		{ID: "c2", Path: "main.go", StartLine: 2, Body: "two", Status: comments.StatusOpen},
 		{ID: "c3", Path: "main.go", StartLine: 3, Body: "three", Status: comments.StatusOpen},
 	}
-	m.commentsListMode = true
+	m.mode = modeCommentsList
 	m.commentsCursor = 0
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl})
 	m = next.(Model)
@@ -2884,7 +2890,7 @@ func TestMouseWheelWatchConfigGroupExpandAndBranchBannerClick(t *testing.T) {
 	m.summary.Label = "feat → main"
 	next, _ = m.Update(tea.MouseClickMsg{X: 3, Y: 3, Button: tea.MouseLeft})
 	m = next.(Model)
-	if !m.branchPickerMode {
+	if m.mode != modeBranchPicker {
 		t.Fatal("expected clicking branch banner in sidebar to open branchPickerMode")
 	}
 }
@@ -2967,12 +2973,12 @@ func TestMouseBoundsAndSearchExitAndSplitCompactInset(t *testing.T) {
 		t.Fatalf("expected footer click at Y=%d to be ignored, cursorRow=%d", footerY, m.cursorRow)
 	}
 
-	m.searchMode = true
+	m.mode = modeSearch
 	m.searchQuery = "item"
 	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 5, Y: 3})
 	m = next.(Model)
-	if m.searchMode || len(m.searchMatches) != 20 {
-		t.Fatalf("expected click to exit searchMode and compute 20 matches, mode=%v matches=%d", m.searchMode, len(m.searchMatches))
+	if m.mode == modeSearch || len(m.searchMatches) != 20 {
+		t.Fatalf("expected click to exit searchMode and compute 20 matches, mode=%v matches=%d", m.mode, len(m.searchMatches))
 	}
 
 	mc := newSizedTestModel(t, 90, 18, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
@@ -3222,21 +3228,21 @@ func TestBatch1UXAndLazyWrapFixes(t *testing.T) {
 	for _, key := range []string{"m", "ctrl+p", "ctrl+g"} {
 		next, _ = errM.Update(tea.KeyPressMsg{Text: key})
 		after := next.(Model)
-		if after.commentsListMode || after.filterMode || after.grepMode {
+		if after.mode == modeCommentsList || after.mode == modeFilter || after.mode == modeGrep {
 			t.Fatalf("expected %q blocked on loadErr, got state=%+v", key, after.overlayState)
 		}
 	}
 	next, _ = errM.Update(tea.KeyPressMsg{Text: ":"})
 	palErrM := next.(Model)
-	if !palErrM.paletteMode || !strings.Contains(ansi.Strip(palErrM.View().Content), "Command Palette") {
+	if palErrM.mode != modePalette || !strings.Contains(ansi.Strip(palErrM.View().Content), "Command Palette") {
 		t.Fatal("expected Command Palette to render visibly over loadErr view")
 	}
 
 	busyM := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, MemoryComments: true})
-	busyM.commentsListMode = true
+	busyM.mode = modeCommentsList
 	next, _ = busyM.Update(actionDoneMsg{status: "busy", reload: true, fromSend: true, keepOverlay: true})
 	busyM = next.(Model)
-	if !busyM.commentsListMode {
+	if busyM.mode != modeCommentsList {
 		t.Fatal("expected keepOverlay=true to keep commentsListMode open")
 	}
 
@@ -3285,8 +3291,8 @@ func TestBatch1UXAndLazyWrapFixes(t *testing.T) {
 	fm.rebuildTree()
 	next, _ = fm.Update(tea.MouseClickMsg{X: 30, Y: 5, Button: tea.MouseLeft})
 	fm = next.(Model)
-	if fm.filterMode || fm.filterQuery != "" || fm.activePane != focusDiff {
-		t.Fatalf("expected mouse click to clear filterMode & filterQuery, got mode=%v query=%q pane=%v", fm.filterMode, fm.filterQuery, fm.activePane)
+	if fm.mode == modeFilter || fm.filterQuery != "" || fm.activePane != focusDiff {
+		t.Fatalf("expected mouse click to clear filterMode & filterQuery, got mode=%v query=%q pane=%v", fm.mode, fm.filterQuery, fm.activePane)
 	}
 
 	hdrM.pendingUpdate = false
@@ -3329,5 +3335,275 @@ func TestBatch1UXAndLazyWrapFixes(t *testing.T) {
 		if ansi.Strip(wrapM.renderRowText(r, false)) == "" {
 			t.Fatalf("expected renderRowText for wrapped chunk %d to produce non-empty output", i)
 		}
+	}
+}
+
+func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
+	t.Parallel()
+
+	lCtx := snapshot.DiffLine{Kind: snapshot.LineContext, OldLine: 10, NewLine: 10, Text: "keepLine()"}
+	lDel := snapshot.DiffLine{Kind: snapshot.LineDel, OldLine: 11, Text: "removedCall()"}
+
+	cases := []struct {
+		name      string
+		setup     func(m *Model)
+		wantEmpty bool
+		contains  []string
+	}{
+		{
+			name: "uncommitted-has-no-annotation",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeUncommitted
+			},
+			wantEmpty: true,
+		},
+		{
+			name: "commit-includes-hash-and-unicode-subject",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeCommit
+				m.commits = []snapshot.CommitInfo{{
+					Hash:      "1234567890abcdef",
+					ShortHash: "1234567",
+					Subject:   "fix: 修复 `token` 与 \"quote\" 边界",
+				}}
+				m.commitIdx = 0
+			},
+			contains: []string{
+				"historical commit `1234567`",
+				`修复 'token' 与 'quote' 边界`,
+				"not current working tree",
+			},
+		},
+		{
+			name: "branch-includes-base-label",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeBranch
+				m.summary.Label = "vs main"
+			},
+			contains: []string{"branch diff vs `main`", "cumulative changes from `main` to current working tree"},
+		},
+		{
+			name: "turns-historical-vs-latest",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeLastTurn
+				m.turns = []snapshot.TurnRecord{
+					{Index: 1, Agent: "agy"},
+					{Index: 2, Agent: "agy"},
+				}
+				m.turnIdx = 0
+			},
+			contains: []string{"historical agy turn #1", "not current working tree"},
+		},
+		{
+			name: "turns-latest",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeLastTurn
+				m.turns = []snapshot.TurnRecord{
+					{Index: 1, Agent: "agy"},
+					{Index: 2, Agent: "claude"},
+				}
+				m.turnIdx = 1
+			},
+			contains: []string{"latest claude turn #2", "turn start to current working tree"},
+		},
+		{
+			name: "range-diff",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeRange
+				m.summary.Label = "main..feat"
+			},
+			contains: []string{"git diff `main..feat`", "not necessarily current working tree"},
+		},
+		{
+			name: "stdin-diff",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeStdin
+				m.summary.Label = "gh pr diff #42"
+			},
+			contains: []string{"piped diff `gh pr diff #42`", "external patch"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := newModel(Options{RepoDir: t.TempDir()})
+			m.selectedPath = "app.go"
+			m.rows = []renderedRow{{line: &lCtx}, {line: &lDel}}
+			m.visualMode = true
+			m.visualAnchor = 0
+			m.cursorRow = 1
+			tc.setup(&m)
+
+			note := m.agentScopeAnnotation()
+			if tc.wantEmpty && note != "" {
+				t.Fatalf("expected empty annotation, got %q", note)
+			}
+			for _, sub := range tc.contains {
+				if !strings.Contains(note, sub) {
+					t.Fatalf("expected annotation %q to contain %q", note, sub)
+				}
+			}
+
+			payload, cnt := m.formatSelectedCodeForAgent()
+			if cnt != 2 {
+				t.Fatalf("expected 2 lines in payload, got %d", cnt)
+			}
+			// Context + deleted lines (with no added lines) must still emit a diff fence with '-' and ' ' prefixes.
+			if !strings.Contains(payload, "```diff\n keepLine()\n-removedCall()\n```") {
+				t.Fatalf("expected diff fence with context+deleted prefixes, got:\n%s", payload)
+			}
+			if !tc.wantEmpty && !strings.Contains(payload, note) {
+				t.Fatalf("expected payload header to include %q, got:\n%s", note, payload)
+			}
+		})
+	}
+}
+
+func TestSidebarRevertFileTargetsHighlightedTreeRow(t *testing.T) {
+	t.Parallel()
+
+	m := newSizedTestModel(t, 120, 30, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 2,
+		Files: []snapshot.FileChange{
+			{Path: "alpha.go", Status: "M", Kind: snapshot.KindFile},
+			{Path: "beta.go", Status: "M", Kind: snapshot.KindFile},
+		},
+		AllFiles: []string{"alpha.go", "beta.go", "plain.go"},
+	})
+	m.showAllFiles = true
+	m.rebuildTree()
+	m.selectedIdx = 0
+	m.selectedPath = "alpha.go"
+	m.activePane = focusFiles
+
+	betaRow := -1
+	plainRow := -1
+	for i, r := range m.treeRows {
+		if !r.isDir && r.path == "beta.go" {
+			betaRow = i
+		}
+		if !r.isDir && r.path == "plain.go" {
+			plainRow = i
+		}
+	}
+	if betaRow < 0 || plainRow < 0 {
+		t.Fatalf("expected beta.go and plain.go rows in sidebar tree")
+	}
+
+	// Highlight unchanged file in sidebar: must refuse without reverting alpha.go.
+	m.treeCursor = plainRow
+	next, cmd := m.Update(tea.KeyPressMsg{Text: "X"})
+	m = next.(Model)
+	if cmd != nil || m.revertConfirmPath != "" || m.statusMsg != "Select a changed file to revert" {
+		t.Fatalf("expected unchanged sidebar row X to refuse revert, cmd=%v confirm=%q status=%q", cmd, m.revertConfirmPath, m.statusMsg)
+	}
+
+	// Highlight beta.go in sidebar while diff pane still shows alpha.go: X must arm beta.go!
+	m.treeCursor = betaRow
+	next, cmd = m.Update(tea.KeyPressMsg{Text: "X"})
+	m = next.(Model)
+	if cmd != nil || m.revertConfirmPath != "beta.go" || !strings.Contains(m.statusMsg, "beta.go") {
+		t.Fatalf("expected sidebar X to target highlighted beta.go, confirm=%q status=%q", m.revertConfirmPath, m.statusMsg)
+	}
+}
+
+func TestGrepJumpFromReadOnlyHistorySwitchesToChanges(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	m := newSizedTestModel(t, 120, 30, Options{RepoDir: repo, Scope: snapshot.ScopeCommit}, snapshot.DiffSummary{
+		Scope:   snapshot.ScopeCommit,
+		HeadRef: "deadbeef",
+		Files:   []snapshot.FileChange{{Path: "old.go", Status: "M", Kind: snapshot.KindFile}},
+	})
+	m.mode = modeGrep
+	m.grepInputFocused = false
+	m.grepHits = []SearchHit{{Path: "live.go", Line: 4, Text: "target()"}}
+	m.grepCursor = 0
+
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if cmd == nil || m.mode == modeGrep || m.scope != snapshot.ScopeUncommitted || m.pendingJumpPath != "live.go" || m.pendingJumpLine != 4 {
+		t.Fatalf("expected grep Enter in ScopeCommit to switch to ScopeUncommitted with pending jump, scope=%s path=%q line=%d mode=%v cmd=%v",
+			m.scope, m.pendingJumpPath, m.pendingJumpLine, m.mode, cmd)
+	}
+
+	next, _ = m.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{
+			Scope:      snapshot.ScopeUncommitted,
+			TotalFiles: 1,
+			Files: []snapshot.FileChange{{
+				Path:   "live.go",
+				Status: "M",
+				Kind:   snapshot.KindFile,
+				Hunks: []snapshot.Hunk{{
+					Header:   "@@ -1,4 +1,4 @@",
+					NewStart: 1,
+					NewCount: 4,
+					Lines: []snapshot.DiffLine{
+						{Kind: snapshot.LineContext, OldLine: 1, NewLine: 1, Text: "package live"},
+						{Kind: snapshot.LineContext, OldLine: 2, NewLine: 2, Text: ""},
+						{Kind: snapshot.LineContext, OldLine: 3, NewLine: 3, Text: "func run() {"},
+						{Kind: snapshot.LineAdd, NewLine: 4, Text: "target()"},
+					},
+				}},
+			}},
+		},
+	})
+	m = next.(Model)
+	if m.pendingJumpPath != "" || m.selectedPath != "live.go" {
+		t.Fatalf("expected diffLoadedMsg to resolve pending jump to live.go, pending=%q selected=%q", m.pendingJumpPath, m.selectedPath)
+	}
+	if l := m.rowLineForAction(m.rows[m.cursorRow]); l == nil || l.NewLine != 4 {
+		t.Fatalf("expected cursor to land on line 4 of live.go, got row %d (%+v)", m.cursorRow, l)
+	}
+}
+
+func TestVisualCodeLineCountNearestEditorLineAndStaticEditMessage(t *testing.T) {
+	t.Parallel()
+
+	l1 := snapshot.DiffLine{Kind: snapshot.LineContext, OldLine: 5, NewLine: 5, Text: "keep()"}
+	lDel := snapshot.DiffLine{Kind: snapshot.LineDel, OldLine: 6, Text: "oldRemoved()"}
+	lAdd := snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: 6, Text: "newAdded()"}
+
+	m := newSizedTestModel(t, 120, 24, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
+	m.selectedPath = "app.go"
+	m.rows = []renderedRow{
+		{text: "@@ -5,2 +5,2 @@", isHunk: true, hunkIdx: 0},
+		{line: &l1},
+		{line: &l1}, // wrapped duplicate of l1
+		{line: &lDel},
+		{line: &lAdd},
+	}
+
+	// Visual selection covering hunk header + duplicate wrapped rows (3 display rows, 1 unique code line).
+	m.visualMode = true
+	m.visualAnchor = 0
+	m.cursorRow = 2
+	if foot := ansi.Strip(m.renderFooter()); !strings.Contains(foot, "VISUAL · 1 line ") {
+		t.Fatalf("expected singular 'VISUAL · 1 line ' ignoring hunk/wrap duplicates, got %q", foot)
+	}
+
+	// Cursor on deleted row should jump editor to nearest adjacent new line (6), not line 1.
+	m.visualMode = false
+	m.cursorRow = 3
+	if got := m.nearestEditorLine(); got != 6 {
+		t.Fatalf("expected nearestEditorLine on deleted row to return 6, got %d", got)
+	}
+	// Cursor on hunk header row 0 should also find nearest new line (5).
+	m.cursorRow = 0
+	if got := m.nearestEditorLine(); got != 5 {
+		t.Fatalf("expected nearestEditorLine on hunk header to return 5, got %d", got)
+	}
+
+	// Static stdin/range mode pressing 'e' must report static view message rather than suggesting 1:Changes.
+	staticM := newModel(Options{RepoDir: t.TempDir(), StdinSummary: &snapshot.DiffSummary{Scope: snapshot.ScopeStdin}})
+	next, cmd := staticM.Update(tea.KeyPressMsg{Text: "e"})
+	staticM = next.(Model)
+	if cmd != nil || staticM.statusMsg != "Static diff/stdin view is read-only" {
+		t.Fatalf("expected static-mode edit guard message, got cmd=%v status=%q", cmd, staticM.statusMsg)
 	}
 }

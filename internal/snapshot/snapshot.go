@@ -5,6 +5,7 @@ package snapshot
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -90,29 +91,56 @@ type CommitInfo struct {
 	Hash      string `json:"hash"`
 	ShortHash string `json:"shortHash"`
 	Subject   string `json:"subject"`
-	Author    string `json:"author"`
-	RelTime   string `json:"relTime"`
+}
+
+var baseDiffArgs = []string{
+	"-c", "core.quotepath=false",
+	"diff",
+	"--unified=3",
+	"--no-color",
+	"--no-ext-diff",
+	"--no-textconv",
+	"--src-prefix=a/",
+	"--dst-prefix=b/",
+	"--find-renames",
+	"--end-of-options",
+}
+
+func buildDiffSummary(scope Scope, baseRef, headRef, label string, files []FileChange, truncated bool, allFiles []string) DiffSummary {
+	totalAdd, totalDel := 0, 0
+	for _, f := range files {
+		totalAdd += f.Additions
+		totalDel += f.Deletions
+	}
+	return DiffSummary{
+		Scope:          scope,
+		BaseRef:        baseRef,
+		HeadRef:        headRef,
+		Label:          label,
+		TotalFiles:     len(files),
+		TotalAdditions: totalAdd,
+		TotalDeletions: totalDel,
+		Truncated:      truncated,
+		Files:          files,
+		AllFiles:       allFiles,
+	}
 }
 
 // ComputeDiff calculates structured file changes and hunks for the requested scope.
 func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary, error) {
-	root := ResolveRepoRoot(ctx, repoDir)
+	rc := resolveRepoContext(ctx, repoDir)
 	switch scope {
 	case ScopeLastTurn:
-		hist, err := LoadTurnHistory(root)
+		hist, err := loadTurnHistoryFrom(rc.stateDir)
 		if err != nil {
 			return DiffSummary{}, err
 		}
-		if len(hist.Turns) > 0 {
-			return ComputeTurnDiff(ctx, root, len(hist.Turns)-1)
-		}
-		// Fallback to uncommitted when no turn snapshot exists yet.
-		return ComputeDiff(ctx, root, ScopeUncommitted)
+		return computeTurnDiff(ctx, rc.root, hist, len(hist.Turns)-1)
 	case ScopeUncommitted:
-		baseRef := resolveHeadOrEmpty(ctx, root)
-		return diffWorktreeAgainstBase(ctx, root, ScopeUncommitted, baseRef, "")
+		baseRef := resolveHeadOrEmpty(ctx, rc.root)
+		return diffWorktreeAgainstBase(ctx, rc.root, ScopeUncommitted, baseRef, "")
 	case ScopeBranch:
-		return ComputeBranchDiff(ctx, root, "")
+		return computeBranchDiff(ctx, rc.root, "")
 	default:
 		return DiffSummary{}, fmt.Errorf("unsupported diff scope %q", scope)
 	}
@@ -121,7 +149,10 @@ func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary,
 // ComputeBranchDiff computes the branch diff comparing the live worktree against either
 // an explicit baseOverride ref (when non-empty) or the auto-detected default branch base.
 func ComputeBranchDiff(ctx context.Context, repoDir, baseOverride string) (DiffSummary, error) {
-	root := ResolveRepoRoot(ctx, repoDir)
+	return computeBranchDiff(ctx, ResolveRepoRoot(ctx, repoDir), baseOverride)
+}
+
+func computeBranchDiff(ctx context.Context, root, baseOverride string) (DiffSummary, error) {
 	trimmed := strings.TrimSpace(baseOverride)
 	if trimmed == "" {
 		baseRef, label := resolveBranchBase(ctx, root)
@@ -142,69 +173,37 @@ func ComputeRangeDiff(ctx context.Context, repoDir, rangeSpec string) (DiffSumma
 	if spec == "" {
 		return DiffSummary{}, errors.New("empty git diff range")
 	}
+	defaultRef := func(s string) string { return cmp.Or(strings.TrimSpace(s), "HEAD") }
 
+	var leftRef, rightRef, sep string
 	if left, right, ok := strings.Cut(spec, "..."); ok {
-		leftRef := strings.TrimSpace(left)
-		rightRef := strings.TrimSpace(right)
-		if leftRef == "" {
-			leftRef = "HEAD"
-		}
-		if rightRef == "" {
-			rightRef = "HEAD"
-		}
-		if err := validateGitRef(leftRef); err != nil {
-			return DiffSummary{}, err
-		}
-		if err := validateGitRef(rightRef); err != nil {
-			return DiffSummary{}, err
-		}
-		if _, err := resolveCommitRef(ctx, root, leftRef); err != nil {
-			return DiffSummary{}, err
-		}
-		resolvedRight, err := resolveCommitRef(ctx, root, rightRef)
-		if err != nil {
-			return DiffSummary{}, err
-		}
+		leftRef, rightRef, sep = defaultRef(left), defaultRef(right), "..."
+	} else if left, right, ok := strings.Cut(spec, ".."); ok {
+		leftRef, rightRef, sep = defaultRef(left), defaultRef(right), ".."
+	} else {
+		leftRef, rightRef, sep = spec, "HEAD", ".."
+	}
+
+	resolvedLeft, err := resolveCommitRef(ctx, root, leftRef)
+	if err != nil {
+		return DiffSummary{}, err
+	}
+	resolvedRight, err := resolveCommitRef(ctx, root, rightRef)
+	if err != nil {
+		return DiffSummary{}, err
+	}
+	baseRef := resolvedLeft
+	if sep == "..." {
 		mbOut, err := runGit(ctx, root, nil, "merge-base", "--end-of-options", leftRef, rightRef)
 		if err != nil {
 			return DiffSummary{}, fmt.Errorf("resolving merge-base for %s...%s: %w", leftRef, rightRef, err)
 		}
-		baseRef := strings.TrimSpace(mbOut)
+		baseRef = strings.TrimSpace(mbOut)
 		if baseRef == "" {
 			return DiffSummary{}, fmt.Errorf("empty merge-base for %s...%s", leftRef, rightRef)
 		}
-		return diffTrees(ctx, root, ScopeRange, baseRef, resolvedRight, leftRef+"..."+rightRef)
 	}
-
-	if left, right, ok := strings.Cut(spec, ".."); ok {
-		leftRef := strings.TrimSpace(left)
-		rightRef := strings.TrimSpace(right)
-		if leftRef == "" {
-			leftRef = "HEAD"
-		}
-		if rightRef == "" {
-			rightRef = "HEAD"
-		}
-		resolvedLeft, err := resolveCommitRef(ctx, root, leftRef)
-		if err != nil {
-			return DiffSummary{}, err
-		}
-		resolvedRight, err := resolveCommitRef(ctx, root, rightRef)
-		if err != nil {
-			return DiffSummary{}, err
-		}
-		return diffTrees(ctx, root, ScopeRange, resolvedLeft, resolvedRight, leftRef+".."+rightRef)
-	}
-
-	resolvedBase, err := resolveCommitRef(ctx, root, spec)
-	if err != nil {
-		return DiffSummary{}, err
-	}
-	resolvedHead, err := resolveCommitRef(ctx, root, "HEAD")
-	if err != nil {
-		return DiffSummary{}, err
-	}
-	return diffTrees(ctx, root, ScopeRange, resolvedBase, resolvedHead, spec+"..HEAD")
+	return diffTrees(ctx, root, ScopeRange, baseRef, resolvedRight, leftRef+sep+rightRef)
 }
 
 // ParseDiffStream parses a unified diff stream (e.g. from stdin or `gh pr diff`)
@@ -217,31 +216,14 @@ func ParseDiffStream(r io.Reader, label string) (DiffSummary, error) {
 	if err != nil {
 		return DiffSummary{}, fmt.Errorf("parsing unified diff stream: %w", err)
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Path < files[j].Path
+	slices.SortFunc(files, func(a, b FileChange) int {
+		return cmp.Compare(a.Path, b.Path)
 	})
-	totalAdd, totalDel := 0, 0
-	for _, f := range files {
-		totalAdd += f.Additions
-		totalDel += f.Deletions
-	}
-	lbl := strings.TrimSpace(label)
-	if lbl == "" {
-		lbl = "stdin"
-	}
-	return DiffSummary{
-		Scope:          ScopeStdin,
-		Label:          lbl,
-		TotalFiles:     len(files),
-		TotalAdditions: totalAdd,
-		TotalDeletions: totalDel,
-		Truncated:      truncated,
-		Files:          files,
-	}, nil
+	return buildDiffSummary(ScopeStdin, "", "", cmp.Or(strings.TrimSpace(label), "stdin"), files, truncated, nil), nil
 }
 
 // ListCommits returns up to limit recent commits from the repository's Git history.
-func ListCommits(ctx context.Context, repoDir string, limit int) ([]CommitInfo, error) {
+func ListCommits(ctx context.Context, repoDir string, limit int) []CommitInfo {
 	root := ResolveRepoRoot(ctx, repoDir)
 	if limit <= 0 {
 		limit = 30
@@ -253,30 +235,28 @@ func ListCommits(ctx context.Context, repoDir string, limit int) ([]CommitInfo, 
 		nil,
 		"log",
 		fmt.Sprintf("-n%d", limit),
-		"--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+		"--format=%H%x1f%h%x1f%s",
 	)
 	if err != nil {
-		return []CommitInfo{}, nil
+		return []CommitInfo{}
 	}
 
 	commits := []CommitInfo{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
 		}
 		parts := strings.Split(line, "\x1f")
-		if len(parts) < 5 {
+		if len(parts) < 3 {
 			continue
 		}
 		commits = append(commits, CommitInfo{
 			Hash:      parts[0],
 			ShortHash: parts[1],
 			Subject:   parts[2],
-			Author:    parts[3],
-			RelTime:   parts[4],
 		})
 	}
-	return commits, nil
+	return commits
 }
 
 // ComputeCommitDiff computes the structured diff introduced by a single Git commit.
@@ -311,23 +291,8 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 	if err := validateGitRef(baseRef); err != nil {
 		return DiffSummary{}, err
 	}
-	files, summaryTruncated, err := streamGitDiffWithLimits(
-		ctx,
-		root,
-		limits,
-		"-c", "core.quotepath=false",
-		"diff",
-		"--unified=3",
-		"--no-color",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--src-prefix=a/",
-		"--dst-prefix=b/",
-		"--find-renames",
-		"--end-of-options",
-		baseRef,
-		"--",
-	)
+	args := append(slices.Clone(baseDiffArgs), baseRef, "--")
+	files, summaryTruncated, err := streamGitDiffWithLimits(ctx, root, limits, args...)
 	if err != nil {
 		return DiffSummary{}, fmt.Errorf("running git diff: %w", err)
 	}
@@ -353,27 +318,24 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 		reconciled[i] = f
 		keep[i] = true
 	}
-	if len(pending) == 1 {
-		idx := pending[0]
+	reconcile := func(idx int) {
 		if merged, changed := diffBaseBlobVsWorktreeFile(ctx, root, baseRef, files[idx].Path); changed {
 			reconciled[idx] = merged
 			keep[idx] = true
 		}
+	}
+	if len(pending) == 1 {
+		reconcile(pending[0])
 	} else if len(pending) > 1 {
 		workers := min(len(pending), min(8, max(2, runtime.GOMAXPROCS(0))))
 		sem := make(chan struct{}, workers)
 		var wg sync.WaitGroup
 		for _, idx := range pending {
-			wg.Add(1)
 			sem <- struct{}{}
-			go func(fileIdx int) {
-				defer wg.Done()
+			wg.Go(func() {
 				defer func() { <-sem }()
-				if merged, changed := diffBaseBlobVsWorktreeFile(ctx, root, baseRef, files[fileIdx].Path); changed {
-					reconciled[fileIdx] = merged
-					keep[fileIdx] = true
-				}
-			}(idx)
+				reconcile(idx)
+			})
 		}
 		wg.Wait()
 	}
@@ -414,29 +376,11 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 		untrackedRead++
 	}
 
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Path < files[j].Path
+	slices.SortFunc(files, func(a, b FileChange) int {
+		return cmp.Compare(a.Path, b.Path)
 	})
 
-	totalAdd := 0
-	totalDel := 0
-	for _, f := range files {
-		totalAdd += f.Additions
-		totalDel += f.Deletions
-	}
-
-	return DiffSummary{
-		Scope:          scope,
-		BaseRef:        baseRef,
-		HeadRef:        "WORKTREE",
-		Label:          label,
-		TotalFiles:     len(files),
-		TotalAdditions: totalAdd,
-		TotalDeletions: totalDel,
-		Truncated:      summaryTruncated,
-		Files:          files,
-		AllFiles:       allFiles,
-	}, nil
+	return buildDiffSummary(scope, baseRef, "WORKTREE", label, files, summaryTruncated, allFiles), nil
 }
 
 func diffBaseBlobVsWorktreeFile(ctx context.Context, root, baseRef, relPath string) (FileChange, bool) {
@@ -615,10 +559,7 @@ func buildUntrackedFileChange(root, relPath string) (FileChange, bool) {
 		}, true
 	}
 
-	text := strings.ReplaceAll(string(data), "\r\n", "\n")
-	text = strings.TrimSuffix(text, "\n")
-	rawLines := strings.Split(text, "\n")
-	if len(rawLines) > maxFileLines {
+	if isTruncatedLines(data) {
 		return FileChange{
 			Path:      relPath,
 			Status:    "A",
@@ -628,6 +569,7 @@ func buildUntrackedFileChange(root, relPath string) (FileChange, bool) {
 		}, true
 	}
 
+	rawLines := decodePreviewText(data)
 	diffLines := make([]DiffLine, len(rawLines))
 	for i, line := range rawLines {
 		diffLines[i] = DiffLine{
@@ -660,56 +602,16 @@ func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, 
 	if err := validateGitRef(headRef); err != nil {
 		return DiffSummary{}, err
 	}
-	files, summaryTruncated, err := streamGitDiffWithLimits(
-		ctx,
-		root,
-		defaultDiffLimits,
-		"-c", "core.quotepath=false",
-		"diff",
-		"--unified=3",
-		"--no-color",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--src-prefix=a/",
-		"--dst-prefix=b/",
-		"--find-renames",
-		"--end-of-options",
-		baseRef,
-		headRef,
-		"--",
-	)
+	args := append(slices.Clone(baseDiffArgs), baseRef, headRef, "--")
+	files, summaryTruncated, err := streamGitDiffWithLimits(ctx, root, defaultDiffLimits, args...)
 	if err != nil {
 		return DiffSummary{}, fmt.Errorf("running git diff: %w", err)
 	}
-
-	totalAdd := 0
-	totalDel := 0
-	for _, f := range files {
-		totalAdd += f.Additions
-		totalDel += f.Deletions
-	}
-
-	return DiffSummary{
-		Scope:          scope,
-		BaseRef:        baseRef,
-		HeadRef:        headRef,
-		Label:          label,
-		TotalFiles:     len(files),
-		TotalAdditions: totalAdd,
-		TotalDeletions: totalDel,
-		Truncated:      summaryTruncated,
-		Files:          files,
-		AllFiles:       listRepoFiles(ctx, root),
-	}, nil
+	return buildDiffSummary(scope, baseRef, headRef, label, files, summaryTruncated, listRepoFiles(ctx, root)), nil
 }
 
 func streamGitDiffWithLimits(ctx context.Context, root string, limits diffLimits, args ...string) ([]FileChange, bool, error) {
-	fullArgs := make([]string, 0, len(args)+2)
-	fullArgs = append(fullArgs, "-C", root)
-	fullArgs = append(fullArgs, args...)
-
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = gitCommandEnv(nil)
+	cmd := gitCmd(ctx, root, nil, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false, err
@@ -808,9 +710,6 @@ func ReadFilePreview(repoDir, relPath string) ([]string, bool, bool, error) {
 // ReadCommitFilePreview reads a file's exact content at a given Git commit/tree ref
 // so Commit Tree full-file context never drifts against the live working tree.
 func ReadCommitFilePreview(ctx context.Context, repoDir, ref, relPath string) ([]string, bool, bool, error) {
-	if ref == "" || relPath == "" {
-		return nil, false, false, errors.New("missing commit ref or path")
-	}
 	if err := validateGitRef(ref); err != nil {
 		return nil, false, false, err
 	}
@@ -828,11 +727,7 @@ func ReadCommitFilePreview(ctx context.Context, repoDir, ref, relPath string) ([
 }
 
 func isBinaryBytes(data []byte) bool {
-	probe := data
-	if len(probe) > 8192 {
-		probe = probe[:8192]
-	}
-	return bytes.IndexByte(probe, 0) >= 0
+	return bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0
 }
 
 func isTruncatedLines(data []byte) bool {

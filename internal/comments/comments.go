@@ -106,15 +106,18 @@ func NewStore(repoDir string) *Store {
 	}
 }
 
+func cloneNonNil(items []Comment) []Comment {
+	if len(items) == 0 {
+		return []Comment{}
+	}
+	return slices.Clone(items)
+}
+
 // NewMemoryStore creates an in-memory Store that never touches disk.
 func NewMemoryStore(initial ...Comment) *Store {
-	copied := slices.Clone(initial)
-	if copied == nil {
-		copied = []Comment{}
-	}
 	return &Store{
 		memory: true,
-		items:  copied,
+		items:  cloneNonNil(initial),
 	}
 }
 
@@ -181,11 +184,7 @@ func (s *Store) Load() ([]Comment, error) {
 	if s.memory {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		out := slices.Clone(s.items)
-		if out == nil {
-			out = []Comment{}
-		}
-		return out, nil
+		return cloneNonNil(s.items), nil
 	}
 
 	data, err := os.ReadFile(s.filePath)
@@ -215,13 +214,13 @@ func (s *Store) Save(items []Comment) error {
 	if s.memory {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.items = slices.Clone(items)
+		s.items = cloneNonNil(items)
 		return nil
 	}
 
 	lockPath := s.filePath + ".lock"
 	return fsatomic.WithLock(lockPath, func() error {
-		return fsatomic.WriteJSON(s.filePath, "rexlens", items)
+		return fsatomic.WriteJSON(s.filePath, items)
 	})
 }
 
@@ -231,21 +230,11 @@ func (s *Store) Update(mutate func([]Comment) ([]Comment, bool, error)) error {
 	if s.memory {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		cur := slices.Clone(s.items)
-		if cur == nil {
-			cur = []Comment{}
-		}
-		updated, changed, err := mutate(cur)
-		if err != nil {
+		updated, changed, err := mutate(cloneNonNil(s.items))
+		if err != nil || !changed {
 			return err
 		}
-		if !changed {
-			return nil
-		}
-		if updated == nil {
-			updated = []Comment{}
-		}
-		s.items = slices.Clone(updated)
+		s.items = cloneNonNil(updated)
 		return nil
 	}
 
@@ -256,16 +245,13 @@ func (s *Store) Update(mutate func([]Comment) ([]Comment, bool, error)) error {
 			return err
 		}
 		updated, changed, err := mutate(items)
-		if err != nil {
+		if err != nil || !changed {
 			return err
-		}
-		if !changed {
-			return nil
 		}
 		if updated == nil {
 			updated = []Comment{}
 		}
-		return fsatomic.WriteJSON(s.filePath, "rexlens", updated)
+		return fsatomic.WriteJSON(s.filePath, updated)
 	})
 }
 
@@ -273,8 +259,6 @@ func (s *Store) Update(mutate func([]Comment) ([]Comment, bool, error)) error {
 func HashContext(snippet string) string {
 	return fsatomic.HashBytes([]byte(snippet))
 }
-
-var errReconcileSkip = errors.New("reconcile skipped for oversized file")
 
 type reconcileFileState struct {
 	lines   []string
@@ -318,24 +302,23 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 		if !ok {
 			if strings.ContainsAny(c.Path, "\x00\r\n") {
 				state = reconcileFileState{missing: true}
-			} else {
-				local := filepath.FromSlash(c.Path)
-				if !filepath.IsLocal(local) {
-					state = reconcileFileState{missing: true}
-				} else if data, readErr := readRegularFileRoot(root, local, maxReconcileBytes); readErr != nil {
-					if errors.Is(readErr, errReconcileSkip) || isTransientReconcileErr(readErr) {
-						state = reconcileFileState{skip: true}
-					} else {
-						state = reconcileFileState{missing: true}
-					}
+			} else if local := filepath.FromSlash(c.Path); !filepath.IsLocal(local) {
+				state = reconcileFileState{missing: true}
+			} else if data, truncated, readErr := fsatomic.ReadRootFileLimited(root, local, maxReconcileBytes); readErr != nil {
+				if isTransientReconcileErr(readErr) {
+					state = reconcileFileState{skip: true}
 				} else {
-					var lines []string
-					if len(data) > 0 {
-						text := strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-						lines = strings.Split(text, "\n")
-					}
-					state = reconcileFileState{lines: lines}
+					state = reconcileFileState{missing: true}
 				}
+			} else if truncated {
+				state = reconcileFileState{skip: true}
+			} else {
+				var lines []string
+				if len(data) > 0 {
+					text := strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+					lines = strings.Split(text, "\n")
+				}
+				state = reconcileFileState{lines: lines}
 			}
 			fileCache[c.Path] = state
 		}
@@ -379,34 +362,19 @@ func findUniqueSnippetMatch(fileLines []string, snippet, wantHash string, spanLe
 		return 0, false
 	}
 	snipLines := strings.Split(strings.ReplaceAll(snippet, "\r\n", "\n"), "\n")
-	if len(snipLines) != spanLen {
+	if len(snipLines) != spanLen || HashContext(strings.Join(snipLines, "\n")) != wantHash {
 		return 0, false
 	}
 	matchStart := 0
-	foundCount := 0
 	for i := 0; i <= len(fileLines)-spanLen; i++ {
-		if fileLines[i] != snipLines[0] {
-			continue
-		}
-		allEqual := true
-		for k := 1; k < spanLen; k++ {
-			if fileLines[i+k] != snipLines[k] {
-				allEqual = false
-				break
-			}
-		}
-		if !allEqual {
-			continue
-		}
-		if HashContext(strings.Join(fileLines[i:i+spanLen], "\n")) == wantHash {
-			if foundCount > 0 {
+		if slices.Equal(fileLines[i:i+spanLen], snipLines) {
+			if matchStart != 0 {
 				return 0, false
 			}
 			matchStart = i + 1
-			foundCount++
 		}
 	}
-	return matchStart, foundCount == 1
+	return matchStart, matchStart != 0
 }
 
 const maxSnippetLines = 12
@@ -461,12 +429,9 @@ func FormatSelectedMarkdown(items []Comment) string {
 
 		if strings.TrimSpace(c.Snippet) != "" {
 			lines := strings.Split(c.Snippet, "\n")
-			fence := safeCommentFence(c.Snippet)
+			fence := SafeCodeFence(c.Snippet)
 			sb.WriteString("   " + fence + "\n")
-			limit := len(lines)
-			if limit > maxSnippetLines {
-				limit = maxSnippetLines
-			}
+			limit := min(len(lines), maxSnippetLines)
 			for _, line := range lines[:limit] {
 				sb.WriteString("   " + line + "\n")
 			}
@@ -483,33 +448,17 @@ func FormatSelectedMarkdown(items []Comment) string {
 	return header + sb.String()
 }
 
-func readRegularFileRoot(root *os.Root, local string, maxBytes int64) ([]byte, error) {
-	data, truncated, err := fsatomic.ReadRootFileLimited(root, local, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if truncated {
-		return nil, errReconcileSkip
-	}
-	return data, nil
-}
-
-func safeCommentFence(body string) string {
+// SafeCodeFence returns a Markdown backtick fence strictly longer than any backtick run in body (minimum 3).
+func SafeCodeFence(body string) string {
 	longest := 0
 	run := 0
 	for i := 0; i < len(body); i++ {
 		if body[i] == '`' {
 			run++
-			if run > longest {
-				longest = run
-			}
+			longest = max(longest, run)
 		} else {
 			run = 0
 		}
 	}
-	n := longest + 1
-	if n < 3 {
-		n = 3
-	}
-	return strings.Repeat("`", n)
+	return strings.Repeat("`", max(longest+1, 3))
 }

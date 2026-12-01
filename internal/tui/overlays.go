@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -21,21 +22,7 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.aborted = true
 		return m, tea.Quit
 	case "esc":
-		m.filterMode = false
-		m.filterPersistent = false
-		m.filterQuery = ""
-		m.filterCursor = 0
-		m.rebuildTree()
-		m.syncTreeCursorToSelected()
-		if m.filterHasPrevState {
-			prevVis := m.sidebarVisible()
-			m.activePane = m.filterPrevPane
-			m.showSidebar = m.filterPrevSidebar
-			m.filterHasPrevState = false
-			if prevVis != m.sidebarVisible() {
-				m.rebuildDiffRows()
-			}
-		}
+		m.cancelFilterMode()
 		return m, nil
 	case "down", "ctrl+n":
 		m.moveTreeCursor(1)
@@ -50,7 +37,7 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.moveTreeCursor(-max(1, m.contentHeight()/2))
 		return m, nil
 	case "enter":
-		m.filterMode = false
+		m.mode = modeNone
 		m.filterHasPrevState = false
 		targetIdx := -1
 		if m.treeCursor >= 0 && m.treeCursor < len(m.treeRows) {
@@ -107,7 +94,7 @@ func (m Model) handleGrepKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	if key == "esc" {
-		m.grepMode = false
+		m.mode = modeNone
 		m.grepInputFocused = false
 		return m, nil
 	}
@@ -165,13 +152,28 @@ func (m Model) handleGrepKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.grepInputFocused = true
 		return m, nil
 	case m.keymap.Matches(actQuit, key):
-		m.grepMode = false
+		m.mode = modeNone
 		m.grepInputFocused = false
 		return m, nil
 	case key == "enter":
 		if m.grepCursor >= 0 && m.grepCursor < len(m.grepHits) {
 			hit := m.grepHits[m.grepCursor]
-			m.grepMode = false
+			if m.isReadOnlyScope() && !m.isStaticDiffMode() {
+				if _, err := snapshot.ValidateRelPath(hit.Path); err != nil {
+					m.mode = modeNone
+					m.statusMsg = "Invalid repository-relative path"
+					return m, nil
+				}
+				m.mode = modeNone
+				m.pushJumpPoint()
+				next, cmd := m.switchScope(snapshot.ScopeUncommitted)
+				nm := next.(Model)
+				nm.pendingJumpPath = hit.Path
+				nm.pendingJumpLine = hit.Line
+				nm.statusMsg = fmt.Sprintf("Switched to %s:Changes — opening %s:%d", nm.keymap.Primary(actScopeChanges), filepath.Base(hit.Path), hit.Line)
+				return nm, cmd
+			}
+			m.mode = modeNone
 			m.pushJumpPoint()
 			return m, m.openFileAtLine(hit.Path, hit.Line)
 		}
@@ -186,7 +188,7 @@ func (m Model) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.aborted = true
 		return m, tea.Quit
 	case "esc":
-		m.searchMode = false
+		m.mode = modeNone
 		m.searchQuery = ""
 		m.searchCursor = 0
 		m.searchMatches = nil
@@ -195,22 +197,14 @@ func (m Model) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.rebuildDiffRows()
 		return m, nil
 	case "enter":
-		m.searchMode = false
+		m.mode = modeNone
 		m.rebuildDiffRows()
-		m.computeSearchMatches()
 		if len(m.searchMatches) == 0 {
 			m.statusMsg = fmt.Sprintf("No matches for %q", m.searchQuery)
 			return m, nil
 		}
 		m.searchMatchIdx = 0
-		m.cursorRow = m.searchMatches[0]
-		contextAbove := min(4, max(1, m.contentHeight()/4))
-		m.diffScroll = max(0, m.cursorRow-contextAbove)
-		m.clampCursor()
-		m.statusMsg = fmt.Sprintf(
-			"Match 1/%d for %q (%s/Enter next · %s prev · Esc clear)",
-			len(m.searchMatches), m.searchQuery, m.keymap.Primary(actNextMatch), m.keymap.Primary(actPrevMatch),
-		)
+		m.jumpSearchMatch(0)
 		return m, nil
 	}
 	editTextCursor(&m.searchQuery, &m.searchCursor, msg)
@@ -255,6 +249,38 @@ func (m *Model) jumpSearchMatch(delta int) {
 	)
 }
 
+func (m *Model) resetCommentComposer() {
+	m.mode = modeNone
+	m.commentGeneral = false
+	m.commentEditID = ""
+	m.commentKind = comments.KindIssue
+	m.commentInput = ""
+	m.commentCursor = 0
+	m.commentTarget = nil
+	m.commentEndLine = 0
+	m.commentRangeSnippet = ""
+	m.visualMode = false
+}
+
+func (m *Model) closeCommentsOverlay() {
+	m.commentsSelected = map[string]bool{}
+	m.commentsDeleteConfirmID = ""
+	m.commentsPruneConfirm = false
+	m.mode = modeNone
+}
+
+func (m *Model) closePaletteOverlay() {
+	m.mode = modeNone
+	m.paletteQuery = ""
+	m.paletteCursorPos = 0
+}
+
+func (m *Model) closeBranchPickerOverlay() {
+	m.mode = modeNone
+	m.branchQuery = ""
+	m.branchCursorPos = 0
+}
+
 func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c":
@@ -264,16 +290,7 @@ func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.commentKind = comments.NextKind(m.commentKind)
 		return m, nil
 	case "esc":
-		m.commentMode = false
-		m.commentGeneral = false
-		m.commentEditID = ""
-		m.commentKind = comments.KindIssue
-		m.commentInput = ""
-		m.commentCursor = 0
-		m.commentTarget = nil
-		m.commentEndLine = 0
-		m.commentRangeSnippet = ""
-		m.visualMode = false
+		m.resetCommentComposer()
 		m.statusMsg = "Comment cancelled"
 		return m, nil
 	case "enter":
@@ -284,16 +301,7 @@ func (m Model) handleCommentKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		target := m.commentTarget
 		endLine := m.commentEndLine
 		snippet := m.commentRangeSnippet
-		m.commentMode = false
-		m.commentGeneral = false
-		m.commentEditID = ""
-		m.commentKind = comments.KindIssue
-		m.commentInput = ""
-		m.commentCursor = 0
-		m.commentTarget = nil
-		m.commentEndLine = 0
-		m.commentRangeSnippet = ""
-		m.visualMode = false
+		m.resetCommentComposer()
 		if body == "" {
 			return m, nil
 		}
@@ -368,9 +376,7 @@ func (m Model) handleCommentsListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.statusMsg = "Cleared comment selection"
 			return m, nil
 		}
-		m.commentsDeleteConfirmID = ""
-		m.commentsPruneConfirm = false
-		m.commentsListMode = false
+		m.closeCommentsOverlay()
 		return m, nil
 	case "ctrl+c":
 		m.aborted = true
@@ -386,7 +392,7 @@ func (m Model) handleCommentsListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				)
 				return m, nil
 			}
-			m.commentsListMode = false
+			m.mode = modeNone
 			m.pushJumpPoint()
 			cmd := m.openFileAtLine(c.Path, c.StartLine)
 			// Prefer landing directly on the inline comment row if rendered.
@@ -504,10 +510,7 @@ func (m Model) handleCommentsListKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.keymap.Matches(actCommentsPanel, key) || m.keymap.Matches(actQuit, key) {
-		m.commentsSelected = map[string]bool{}
-		m.commentsDeleteConfirmID = ""
-		m.commentsPruneConfirm = false
-		m.commentsListMode = false
+		m.closeCommentsOverlay()
 		return m, nil
 	}
 	return m, nil
@@ -520,225 +523,113 @@ type paletteAction struct {
 	keywords string
 }
 
-type paletteEntry struct {
-	action  paletteAction
-	enabled func(m Model) bool
-	run     func(m Model) (tea.Model, tea.Cmd)
+type paletteSpec struct {
+	id       string
+	label    string
+	keywords string
+	act      KeyAction // primary shortcut & default dispatchMainAction when run == nil
+	seqAct   KeyAction // optional second action for SeqLabel(act, seqAct)
+	scope    snapshot.Scope
+	enabled  func(Model) bool
+	run      func(Model) (tea.Model, tea.Cmd)
 }
 
-func (m Model) paletteEntries() []paletteEntry {
-	return []paletteEntry{
-		{
-			action:  paletteAction{id: "send-comments", label: "Send Open Comments to Source Pane", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsSend), keywords: "send paste agy claude codex pane comments review submit"},
-			enabled: func(m Model) bool { return m.canComment() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.sendOpenCommentsToPane() },
-		},
-		{
-			action:  paletteAction{id: "comments", label: "Open Comments Panel", shortcut: m.keymap.Primary(actCommentsPanel), keywords: "comments list review preview jump"},
-			enabled: func(m Model) bool { return m.canComment() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actCommentsPanel) },
-		},
-		{
-			action:  paletteAction{id: "add-general-comment", label: "Add General (Overall) Review Comment", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsAddGeneral), keywords: "general overall architecture review comment"},
-			enabled: func(m Model) bool { return m.canComment() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.startGeneralComment() },
-		},
-		{
-			action:  paletteAction{id: "copy-comments", label: "Copy All Open Comments as Markdown", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsCopy), keywords: "copy export markdown agent send comments"},
-			enabled: func(m Model) bool { return m.canComment() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.copyOpenCommentsMarkdown() },
-		},
-		{
-			action:  paletteAction{id: "clean-comments", label: "Prune Sent / Resolved / Stale Comments", shortcut: m.keymap.SeqLabel(actCommentsPanel, actCommentsPrune), keywords: "clean prune clear sent resolved stale comments"},
-			enabled: func(m Model) bool { return m.canComment() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m, m.pruneCompletedCommentsCmd() },
-		},
-		{
-			action:  paletteAction{id: "add-comment", label: "Add Inline Comment on Current Line", shortcut: m.keymap.Primary(actAddComment), keywords: "comment note review"},
-			enabled: func(m Model) bool { return m.canComment() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.startComment() },
-		},
-		{
-			action:  paletteAction{id: "toggle-reviewed", label: "Toggle File Reviewed ✓", shortcut: m.keymap.Primary(actToggleReviewed), keywords: "reviewed viewed check mark file done"},
-			enabled: func(m Model) bool { return m.canReviewMark() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.toggleCurrentFileReviewed() },
-		},
-		{
-			action:  paletteAction{id: "toggle-hide-reviewed", label: "Toggle Hide Reviewed Files ✓", shortcut: m.keymap.Primary(actToggleHideReviewed), keywords: "hide filter unreviewed pending files"},
-			enabled: func(m Model) bool { return m.canReviewMark() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actToggleHideReviewed) },
-		},
-		{
-			action:  paletteAction{id: "cycle-tree-sort", label: "Cycle File Tree Sort (Path / Risk / Churn)", shortcut: m.keymap.Primary(actCycleTreeSort), keywords: "sort order risk churn path sidebar"},
-			enabled: func(m Model) bool { return m.canSortTree() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actCycleTreeSort) },
-		},
-		{
-			action: paletteAction{id: "copy-code", label: "Copy Selected Code (Plain)", shortcut: m.keymap.Primary(actCopyCode), keywords: "copy code snippet plain text"},
-			run:    func(m Model) (tea.Model, tea.Cmd) { return m.copySelectedCode() },
-		},
-		{
-			action: paletteAction{id: "next-change", label: "Jump to Next Change Block", shortcut: m.keymap.Primary(actNextChange), keywords: "next change hunk diff jump"},
-			run:    func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actNextChange) },
-		},
-		{
-			action: paletteAction{id: "prev-change", label: "Jump to Previous Change Block", shortcut: m.keymap.Primary(actPrevChange), keywords: "prev previous change hunk diff jump"},
-			run:    func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actPrevChange) },
-		},
-		{
-			action: paletteAction{id: "search-file", label: "Search in Current File", shortcut: m.keymap.Primary(actSearch), keywords: "find search file"},
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.searchMode = true
-				m.searchCursor = runeLen(m.searchQuery)
-				m.activePane = focusDiff
-				return m, nil
-			},
-		},
-		{
-			action:  paletteAction{id: "search-repo", label: "Search Across Repository", shortcut: m.keymap.Primary(actRepoSearch), keywords: "grep rg find repo global"},
-			enabled: func(m Model) bool { return m.canUseSidebar() },
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.grepMode = true
-				m.grepInputFocused = true
-				m.grepCursorPos = runeLen(m.grepQuery)
-				return m, nil
-			},
-		},
-		{
-			action:  paletteAction{id: "filter-tree", label: "Filter File Tree (Quick Open)", shortcut: m.keymap.Primary(actQuickOpen), keywords: "file tree filter quick open"},
-			enabled: func(m Model) bool { return m.canUseSidebar() },
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.filterPrevPane = m.activePane
-				m.filterPrevSidebar = m.showSidebar
-				m.filterHasPrevState = true
-				m.filterMode = true
-				m.filterPersistent = false
-				m.filterCursor = runeLen(m.filterQuery)
-				m.showSidebar = true
-				m.activePane = focusFiles
-				return m, nil
-			},
-		},
-		{
-			action:  paletteAction{id: "split", label: "Toggle Split / Unified Diff", shortcut: m.keymap.Primary(actToggleSplit), keywords: "split unified side view"},
-			enabled: func(m Model) bool { return m.canToggleSplit() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actToggleSplit) },
-		},
-		{
-			action:  paletteAction{id: "full-context", label: "Toggle Full File / Changed Hunks Only", shortcut: m.keymap.Primary(actToggleFullContext), keywords: "full context hunks diff"},
-			enabled: func(m Model) bool { return m.canToggleFullContext() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actToggleFullContext) },
-		},
-		{
-			action:  paletteAction{id: "wrap", label: "Toggle Soft Line Wrap", shortcut: m.keymap.Primary(actToggleWrap), keywords: "wrap long lines"},
-			enabled: func(m Model) bool { return !m.isSplitActive() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actToggleWrap) },
-		},
-		{
-			action:  paletteAction{id: "tree-mode", label: "Toggle Full Repo Tree / Changed Only", shortcut: m.keymap.Primary(actToggleAllFiles), keywords: "all changed files tree"},
-			enabled: func(m Model) bool { return m.canToggleAllFiles() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actToggleAllFiles) },
-		},
-		{
-			action:  paletteAction{id: "sidebar", label: "Toggle Sidebar Visibility", shortcut: m.keymap.Primary(actToggleSidebar), keywords: "sidebar tree hide show"},
-			enabled: func(m Model) bool { return m.canUseSidebar() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actToggleSidebar) },
-		},
-		{
-			action:  paletteAction{id: "flip-sidebar", label: "Flip Sidebar Left / Right", shortcut: m.keymap.Primary(actFlipSidebar), keywords: "flip sidebar left right"},
-			enabled: func(m Model) bool { return m.canUseSidebar() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actFlipSidebar) },
-		},
-		{
-			action: paletteAction{id: "copy-loc", label: "Copy Current path:line", shortcut: m.keymap.Primary(actCopyLocation), keywords: "copy path line location"},
-			run:    func(m Model) (tea.Model, tea.Cmd) { return m.copyCurrentLocation() },
-		},
-		{
-			action:  paletteAction{id: "editor", label: "Open Current File in $EDITOR", shortcut: m.keymap.Primary(actEdit), keywords: "edit vim nvim editor"},
-			enabled: func(m Model) bool { return m.canOpenEditor() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.openExternalEditor() },
-		},
-		{
-			action:  paletteAction{id: "revert-hunk", label: "Revert Current Hunk", shortcut: m.keymap.Primary(actRevertHunk), keywords: "revert discard undo hunk"},
-			enabled: func(m Model) bool { return m.canRevert() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.revertCurrentHunk() },
-		},
-		{
-			action:  paletteAction{id: "revert-file", label: "Revert Entire File", shortcut: m.keymap.Primary(actRevertFile), keywords: "revert discard undo file"},
-			enabled: func(m Model) bool { return m.canRevert() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.revertCurrentFile() },
-		},
-		{
-			action: paletteAction{id: "reload", label: "Reload Git Diff", shortcut: m.keymap.Primary(actReload), keywords: "reload refresh git diff"},
-			run:    func(m Model) (tea.Model, tea.Cmd) { return m.dispatchMainAction(actReload) },
-		},
-		{
-			action:  paletteAction{id: "scope-uncommitted", label: "Switch Scope: Changes", shortcut: m.keymap.Primary(actScopeChanges), keywords: "uncommitted changes working tree scope"},
-			enabled: func(m Model) bool { return m.reviewFile == "" && !m.isStaticDiffMode() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.switchScope(snapshot.ScopeUncommitted) },
-		},
-		{
-			action:  paletteAction{id: "scope-commit", label: "Switch Scope: Commits (Read-Only)", shortcut: m.keymap.Primary(actScopeCommits), keywords: "commit history log scope"},
-			enabled: func(m Model) bool { return m.reviewFile == "" && !m.isStaticDiffMode() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.switchScope(snapshot.ScopeCommit) },
-		},
-		{
-			action:  paletteAction{id: "scope-branch", label: "Switch Scope: Branch Diff (vs base)", shortcut: m.keymap.Primary(actScopeBranch), keywords: "branch main master pr review scope"},
-			enabled: func(m Model) bool { return m.reviewFile == "" && !m.isStaticDiffMode() },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.switchScope(snapshot.ScopeBranch) },
-		},
-		{
-			action:  paletteAction{id: "select-branch-base", label: "Switch Branch Diff Base Ref (3:Branch)", shortcut: "", keywords: "branch base ref develop main origin compare"},
-			enabled: func(m Model) bool { return m.reviewFile == "" && !m.isStaticDiffMode() },
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.branchPickerMode = true
-				m.branchQuery = ""
-				m.branchCursorPos = 0
-				m.branchCursor = 0
-				m.branchLoading = true
-				return m, loadBranchRefsCmd(m.repoDir)
-			},
-		},
-		{
-			action:  paletteAction{id: "scope-last-turn", label: "Switch Scope: Turns", shortcut: m.keymap.Primary(actScopeTurns), keywords: "turn snapshot agent scope"},
-			enabled: func(m Model) bool { return m.reviewFile == "" && !m.isStaticDiffMode() && len(m.turns) > 0 },
-			run:     func(m Model) (tea.Model, tea.Cmd) { return m.switchScope(snapshot.ScopeLastTurn) },
-		},
-		{
-			action: paletteAction{id: "cycle-diff-theme", label: "Cycle Diff Color Theme", shortcut: "", keywords: "theme color palette diff github catppuccin tokyo nord minimal"},
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.themeCfg.DiffTheme = NextDiffTheme(m.themeCfg.DiffTheme)
-				m.theme = newThemeWithConfig(m.theme.IsDark, m.themeCfg)
-				m.rebuildDiffRows()
-				m.statusMsg = fmt.Sprintf("Diff color theme: %s", m.theme.DiffThemeName)
-				return m, nil
-			},
-		},
-		{
-			action: paletteAction{id: "cycle-icons", label: "Cycle Sidebar Icons (unicode/nerd/none)", keywords: "icons sidebar tree nerd unicode none"},
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.iconMode = NextIconMode(m.iconMode)
-				m.statusMsg = fmt.Sprintf("Sidebar icons: %s", m.iconMode)
-				return m, nil
-			},
-		},
-		{
-			action: paletteAction{id: "help", label: "Show All Shortcuts", shortcut: m.keymap.Primary(actHelp), keywords: "help shortcuts keys"},
-			run: func(m Model) (tea.Model, tea.Cmd) {
-				m.showHelp = true
-				m.helpScroll = 0
-				return m, nil
-			},
-		},
+func canSwitchScope(m Model) bool {
+	return m.reviewFile == "" && !m.isStaticDiffMode()
+}
+
+var paletteSpecs = []paletteSpec{
+	{id: "send-comments", label: "Send Open Comments to Source Pane", keywords: "send paste agy claude codex pane comments review submit", act: actCommentsPanel, seqAct: actCommentsSend, enabled: Model.canComment, run: Model.sendOpenCommentsToPane},
+	{id: "comments", label: "Open Comments Panel", keywords: "comments list review preview jump", act: actCommentsPanel, enabled: Model.canComment},
+	{id: "add-general-comment", label: "Add General (Overall) Review Comment", keywords: "general overall architecture review comment", act: actCommentsPanel, seqAct: actCommentsAddGeneral, enabled: Model.canComment, run: Model.startGeneralComment},
+	{id: "copy-comments", label: "Copy All Open Comments as Markdown", keywords: "copy export markdown agent send comments", act: actCommentsPanel, seqAct: actCommentsCopy, enabled: Model.canComment, run: Model.copyOpenCommentsMarkdown},
+	{id: "clean-comments", label: "Prune Sent / Resolved / Stale Comments", keywords: "clean prune clear sent resolved stale comments", act: actCommentsPanel, seqAct: actCommentsPrune, enabled: Model.canComment, run: func(m Model) (tea.Model, tea.Cmd) { return m, m.pruneCompletedCommentsCmd() }},
+	{id: "add-comment", label: "Add Inline Comment on Current Line", keywords: "comment note review", act: actAddComment, enabled: Model.canComment, run: Model.startComment},
+	{id: "toggle-reviewed", label: "Toggle File Reviewed ✓", keywords: "reviewed viewed check mark file done", act: actToggleReviewed, enabled: Model.canReviewMark, run: Model.toggleCurrentFileReviewed},
+	{id: "toggle-hide-reviewed", label: "Toggle Hide Reviewed Files ✓", keywords: "hide filter unreviewed pending files", act: actToggleHideReviewed, enabled: Model.canReviewMark},
+	{id: "cycle-tree-sort", label: "Cycle File Tree Sort (Path / Risk / Churn)", keywords: "sort order risk churn path sidebar", act: actCycleTreeSort, enabled: Model.canSortTree},
+	{id: "copy-code", label: "Copy Selected Code (Plain)", keywords: "copy code snippet plain text", act: actCopyCode, run: Model.copySelectedCode},
+	{id: "next-change", label: "Jump to Next Change Block", keywords: "next change hunk diff jump", act: actNextChange},
+	{id: "prev-change", label: "Jump to Previous Change Block", keywords: "prev previous change hunk diff jump", act: actPrevChange},
+	{id: "search-file", label: "Search in Current File", keywords: "find search file", act: actSearch, run: func(m Model) (tea.Model, tea.Cmd) {
+		m.mode = modeSearch
+		m.searchCursor = utf8.RuneCountInString(m.searchQuery)
+		m.activePane = focusDiff
+		return m, nil
+	}},
+	{id: "search-repo", label: "Search Across Repository", keywords: "grep rg find repo global", act: actRepoSearch, enabled: Model.canUseSidebar, run: func(m Model) (tea.Model, tea.Cmd) {
+		m.mode = modeGrep
+		m.grepInputFocused = true
+		m.grepCursorPos = utf8.RuneCountInString(m.grepQuery)
+		return m, nil
+	}},
+	{id: "filter-tree", label: "Filter File Tree (Quick Open)", keywords: "file tree filter quick open", act: actQuickOpen, enabled: Model.canUseSidebar, run: func(m Model) (tea.Model, tea.Cmd) {
+		m.openQuickOpen()
+		return m, nil
+	}},
+	{id: "split", label: "Toggle Split / Unified Diff", keywords: "split unified side view", act: actToggleSplit, enabled: Model.canToggleSplit},
+	{id: "full-context", label: "Toggle Full File / Changed Hunks Only", keywords: "full context hunks diff", act: actToggleFullContext, enabled: Model.canToggleFullContext},
+	{id: "wrap", label: "Toggle Soft Line Wrap", keywords: "wrap long lines", act: actToggleWrap, enabled: func(m Model) bool { return !m.isSplitActive() }},
+	{id: "tree-mode", label: "Toggle Full Repo Tree / Changed Only", keywords: "all changed files tree", act: actToggleAllFiles, enabled: Model.canToggleAllFiles},
+	{id: "sidebar", label: "Toggle Sidebar Visibility", keywords: "sidebar tree hide show", act: actToggleSidebar, enabled: Model.canUseSidebar},
+	{id: "flip-sidebar", label: "Flip Sidebar Left / Right", keywords: "flip sidebar left right", act: actFlipSidebar, enabled: Model.canUseSidebar},
+	{id: "copy-loc", label: "Copy Current path:line", keywords: "copy path line location", act: actCopyLocation, run: Model.copyCurrentLocation},
+	{id: "editor", label: "Open Current File in $EDITOR", keywords: "edit vim nvim editor", act: actEdit, enabled: Model.canOpenEditor, run: Model.openExternalEditor},
+	{id: "revert-hunk", label: "Revert Current Hunk", keywords: "revert discard undo hunk", act: actRevertHunk, enabled: Model.canRevert, run: Model.revertCurrentHunk},
+	{id: "revert-file", label: "Revert Entire File", keywords: "revert discard undo file", act: actRevertFile, enabled: Model.canRevert, run: Model.revertCurrentFile},
+	{id: "reload", label: "Reload Git Diff", keywords: "reload refresh git diff", act: actReload},
+	{id: "scope-uncommitted", label: "Switch Scope: Changes", keywords: "uncommitted changes working tree scope", act: actScopeChanges, scope: snapshot.ScopeUncommitted, enabled: canSwitchScope},
+	{id: "scope-commit", label: "Switch Scope: Commits (Read-Only)", keywords: "commit history log scope", act: actScopeCommits, scope: snapshot.ScopeCommit, enabled: canSwitchScope},
+	{id: "scope-branch", label: "Switch Scope: Branch Diff (vs base)", keywords: "branch main master pr review scope", act: actScopeBranch, scope: snapshot.ScopeBranch, enabled: canSwitchScope},
+	{id: "select-branch-base", label: "Switch Branch Diff Base Ref (3:Branch)", keywords: "branch base ref develop main origin compare", enabled: canSwitchScope, run: func(m Model) (tea.Model, tea.Cmd) {
+		m.mode = modeBranchPicker
+		m.branchQuery = ""
+		m.branchCursorPos = 0
+		m.branchCursor = 0
+		m.branchLoading = true
+		return m, loadBranchRefsCmd(m.repoDir)
+	}},
+	{id: "scope-last-turn", label: "Switch Scope: Turns", keywords: "turn snapshot agent scope", act: actScopeTurns, scope: snapshot.ScopeLastTurn, enabled: func(m Model) bool { return canSwitchScope(m) && len(m.turns) > 0 }},
+	{id: "cycle-diff-theme", label: "Cycle Diff Color Theme", keywords: "theme color palette diff github catppuccin tokyo nord minimal", run: func(m Model) (tea.Model, tea.Cmd) {
+		m.themeCfg.DiffTheme = NextDiffTheme(m.themeCfg.DiffTheme)
+		m.theme = newThemeWithConfig(m.theme.IsDark, m.themeCfg)
+		m.rebuildDiffRows()
+		m.statusMsg = fmt.Sprintf("Diff color theme: %s", m.theme.DiffThemeName)
+		return m, nil
+	}},
+	{id: "cycle-icons", label: "Cycle Sidebar Icons (unicode/nerd/none)", keywords: "icons sidebar tree nerd unicode none", run: func(m Model) (tea.Model, tea.Cmd) {
+		m.iconMode = NextIconMode(m.iconMode)
+		m.statusMsg = fmt.Sprintf("Sidebar icons: %s", m.iconMode)
+		return m, nil
+	}},
+	{id: "help", label: "Show All Shortcuts", keywords: "help shortcuts keys", act: actHelp, run: func(m Model) (tea.Model, tea.Cmd) {
+		m.mode = modeHelp
+		m.helpScroll = 0
+		return m, nil
+	}},
+}
+
+func (s paletteSpec) shortcut(km Keymap) string {
+	if s.seqAct != actNone {
+		return km.SeqLabel(s.act, s.seqAct)
 	}
+	if s.act != actNone {
+		return km.Primary(s.act)
+	}
+	return ""
 }
 
 func (m Model) availablePaletteActions() []paletteAction {
-	entries := m.paletteEntries()
-	actions := make([]paletteAction, 0, len(entries))
-	for _, entry := range entries {
-		if entry.enabled == nil || entry.enabled(m) {
-			actions = append(actions, entry.action)
+	actions := make([]paletteAction, 0, len(paletteSpecs))
+	for i := range paletteSpecs {
+		s := &paletteSpecs[i]
+		if s.enabled == nil || s.enabled(m) {
+			actions = append(actions, paletteAction{
+				id:       s.id,
+				label:    s.label,
+				shortcut: s.shortcut(m.keymap),
+				keywords: s.keywords,
+			})
 		}
 	}
 	return actions
@@ -756,7 +647,7 @@ func (m Model) filteredPaletteActions() []paletteAction {
 		hay := strings.ToLower(a.label + " " + a.shortcut + " " + a.keywords)
 		if strings.Contains(hay, q) {
 			exact = append(exact, a)
-		} else if fuzzyMatch(strings.ToLower(a.label), q) {
+		} else if fuzzyMatchFold(a.label, q) {
 			fuzzy = append(fuzzy, a)
 		}
 	}
@@ -768,17 +659,13 @@ func (m Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch key {
 	case "esc":
-		m.paletteMode = false
-		m.paletteQuery = ""
-		m.paletteCursorPos = 0
+		m.closePaletteOverlay()
 		return m, nil
 	case "ctrl+c":
 		m.aborted = true
 		return m, tea.Quit
 	case "enter":
-		m.paletteMode = false
-		m.paletteQuery = ""
-		m.paletteCursorPos = 0
+		m.closePaletteOverlay()
 		if m.paletteCursor >= 0 && m.paletteCursor < len(items) {
 			return m.executePaletteAction(items[m.paletteCursor].id)
 		}
@@ -794,10 +681,21 @@ func (m Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) executePaletteAction(id string) (tea.Model, tea.Cmd) {
-	for _, entry := range m.paletteEntries() {
-		if entry.action.id == id && entry.run != nil {
-			return entry.run(m)
+	for i := range paletteSpecs {
+		s := &paletteSpecs[i]
+		if s.id != id {
+			continue
 		}
+		if s.run != nil {
+			return s.run(m)
+		}
+		if s.scope != "" {
+			return m.switchScope(s.scope)
+		}
+		if s.act != actNone {
+			return m.dispatchMainAction(s.act)
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -837,8 +735,6 @@ func renderSelectableRow(row string, innerW int, selected bool, theme Theme) str
 	return lipgloss.NewStyle().Background(theme.SelectBg).Foreground(theme.TextPrimary).Bold(true).Render(row)
 }
 
-// handleOverlayClick maps a left mouse click inside an active list overlay
-// to selecting or activating (when clicking the already-selected row) that item.
 func overlayScrollWindow(cursor, total, listH int) (int, int) {
 	if total <= 0 || listH <= 0 {
 		return 0, 0
@@ -961,7 +857,7 @@ func (m Model) composeModalOverBase(base, modal string, rect modalRect, bodyH in
 	return out
 }
 
-func (m Model) handleModalListClick(rect modalRect, x, y, count int, cursor *int) (outside, hit, activate bool) {
+func (m Model) handleModalListClick(rect modalRect, x, y, hdrLines, footerLines, count int, cursor *int) (outside, hit, activate bool) {
 	if m.isOutsideModal(rect, x, y) {
 		return true, false, false
 	}
@@ -969,9 +865,9 @@ func (m Model) handleModalListClick(rect modalRect, x, y, count int, cursor *int
 	if m.isCompact() {
 		borderY = 0
 	}
-	listTop := m.overlayHeaderLines() + rect.y + borderY + 3
+	listTop := m.overlayHeaderLines() + rect.y + borderY + hdrLines
 	rel := y - listTop
-	listH := max(1, rect.innerH-3)
+	listH := max(1, rect.innerH-hdrLines-footerLines)
 	start, _ := overlayScrollWindow(*cursor, count, listH)
 	idx := start + rel
 	if rel >= 0 && idx >= 0 && idx < count && rel < listH {
@@ -984,43 +880,40 @@ func (m Model) handleModalListClick(rect modalRect, x, y, count int, cursor *int
 	return false, false, false
 }
 
+// handleOverlayClick maps a left mouse click inside an active list overlay
+// to selecting or activating (when clicking the already-selected row) that item.
 func (m Model) handleOverlayClick(x, y int) (tea.Model, tea.Cmd) {
 	h := m.contentHeight()
-	if m.paletteMode {
+	switch m.mode {
+	case modePalette:
 		rect := m.modalBoxRect(modalPalette, h)
 		items := m.filteredPaletteActions()
-		outside, _, activate := m.handleModalListClick(rect, x, y, len(items), &m.paletteCursor)
+		outside, _, activate := m.handleModalListClick(rect, x, y, 3, 0, len(items), &m.paletteCursor)
 		if outside {
-			m.paletteMode = false
-			m.paletteQuery = ""
-			m.paletteCursorPos = 0
+			m.closePaletteOverlay()
 			return m, nil
 		}
 		if activate {
 			return m.handlePaletteKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		return m, nil
-	}
-	if m.branchPickerMode {
+	case modeBranchPicker:
 		rect := m.modalBoxRect(modalBranchPicker, h)
 		items := m.filteredBranchRefs()
-		outside, _, activate := m.handleModalListClick(rect, x, y, len(items), &m.branchCursor)
+		outside, _, activate := m.handleModalListClick(rect, x, y, 3, 0, len(items), &m.branchCursor)
 		if outside {
-			m.branchPickerMode = false
-			m.branchQuery = ""
-			m.branchCursorPos = 0
+			m.closeBranchPickerOverlay()
 			return m, nil
 		}
 		if activate {
 			return m.handleBranchPickerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		return m, nil
-	}
-	if m.grepMode {
+	case modeGrep:
 		rect := m.modalBoxRect(modalGrep, h)
-		outside, hit, activate := m.handleModalListClick(rect, x, y, len(m.grepHits), &m.grepCursor)
+		outside, hit, activate := m.handleModalListClick(rect, x, y, 3, 0, len(m.grepHits), &m.grepCursor)
 		if outside {
-			m.grepMode = false
+			m.mode = modeNone
 			m.grepInputFocused = false
 			return m, nil
 		}
@@ -1031,36 +924,18 @@ func (m Model) handleOverlayClick(x, y int) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
-	}
-	if m.commentsListMode {
+	case modeCommentsList:
 		rect := m.modalBoxRect(modalComments, h)
-		if m.isOutsideModal(rect, x, y) {
-			m.commentsSelected = map[string]bool{}
-			m.commentsDeleteConfirmID = ""
-			m.commentsPruneConfirm = false
-			m.commentsListMode = false
-			return m, nil
-		}
-		borderY := 1
-		if m.isCompact() {
-			borderY = 0
-		}
 		items := m.filteredComments()
 		hdrCount := len(m.commentsOverlayHeaderLines(rect.innerW))
 		previewH := len(m.commentsPreviewLines(items, rect.innerH, rect.innerW))
-		listTop := m.overlayHeaderLines() + rect.y + borderY + hdrCount
-		listH := max(1, rect.innerH-hdrCount-previewH)
-		rel := y - listTop
-		if rel < 0 || rel >= listH {
+		outside, _, activate := m.handleModalListClick(rect, x, y, hdrCount, previewH, len(items), &m.commentsCursor)
+		if outside {
+			m.closeCommentsOverlay()
 			return m, nil
 		}
-		start, _ := overlayScrollWindow(m.commentsCursor, len(items), listH)
-		idx := start + rel
-		if idx >= 0 && idx < len(items) {
-			if idx == m.commentsCursor {
-				return m.handleCommentsListKey(tea.KeyPressMsg{Code: tea.KeyEnter})
-			}
-			m.commentsCursor = idx
+		if activate {
+			return m.handleCommentsListKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		return m, nil
 	}
@@ -1080,16 +955,45 @@ func clampIndex(idx, n int) int {
 	return idx
 }
 
+func (m Model) renderModalPromptHeader(rect modalRect, titleText, promptLabel, query string, cursorPos int, showCursor bool, suffix string) ([]string, *tea.Cursor) {
+	innerW := rect.innerW
+	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(titleText)
+	prefixW := 1 + ansi.StringWidth(promptLabel)
+	availW := max(8, innerW-prefixW-ansi.StringWidth(suffix))
+	queryRendered := ansi.Truncate(query, availW, "…")
+	var cursor *tea.Cursor
+	if showCursor {
+		visible, cursorCol := sliceTextWindow(query, cursorPos, availW)
+		queryRendered = visible
+		borderX, borderY := 1, 1
+		if m.isCompact() {
+			borderX, borderY = 0, 0
+		}
+		x := rect.x + borderX + prefixW + cursorCol
+		if m.width > 0 {
+			x = min(max(0, m.width-1), x)
+		}
+		cursor = newBarCursor(x, rect.y+borderY+1)
+	}
+	prompt := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(promptLabel) +
+		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(queryRendered)
+	if suffix != "" {
+		prompt += lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(suffix)
+	}
+	return []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(prompt, innerW, "…"), ""}, cursor
+}
+
 func (m Model) renderGrepOverlay(h int) (string, *tea.Cursor) {
-	rect := m.modalBoxRect(modalGrep, h)
+	return m.renderGrepOverlayRect(m.modalBoxRect(modalGrep, h))
+}
+
+func (m Model) renderGrepOverlayRect(rect modalRect) (string, *tea.Cursor) {
 	innerW := rect.innerW
 	closeHint := "Esc close"
 	if m.keymap.IsEnabled(actQuit) {
 		closeHint = fmt.Sprintf("Esc/%s close", m.keymap.Primary(actQuit))
 	}
-	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		fmt.Sprintf(" Repo Search (%s)  (Enter search/open · Tab toggle input/list · ↑/↓/%s move · %s)", m.keymap.Primary(actRepoSearch), m.keymap.PairSlash(actDown, actUp), closeHint),
-	)
+	titleText := fmt.Sprintf(" Repo Search (%s)  (Enter search/open · Tab toggle input/list · ↑/↓/%s move · %s)", m.keymap.Primary(actRepoSearch), m.keymap.PairSlash(actDown, actUp), closeHint)
 	countSuffix := fmt.Sprintf("   (%d matches)", len(m.grepHits))
 	switch {
 	case m.grepLoading:
@@ -1097,28 +1001,7 @@ func (m Model) renderGrepOverlay(h int) (string, *tea.Cursor) {
 	case m.grepTruncated:
 		countSuffix = fmt.Sprintf("   (%d+ matches, truncated)", len(m.grepHits))
 	}
-	promptPrefix := " Query > "
-	availQueryW := max(8, innerW-ansi.StringWidth(promptPrefix)-ansi.StringWidth(countSuffix))
-	queryRendered := ansi.Truncate(m.grepQuery, availQueryW, "…")
-	var cursor *tea.Cursor
-	if m.grepInputFocused {
-		visible, cursorCol := sliceTextWindow(m.grepQuery, m.grepCursorPos, availQueryW)
-		queryRendered = visible
-		borderX, borderY := 1, 1
-		if m.isCompact() {
-			borderX, borderY = 0, 0
-		}
-		x := rect.x + borderX + ansi.StringWidth(promptPrefix) + cursorCol
-		if m.width > 0 {
-			x = min(max(0, m.width-1), x)
-		}
-		cursor = newBarCursor(x, rect.y+borderY+1)
-	}
-	prompt := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("Query > ") +
-		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(queryRendered) +
-		lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(countSuffix)
-
-	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(prompt, innerW, "…"), ""}
+	lines, cursor := m.renderModalPromptHeader(rect, titleText, "Query > ", m.grepQuery, m.grepCursorPos, m.grepInputFocused, countSuffix)
 	listH := max(1, rect.innerH-3)
 	switch {
 	case m.grepLoading:
@@ -1204,12 +1087,7 @@ func (m Model) commentsOverlayHeaderLines(innerW int) []string {
 	if ansi.StringWidth(rawHints)+2 <= innerW {
 		out = append(out, hintStyle.Render("  "+rawHints))
 	} else {
-		wrapped := ansi.Wordwrap(rawHints, max(16, innerW-2), "")
-		parts := strings.Split(wrapped, "\n")
-		if len(parts) > 2 {
-			parts = append(parts[:1], ansi.Truncate(strings.Join(parts[1:], " "), max(16, innerW-2), "…"))
-		}
-		for _, p := range parts {
+		for _, p := range wrapClampedLines(rawHints, max(16, innerW-2), 2) {
 			out = append(out, hintStyle.Render("  "+strings.TrimSpace(p)))
 		}
 	}
@@ -1230,12 +1108,7 @@ func (m Model) commentsPreviewLines(items []comments.Comment, h, innerW int) []s
 		" " + selKindBadge
 
 	bodyW := max(12, innerW-3)
-	sanBody := sanitizeSingleLine(sel.Body)
-	bodyWrapped := strings.Split(ansi.Wordwrap(sanBody, bodyW, ""), "\n")
-	if len(bodyWrapped) > 3 {
-		tail := strings.Join(bodyWrapped[2:], " ")
-		bodyWrapped = append(bodyWrapped[:2], ansi.Truncate(tail, bodyW, "…"))
-	}
+	bodyWrapped := wrapClampedLines(sanitizeSingleLine(sel.Body), bodyW, 3)
 
 	previewLines := []string{divider, ansi.Truncate(previewHeader, innerW, "…")}
 	bodyStyle := lipgloss.NewStyle().Foreground(m.theme.TextPrimary)
@@ -1261,8 +1134,11 @@ func (m Model) commentsPreviewLines(items []comments.Comment, h, innerW int) []s
 }
 
 func (m Model) renderCommentsOverlay(h int) string {
+	return m.renderCommentsOverlayRect(m.modalBoxRect(modalComments, h))
+}
+
+func (m Model) renderCommentsOverlayRect(rect modalRect) string {
 	items := m.filteredComments()
-	rect := m.modalBoxRect(modalComments, h)
 	innerW := rect.innerW
 	lines := m.commentsOverlayHeaderLines(innerW)
 	previewLines := m.commentsPreviewLines(items, rect.innerH, innerW)
@@ -1277,20 +1153,11 @@ func (m Model) renderCommentsOverlay(h int) string {
 		start, end := overlayScrollWindow(m.commentsCursor, len(items), listH)
 		for i := start; i < end; i++ {
 			c := items[i]
-			badgeColor := m.theme.StatusMod
-			switch c.Status {
-			case comments.StatusSent:
-				badgeColor = m.theme.Accent
-			case comments.StatusResolved:
-				badgeColor = m.theme.StatusAdd
-			case comments.StatusStale:
-				badgeColor = m.theme.StatusDel
-			}
 			checkBox := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("[ ]")
 			if m.commentsSelected[c.ID] {
 				checkBox = lipgloss.NewStyle().Foreground(m.theme.StatusAdd).Bold(true).Render("[✓]")
 			}
-			badge := lipgloss.NewStyle().Foreground(badgeColor).Bold(true).Width(10).Render("[" + string(c.Status) + "]")
+			badge := lipgloss.NewStyle().Foreground(m.commentStatusColor(c.Status)).Bold(true).Width(10).Render("[" + string(c.Status) + "]")
 			k := comments.NormalizeKind(c.Kind)
 			kindBadge := lipgloss.NewStyle().Foreground(m.commentKindColor(k)).Bold(true).Render("[" + string(k) + "]")
 			loc := sanitizeSingleLine(formatCommentLoc(c))
@@ -1308,29 +1175,11 @@ func (m Model) renderCommentsOverlay(h int) string {
 	return m.renderModalBox(lines, rect)
 }
 
-func (m Model) renderPaletteOverlay(h int) (string, *tea.Cursor) {
+func (m Model) renderPaletteOverlay(rect modalRect) (string, *tea.Cursor) {
 	items := m.filteredPaletteActions()
-	rect := m.modalBoxRect(modalPalette, h)
 	innerW := rect.innerW
-	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		fmt.Sprintf(" Command Palette (%s)  (type to filter · ↑/↓ move · Enter run · Esc close)", m.keymap.Primary(actCommandPalette)),
-	)
-	availPromptW := max(8, innerW-3)
-	visible, cursorCol := sliceTextWindow(m.paletteQuery, m.paletteCursorPos, availPromptW)
-	prompt := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("> ") +
-		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(visible)
-
-	borderX, borderY := 1, 1
-	if m.isCompact() {
-		borderX, borderY = 0, 0
-	}
-	x := rect.x + borderX + 3 + cursorCol
-	if m.width > 0 {
-		x = min(max(0, m.width-1), x)
-	}
-	cursor := newBarCursor(x, rect.y+borderY+1)
-
-	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(prompt, innerW, "…"), ""}
+	titleText := fmt.Sprintf(" Command Palette (%s)  (type to filter · ↑/↓ move · Enter run · Esc close)", m.keymap.Primary(actCommandPalette))
+	lines, cursor := m.renderModalPromptHeader(rect, titleText, "> ", m.paletteQuery, m.paletteCursorPos, true, "")
 	listH := max(1, rect.innerH-3)
 	start, end := overlayScrollWindow(m.paletteCursor, len(items), listH)
 
@@ -1357,7 +1206,7 @@ func (m Model) filteredBranchRefs() []string {
 	}
 	out := make([]string, 0, len(all))
 	for _, ref := range all {
-		if strings.Contains(strings.ToLower(ref), q) || fuzzyMatch(strings.ToLower(ref), q) {
+		if fuzzyMatchFold(ref, q) {
 			out = append(out, ref)
 		}
 	}
@@ -1365,9 +1214,7 @@ func (m Model) filteredBranchRefs() []string {
 }
 
 func (m Model) applyBranchBaseSelection(chosen string) (tea.Model, tea.Cmd) {
-	m.branchPickerMode = false
-	m.branchQuery = ""
-	m.branchCursorPos = 0
+	m.closeBranchPickerOverlay()
 
 	if chosen == autoBranchBaseEntry {
 		m.branchBase = ""
@@ -1391,9 +1238,7 @@ func (m Model) handleBranchPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch key {
 	case "esc":
-		m.branchPickerMode = false
-		m.branchQuery = ""
-		m.branchCursorPos = 0
+		m.closeBranchPickerOverlay()
 		return m, nil
 	case "ctrl+c":
 		m.aborted = true
@@ -1405,7 +1250,7 @@ func (m Model) handleBranchPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if q := strings.TrimSpace(m.branchQuery); q != "" {
 			return m.applyBranchBaseSelection(q)
 		}
-		m.branchPickerMode = false
+		m.mode = modeNone
 		return m, nil
 	}
 	if stepListCursor(&m.branchCursor, len(items), key, m.keymap, m.contentHeight()/2, false) {
@@ -1417,33 +1262,15 @@ func (m Model) handleBranchPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) renderBranchPickerOverlay(h int) (string, *tea.Cursor) {
+func (m Model) renderBranchPickerOverlay(rect modalRect) (string, *tea.Cursor) {
 	items := m.filteredBranchRefs()
-	rect := m.modalBoxRect(modalBranchPicker, h)
 	innerW := rect.innerW
 	curLabel := "auto"
 	if m.branchBase != "" {
 		curLabel = m.branchBase
 	}
-	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(
-		fmt.Sprintf(" Switch Branch Base (current: %s)  (type ref · ↑/↓ move · Enter apply · Esc close)", sanitizeSingleLine(curLabel)),
-	)
-	availPromptW := max(8, innerW-8)
-	visible, cursorCol := sliceTextWindow(m.branchQuery, m.branchCursorPos, availPromptW)
-	prompt := " " + lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("Base > ") +
-		lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(visible)
-
-	borderX, borderY := 1, 1
-	if m.isCompact() {
-		borderX, borderY = 0, 0
-	}
-	x := rect.x + borderX + 8 + cursorCol
-	if m.width > 0 {
-		x = min(max(0, m.width-1), x)
-	}
-	cursor := newBarCursor(x, rect.y+borderY+1)
-
-	lines := []string{ansi.Truncate(title, innerW, "…"), ansi.Truncate(prompt, innerW, "…"), ""}
+	titleText := fmt.Sprintf(" Switch Branch Base (current: %s)  (type ref · ↑/↓ move · Enter apply · Esc close)", sanitizeSingleLine(curLabel))
+	lines, cursor := m.renderModalPromptHeader(rect, titleText, "Base > ", m.branchQuery, m.branchCursorPos, true, "")
 	listH := max(1, rect.innerH-3)
 	switch {
 	case m.branchLoading && len(items) == 0:
@@ -1553,8 +1380,7 @@ func (m *Model) scrollHelp(delta int) {
 	}
 }
 
-func (m Model) renderHelpOverlay(h int) string {
-	rect := m.modalBoxRect(modalHelp, h)
+func (m Model) renderHelpOverlay(rect modalRect) string {
 	innerW := rect.innerW
 	body := m.helpBodyLines()
 	bodyH := max(1, rect.innerH-2)

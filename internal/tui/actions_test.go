@@ -40,7 +40,13 @@ func TestReviewedPersistenceScopeIsolationAndVisibleOrderNavigation(t *testing.T
 	}
 
 	m := newModel(Options{RepoDir: repo, Scope: snapshot.ScopeUncommitted})
-	loaded := loadDiffCmdWithRange(0, repo, snapshot.ScopeUncommitted, "", "", -1, "", "", m.commentStore, "", nil, true, false)()
+	loaded := loadDiffCmdWithRange(diffLoadParams{
+		repoDir:      repo,
+		scope:        snapshot.ScopeUncommitted,
+		turnIdx:      -1,
+		store:        m.commentStore,
+		loadReviewed: true,
+	})()
 	next, _ := m.Update(loaded)
 	m = next.(Model)
 
@@ -62,7 +68,13 @@ func TestReviewedPersistenceScopeIsolationAndVisibleOrderNavigation(t *testing.T
 	}
 
 	m2 := newModel(Options{RepoDir: repo, Scope: snapshot.ScopeUncommitted})
-	loaded2 := loadDiffCmdWithRange(0, repo, snapshot.ScopeUncommitted, "", "", -1, "", "", m2.commentStore, "", nil, m2.shouldLoadReviewed(), false)()
+	loaded2 := loadDiffCmdWithRange(diffLoadParams{
+		repoDir:      repo,
+		scope:        snapshot.ScopeUncommitted,
+		turnIdx:      -1,
+		store:        m2.commentStore,
+		loadReviewed: m2.shouldLoadReviewed(),
+	})()
 	next, _ = m2.Update(loaded2)
 	m2 = next.(Model)
 	if !m2.isFileReviewed("a.go") {
@@ -248,7 +260,7 @@ func TestStartCommentMixedDelAddPrefersNewSideAndLexerCache(t *testing.T) {
 	m.cursorRow = 3
 	next, _ := m.Update(tea.KeyPressMsg{Text: "c"})
 	m = next.(Model)
-	if !m.commentMode || m.commentTarget == nil {
+	if m.mode != modeComment || m.commentTarget == nil {
 		t.Fatalf("expected commentMode open")
 	}
 	if m.commentTarget.Kind != snapshot.LineAdd || m.commentTarget.NewLine != 1 || m.commentEndLine != 2 {

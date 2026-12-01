@@ -76,9 +76,7 @@ func WithLockContext(ctx context.Context, lockPath string, fn func() error) erro
 				return fmt.Errorf("waiting for flock on %q: %w", lockPath, ctx.Err())
 			case <-time.After(backoff):
 			}
-			if backoff < maxBackoff {
-				backoff = min(maxBackoff, backoff*2)
-			}
+			backoff = min(maxBackoff, backoff*2)
 			continue
 		}
 		return fmt.Errorf("acquiring flock on %q: %w", lockPath, flockErr)

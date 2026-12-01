@@ -18,6 +18,9 @@ const (
 	AgentCodex  Agent = "codex"
 )
 
+// AllAgents lists all supported coding agents in default install order.
+var AllAgents = []Agent{AgentAgy, AgentClaude, AgentCodex}
+
 // Event identifies a normalized turn lifecycle event.
 type Event string
 
@@ -36,10 +39,8 @@ type Request struct {
 
 // Handle processes a single hook event and updates the temporary worktree snapshot.
 func Handle(ctx context.Context, req Request) error {
-	switch req.Agent {
-	case AgentAgy, AgentClaude, AgentCodex:
-	default:
-		return fmt.Errorf("unsupported agent %q (supported: agy, claude, codex)", req.Agent)
+	if _, err := specForAgent(req.Agent); err != nil {
+		return err
 	}
 
 	switch req.Event {

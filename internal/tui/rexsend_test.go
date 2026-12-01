@@ -206,7 +206,7 @@ func TestViewNativeCursorAcrossInputModes(t *testing.T) {
 	}
 
 	// 1. Search mode with CJK input tracks display width (4 cols for "你好", after " Find > " = 8 cols).
-	m.searchMode = true
+	m.mode = modeSearch
 	m.searchQuery = "你好abc"
 	m.searchCursor = 2
 	vSearch := m.View()
@@ -223,10 +223,10 @@ func TestViewNativeCursorAcrossInputModes(t *testing.T) {
 		t.Fatalf("expected nil cursor when unfocused, got %+v", vBlur.Cursor)
 	}
 	m.focused = true
-	m.searchMode = false
+	m.mode = modeNone
 
 	// 2. Command Palette (centered modal rect + border 1,1 + header 2; prompt " > " -> X=rect.x+4+len).
-	m.paletteMode = true
+	m.mode = modePalette
 	m.paletteQuery = "sp"
 	m.paletteCursorPos = 2
 	palRect := m.modalBoxRect(modalPalette, m.contentHeight())
@@ -236,10 +236,10 @@ func TestViewNativeCursorAcrossInputModes(t *testing.T) {
 	if vPal.Cursor == nil || vPal.Cursor.Shape != tea.CursorBar || vPal.Cursor.X != wantPalX || vPal.Cursor.Y != wantPalY {
 		t.Fatalf("unexpected palette cursor: got %+v want (%d,%d)", vPal.Cursor, wantPalX, wantPalY)
 	}
-	m.paletteMode = false
+	m.mode = modeNone
 
 	// 3. Repo Search: cursor shows inside floating modal while input focused and hides when navigating results list.
-	m.grepMode = true
+	m.mode = modeGrep
 	m.grepInputFocused = true
 	m.grepQuery = "fn"
 	m.grepCursorPos = 2
@@ -350,6 +350,7 @@ func TestParseIdleShellNameAvoidsArgPathFalsePositive(t *testing.T) {
 func TestDeliverTextToSourcePaneSplitFocusAndBusyAgent(t *testing.T) {
 	binDir := t.TempDir()
 	stateFlag := filepath.Join(t.TempDir(), "state")
+	minimizeFlag := filepath.Join(t.TempDir(), "minimized")
 	if err := os.WriteFile(stateFlag, []byte("idle"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +358,11 @@ func TestDeliverTextToSourcePaneSplitFocusAndBusyAgent(t *testing.T) {
 cmd="$1"
 shift
 if [ "$cmd" = "api" ]; then
+  case "$*" in
+    *session.set_layer_state*|*session.focus_block*)
+      printf '%s\n' "$*" >> "` + minimizeFlag + `"
+      ;;
+  esac
   printf '{"windows":[{"window_id":"w1","layers":[{"kind":"tiled","layer_id":"l1","blocks":[{"block_id":"blk-self"},{"block_id":"blk-agent"}]}]}]}\n'
   exit 0
 fi
@@ -415,8 +421,12 @@ exit 0
 	if !ok || !calledAfterPaste || !strings.Contains(done.status, "press Enter to send") || strings.Contains(done.status, "Cmd+Shift+F") {
 		t.Fatalf("unexpected split-mode status: %+v (calledAfterPaste=%v)", msg, calledAfterPaste)
 	}
+	if _, statErr := os.Stat(minimizeFlag); statErr != nil {
+		t.Fatalf("expected non-busy send to invoke minimize/focus API call, stat err: %v", statErr)
+	}
 
-	// Busy working agent: keepOverlay=true and afterPaste skipped so comments stay [open].
+	// Busy working agent: keepOverlay=true, afterPaste skipped, and panel NOT minimized/blurred.
+	_ = os.Remove(minimizeFlag)
 	if err := os.WriteFile(stateFlag, []byte("working"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -425,6 +435,9 @@ exit 0
 	done, ok = msg.(actionDoneMsg)
 	if !ok || !done.keepOverlay || calledAfterPaste || !strings.Contains(done.status, "kept open") {
 		t.Fatalf("expected busy agent to set keepOverlay and skip afterPaste, got %+v (calledAfterPaste=%v)", msg, calledAfterPaste)
+	}
+	if data, statErr := os.ReadFile(minimizeFlag); statErr == nil {
+		t.Fatalf("expected busy agent send NOT to minimize/focus away from rexlens, got API calls: %s", string(data))
 	}
 }
 
