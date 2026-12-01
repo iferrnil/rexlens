@@ -29,7 +29,15 @@
 
 **支持平台：** macOS 与 Linux（`amd64` / `arm64`）。**依赖：** Git（源码编译需 Go **1.26+**，`Ctrl+G` 可选 `rg`）。
 
-### Rex 终端
+### 一键安装（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iferrnil/rexlens/main/install.sh | sh
+```
+
+自动校验 SHA-256 并安装预编译二进制到 `~/.local/bin/rexlens` 及 Rex 插件到 `~/.config/rex/plugins/rexlens.lua`（可选环境变量：`REXLENS_VERSION=v0.1.0`、`REXLENS_INSTALL_DIR=...`、`REXLENS_NO_REX_PLUGIN=1`）。
+
+或从源码编译安装：
 
 ```bash
 git clone https://github.com/iferrnil/rexlens.git
@@ -37,7 +45,9 @@ cd rexlens
 make install
 ```
 
-或从 [GitHub Releases](https://github.com/iferrnil/rexlens/releases) 下载预编译包，将 `rexlens` 放入 `PATH`，并复制 `rex/rexlens.lua` 至 `~/.config/rex/plugins/rexlens.lua`。
+也可直接前往 [GitHub Releases](https://github.com/iferrnil/rexlens/releases) 手动下载压缩包。
+
+### 在 Rex 终端启用
 
 在 `~/.config/rex/init.lua` 中启用，随后执行 `rex api call server.config_reload "{}"`：
 

@@ -29,7 +29,15 @@ Single static binary (`CGO_ENABLED=0`) focused strictly on **fast diff reading a
 
 **Supported:** macOS and Linux (`amd64` / `arm64`). **Requires:** Git (and Go **1.26+** to build from source; `rg` optional for `Ctrl+G`).
 
-### Rex Terminal
+### One-Line Install (Recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/iferrnil/rexlens/main/install.sh | sh
+```
+
+Installs the verified pre-built binary to `~/.local/bin/rexlens` and the Rex plugin to `~/.config/rex/plugins/rexlens.lua` (optional env vars: `REXLENS_VERSION=v0.1.0`, `REXLENS_INSTALL_DIR=...`, `REXLENS_NO_REX_PLUGIN=1`).
+
+Or build from source:
 
 ```bash
 git clone https://github.com/iferrnil/rexlens.git
@@ -37,7 +45,9 @@ cd rexlens
 make install
 ```
 
-Or download a pre-built archive from [GitHub Releases](https://github.com/iferrnil/rexlens/releases), put `rexlens` in `PATH`, and copy `rex/rexlens.lua` to `~/.config/rex/plugins/rexlens.lua`.
+Or download a tarball manually from [GitHub Releases](https://github.com/iferrnil/rexlens/releases).
+
+### Enable in Rex Terminal
 
 Add to `~/.config/rex/init.lua`, then run `rex api call server.config_reload "{}"`:
 
