@@ -177,7 +177,7 @@ func commandHook(command string) map[string]any {
 	return map[string]any{
 		"type":    "command",
 		"command": command,
-		"timeout": 10,
+		"timeout": 5,
 	}
 }
 

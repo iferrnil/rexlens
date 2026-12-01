@@ -127,13 +127,23 @@ func (m Model) sidebarRowHighlight(i int, r treeRow) (leftEdge string, edgeFg, r
 	return " ", nil, nil, false
 }
 
-func renderSidebarIndent(depth, maxGuides int, rowBg color.Color) (string, int) {
-	visualDepth := min(depth, maxGuides)
-	if visualDepth <= 0 {
+func renderSidebarIndent(depth, maxDepth, step int, rowBg color.Color) (string, int) {
+	visualDepth := min(depth, maxDepth)
+	if visualDepth <= 0 || step <= 0 {
 		return "", 0
 	}
-	w := visualDepth * 2
+	w := visualDepth * step
 	return renderStyledSeg(strings.Repeat(" ", w), nil, rowBg, false, false), w
+}
+
+func (m Model) isFullNestedTree() bool {
+	if m.scope == snapshot.ScopeCommit || m.scope == snapshot.ScopeLastTurn {
+		return false
+	}
+	if m.treeSortMode != TreeSortPath && m.canSortTree() {
+		return false
+	}
+	return m.effectiveShowAllFiles()
 }
 
 func matchFilterPositions(text, query string) map[int]bool {
@@ -185,17 +195,18 @@ func matchFilterSubstrOrFuzzy(text, q string) map[int]bool {
 	return hits
 }
 
-func (m Model) renderTextWithFilterHighlight(text string, fg, bg color.Color, bold bool) string {
-	hits := matchFilterPositions(text, m.filterQuery)
-	if len(hits) == 0 {
-		return renderStyledSeg(text, fg, bg, bold, false)
+func (m Model) renderHighlightedRunes(runes []rune, hits map[int]bool, hitOffset int, fg, bg color.Color, bold bool) string {
+	if len(runes) == 0 {
+		return ""
 	}
-	runes := []rune(text)
+	if len(hits) == 0 {
+		return renderStyledSeg(string(runes), fg, bg, bold, false)
+	}
 	var sb strings.Builder
 	for i := 0; i < len(runes); {
-		matched := hits[i]
+		matched := hits[hitOffset+i]
 		j := i + 1
-		for j < len(runes) && hits[j] == matched {
+		for j < len(runes) && hits[hitOffset+j] == matched {
 			j++
 		}
 		seg := string(runes[i:j])
@@ -207,6 +218,14 @@ func (m Model) renderTextWithFilterHighlight(text string, fg, bg color.Color, bo
 		i = j
 	}
 	return sb.String()
+}
+
+func (m Model) renderTextWithFilterHighlight(text string, fg, bg color.Color, bold bool) string {
+	hits := matchFilterPositions(text, m.filterQuery)
+	if len(hits) == 0 {
+		return renderStyledSeg(text, fg, bg, bold, false)
+	}
+	return m.renderHighlightedRunes([]rune(text), hits, 0, fg, bg, bold)
 }
 
 type sidebarRightColumn struct {
@@ -251,12 +270,6 @@ func (m Model) buildSidebarRightColumn(r treeRow, rowBg color.Color) sidebarRigh
 			parts = append(parts, piece{
 				rendered: renderStyledSeg(txt, m.theme.StatusMod, rowBg, true, false),
 				width:    ansi.StringWidth(txt),
-			})
-		}
-		if badge, badgeFg, hasBadge := m.sidebarFileStatusBadge(r); hasBadge {
-			parts = append(parts, piece{
-				rendered: renderStyledSeg(badge, badgeFg, rowBg, true, false),
-				width:    ansi.StringWidth(badge),
 			})
 		}
 	}
@@ -307,8 +320,13 @@ func (m Model) renderSidebarRow(i int, r treeRow, innerW int) string {
 	safeLabel := sanitizeSingleLine(r.label)
 	safePrefix := sanitizeSingleLine(r.prefix)
 
-	maxGuides := max(0, (innerW-16)/2)
-	indentStr, indentW := renderSidebarIndent(r.depth, maxGuides, rowBg)
+	indentStep := 2
+	maxDepth := max(0, (innerW-16)/2)
+	if m.isFullNestedTree() {
+		indentStep = 1
+		maxDepth = max(0, min(6, innerW-16))
+	}
+	indentStr, indentW := renderSidebarIndent(r.depth, maxDepth, indentStep, rowBg)
 
 	var leftPrefix strings.Builder
 	leftPrefix.WriteString(renderStyledSeg(leftEdge, edgeFg, rowBg, rowBold, false))
@@ -338,18 +356,19 @@ func (m Model) renderSidebarRow(i int, r treeRow, innerW int) string {
 			prefixW += 2
 		}
 	} else {
-		iconWritten := false
+		if badge, badgeFg, hasBadge := m.sidebarFileStatusBadge(r); hasBadge {
+			leftPrefix.WriteString(renderStyledSeg(badge+" ", badgeFg, rowBg, true, false))
+		} else {
+			leftPrefix.WriteString(renderStyledSeg("  ", nil, rowBg, false, false))
+		}
+		prefixW += 2
+
 		if innerW >= 24 && mode == "nerd" {
 			iconGlyph, iconFg := m.sidebarNerdIcon(r.path, r.hasChanges)
 			if iconGlyph != "" {
 				leftPrefix.WriteString(renderStyledSeg(iconGlyph+" ", iconFg, rowBg, false, false))
 				prefixW += ansi.StringWidth(iconGlyph) + 1
-				iconWritten = true
 			}
-		}
-		if !iconWritten {
-			leftPrefix.WriteString(renderStyledSeg("  ", nil, rowBg, false, false))
-			prefixW += 2
 		}
 	}
 
@@ -403,20 +422,11 @@ func (m Model) renderSidebarRowLabel(r treeRow, safePrefix, safeLabel string, av
 			return out, ansi.StringWidth(txt)
 		default:
 			dirBold := r.hasChanges || rowBold
-			txt := ansi.Truncate(safeLabel, availW, "…")
 			leafFg := m.theme.TextMuted
 			if r.hasChanges {
 				leafFg = m.theme.TreeDirFg
 			}
-			lastSlash := strings.LastIndex(txt, "/")
-			if lastSlash <= 0 || lastSlash >= len(txt)-1 {
-				return m.renderTextWithFilterHighlight(txt, leafFg, rowBg, dirBold), ansi.StringWidth(txt)
-			}
-			parent := txt[:lastSlash+1]
-			leaf := txt[lastSlash+1:]
-			out := renderStyledSeg(parent, m.theme.TextMuted, rowBg, false, false) +
-				m.renderTextWithFilterHighlight(leaf, leafFg, rowBg, dirBold)
-			return out, ansi.StringWidth(txt)
+			return m.renderPathSplitLabel(safeLabel, leafFg, rowBg, dirBold, availW)
 		}
 	}
 
@@ -424,27 +434,46 @@ func (m Model) renderSidebarRowLabel(r treeRow, safePrefix, safeLabel string, av
 	if r.hasChanges && !m.isFileReviewed(r.path) {
 		fileFg = m.theme.TextPrimary
 	}
+	return m.renderPathSplitLabel(safeLabel, fileFg, rowBg, rowBold, availW)
+}
 
+func (m Model) renderPathSplitLabel(safeLabel string, leafFg, rowBg color.Color, leafBold bool, availW int) (string, int) {
 	lastSlash := strings.LastIndex(safeLabel, "/")
 	if lastSlash <= 0 || lastSlash >= len(safeLabel)-1 {
 		txt := ansi.Truncate(safeLabel, availW, "…")
-		return m.renderTextWithFilterHighlight(txt, fileFg, rowBg, rowBold), ansi.StringWidth(txt)
+		return m.renderTextWithFilterHighlight(txt, leafFg, rowBg, leafBold), ansi.StringWidth(txt)
 	}
 
-	dirPart := safeLabel[:lastSlash+1]
-	basePart := safeLabel[lastSlash+1:]
-	baseW := ansi.StringWidth(basePart)
-	if baseW >= availW {
-		txt := ansi.Truncate(basePart, availW, "…")
-		return m.renderTextWithFilterHighlight(txt, fileFg, rowBg, rowBold), ansi.StringWidth(txt)
+	parent := safeLabel[:lastSlash+1]
+	leaf := safeLabel[lastSlash+1:]
+	leafW := ansi.StringWidth(leaf)
+	if leafW >= availW {
+		txt := ansi.Truncate(leaf, availW, "…")
+		return m.renderTextWithFilterHighlight(txt, leafFg, rowBg, leafBold), ansi.StringWidth(txt)
 	}
-	dirBudget := availW - baseW
-	if ansi.StringWidth(dirPart) > dirBudget {
-		dirPart = truncatePathPrefixLeft(dirPart, dirBudget)
+	parentBudget := availW - leafW
+	if ansi.StringWidth(parent) > parentBudget {
+		parent = truncatePathPrefixLeft(parent, parentBudget)
 	}
-	out := renderStyledSeg(dirPart, m.theme.TextMuted, rowBg, false, false) +
-		m.renderTextWithFilterHighlight(basePart, fileFg, rowBg, rowBold)
-	return out, ansi.StringWidth(dirPart) + baseW
+	parentRunes := []rune(parent)
+	leafRunes := []rune(leaf)
+	var parentHits, leafHits map[int]bool
+	if strings.TrimSpace(m.filterQuery) != "" {
+		if combinedHits := matchFilterPositions(parent+leaf, m.filterQuery); len(combinedHits) > 0 {
+			parentHits = combinedHits
+			leafHits = combinedHits
+		} else if lh := matchFilterPositions(leaf, m.filterQuery); len(lh) > 0 {
+			leafHits = make(map[int]bool, len(lh))
+			for k := range lh {
+				leafHits[len(parentRunes)+k] = true
+			}
+		} else if ph := matchFilterPositions(parent, m.filterQuery); len(ph) > 0 {
+			parentHits = ph
+		}
+	}
+	out := m.renderHighlightedRunes(parentRunes, parentHits, 0, m.theme.TextMuted, rowBg, false) +
+		m.renderHighlightedRunes(leafRunes, leafHits, len(parentRunes), leafFg, rowBg, leafBold)
+	return out, ansi.StringWidth(parent) + leafW
 }
 
 func truncatePathPrefixLeft(dirPrefix string, maxW int) string {
@@ -461,12 +490,26 @@ func truncatePathPrefixLeft(dirPrefix string, maxW int) string {
 		return "…/"
 	}
 	trimmed := strings.TrimSuffix(dirPrefix, "/")
-	cut := max(0, ansi.StringWidth(trimmed)-(maxW-3))
-	suffix := strings.TrimPrefix(ansi.TruncateLeft(trimmed, cut, ""), "/")
-	if suffix == "" {
+	parts := strings.Split(trimmed, "/")
+	tail := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := parts[i]
+		if seg == "" {
+			continue
+		}
+		cand := seg
+		if tail != "" {
+			cand = seg + "/" + tail
+		}
+		if ansi.StringWidth("…/"+cand+"/") > maxW {
+			break
+		}
+		tail = cand
+	}
+	if tail == "" {
 		return "…/"
 	}
-	return "…/" + suffix + "/"
+	return "…/" + tail + "/"
 }
 
 func sidebarCountLabel(n int, singular, plural, empty string) string {
@@ -592,14 +635,15 @@ func (m Model) renderSidebar(h int) string {
 	}
 
 	rowCap := max(1, h-bannerLines)
+	fileScroll := min(max(0, m.fileScroll), max(0, len(m.treeRows)-rowCap))
 	if len(m.treeRows) == 0 && m.hideReviewed && m.canReviewMark() && len(m.summary.Files) > 0 {
 		lines = append(lines,
 			normalizeRenderedRowWidth(renderStyledSeg(" All reviewed ✓", m.theme.StatusAdd, nil, true, false), innerW),
 			normalizeRenderedRowWidth(renderStyledSeg(fmt.Sprintf(" Press %s to show all", m.keymap.Primary(actToggleHideReviewed)), m.theme.TextMuted, nil, false, false), innerW),
 		)
 	} else {
-		end := min(len(m.treeRows), m.fileScroll+rowCap)
-		for i := m.fileScroll; i < end; i++ {
+		end := min(len(m.treeRows), fileScroll+rowCap)
+		for i := fileScroll; i < end; i++ {
 			lines = append(lines, m.renderSidebarRow(i, m.treeRows[i], innerW))
 		}
 	}
@@ -617,7 +661,7 @@ func (m Model) renderSidebar(h int) string {
 		}
 		maxStart := rowCap - thumbH
 		maxScroll := max(1, len(m.treeRows)-rowCap)
-		thumbStart = bannerLines + (m.fileScroll*maxStart)/maxScroll
+		thumbStart = bannerLines + (fileScroll*maxStart)/maxScroll
 		thumbEnd = thumbStart + thumbH
 	}
 

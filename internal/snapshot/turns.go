@@ -23,7 +23,7 @@ func CaptureTree(ctx context.Context, repoDir string) (string, error) {
 }
 
 func captureTree(ctx context.Context, rc repoContext) (string, error) {
-	if statusBytes, err := runGitBytes(ctx, rc.root, nil, "status", "--porcelain=v1", "-z"); err == nil && len(statusBytes) == 0 {
+	if statusBytes, err := runGitBytes(ctx, rc.root, nil, "status", "--porcelain=v1", "-z", "-unormal"); err == nil && len(statusBytes) == 0 {
 		return resolveHeadOrEmpty(ctx, rc.root), nil
 	}
 	tmpDir, err := os.MkdirTemp("", "rexlens-index-*")

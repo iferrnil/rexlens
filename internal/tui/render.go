@@ -37,25 +37,57 @@ func (m Model) fileOpenCommentCount(path string) int {
 	return count
 }
 
-func (m Model) commentsForLine(path string, line snapshot.DiffLine) []comments.Comment {
-	if m.isReadOnlyScope() {
-		return []comments.Comment{}
+type fileCommentKey struct {
+	side comments.Side
+	line int
+}
+
+type fileCommentIndex struct {
+	byLine map[fileCommentKey][]comments.Comment
+}
+
+func (m Model) buildFileCommentIndex(path string) fileCommentIndex {
+	if m.isReadOnlyScope() || path == "" {
+		return fileCommentIndex{}
 	}
 	source := m.comments
 	if m.commentsByFile != nil {
 		source = m.commentsByFile[path]
 	}
-	out := []comments.Comment{}
+	if len(source) == 0 {
+		return fileCommentIndex{}
+	}
+	byLine := make(map[fileCommentKey][]comments.Comment, len(source))
 	for _, c := range source {
-		if c.Path != path {
+		if c.Path != path || c.StartLine <= 0 {
 			continue
 		}
-		matchOld := c.Side == comments.SideOld && line.OldLine > 0 && line.OldLine == c.StartLine
-		matchNew := c.Side == comments.SideNew && line.NewLine > 0 && line.NewLine == c.StartLine
-		if matchOld || matchNew {
-			out = append(out, c)
-		}
+		k := fileCommentKey{side: c.Side, line: c.StartLine}
+		byLine[k] = append(byLine[k], c)
 	}
+	return fileCommentIndex{byLine: byLine}
+}
+
+func (idx fileCommentIndex) forLine(line snapshot.DiffLine) []comments.Comment {
+	if len(idx.byLine) == 0 {
+		return nil
+	}
+	var oldCmts, newCmts []comments.Comment
+	if line.OldLine > 0 {
+		oldCmts = idx.byLine[fileCommentKey{side: comments.SideOld, line: line.OldLine}]
+	}
+	if line.NewLine > 0 {
+		newCmts = idx.byLine[fileCommentKey{side: comments.SideNew, line: line.NewLine}]
+	}
+	if len(oldCmts) == 0 {
+		return newCmts
+	}
+	if len(newCmts) == 0 {
+		return oldCmts
+	}
+	out := make([]comments.Comment, 0, len(oldCmts)+len(newCmts))
+	out = append(out, oldCmts...)
+	out = append(out, newCmts...)
 	return out
 }
 
@@ -70,14 +102,19 @@ func (m *Model) appendInlineCommentRows(c comments.Comment, width, hunkIdx int) 
 	}
 }
 
-func (m *Model) appendSplitComments(path string, leftLine, rightLine *snapshot.DiffLine, width, hunkIdx int) {
-	seen := map[string]bool{}
+func (m *Model) appendSplitComments(cmtIdx fileCommentIndex, leftLine, rightLine *snapshot.DiffLine, width, hunkIdx int) {
+	if len(cmtIdx.byLine) == 0 {
+		return
+	}
+	var seen map[string]bool
 	appendFor := func(l *snapshot.DiffLine) {
 		if l == nil {
 			return
 		}
-		for _, c := range m.commentsForLine(path, *l) {
-			if seen[c.ID] {
+		for _, c := range cmtIdx.forLine(*l) {
+			if seen == nil {
+				seen = make(map[string]bool, 4)
+			} else if seen[c.ID] {
 				continue
 			}
 			seen[c.ID] = true
@@ -116,23 +153,13 @@ func unchangedCodeWidth(lineNum, width int) (codeW, extraDigits int) {
 	return max(8, width-8-extraDigits), extraDigits
 }
 
-func (m Model) renderRowText(row renderedRow, selected bool) string {
-	if row.lazy == nil {
-		return row.text
-	}
-	spec := row.lazy
+func (m Model) renderLazyLineChunks(spec *lazyRowSpec, selected bool) []string {
 	switch spec.kind {
 	case lazyRowUnchanged:
 		if spec.line == nil {
-			return ""
+			return []string{""}
 		}
 		codeW, extraDigits := unchangedCodeWidth(spec.lineNum, spec.width)
-		gText := "      │ "
-		if spec.chunkIdx == 0 {
-			gText = fmt.Sprintf(" %4d │ ", spec.lineNum)
-		} else if extraDigits > 0 {
-			gText = strings.Repeat(" ", 6+extraDigits) + "│ "
-		}
 		gutterStyle := lipgloss.NewStyle().Foreground(m.theme.LineNumFg)
 		var lineBg color.Color
 		if selected {
@@ -144,17 +171,54 @@ func (m Model) renderRowText(row renderedRow, selected bool) string {
 		}
 		rendered := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, lineBg, nil, m.searchQuery)
 		chunks := m.formatCodeColumns(rendered, codeW, lineBg)
-		ci := min(spec.chunkIdx, len(chunks)-1)
-		return gutterStyle.Render(gText) + chunks[ci]
+		firstGutter := gutterStyle.Render(fmt.Sprintf(" %4d │ ", spec.lineNum))
+		var contGutter string
+		if len(chunks) > 1 {
+			contText := "      │ "
+			if extraDigits > 0 {
+				contText = strings.Repeat(" ", 6+extraDigits) + "│ "
+			}
+			contGutter = gutterStyle.Render(contText)
+		}
+		out := make([]string, len(chunks))
+		for ci, ch := range chunks {
+			if ci == 0 {
+				out[ci] = firstGutter + ch
+			} else {
+				out[ci] = contGutter + ch
+			}
+		}
+		return out
 	case lazyRowUnified:
 		if spec.line == nil {
-			return ""
+			return []string{""}
 		}
 		st := m.computeUnifiedStyle(*spec.line, spec.width, selected)
 		renderedCode := m.hl.renderCodeLine(spec.path, *spec.line, m.theme, st.vis.lineBg, st.vis.wordBg, m.searchQuery)
 		chunks := m.formatCodeColumns(renderedCode, st.codeW, st.vis.lineBg)
+		out := make([]string, len(chunks))
+		for ci, ch := range chunks {
+			out[ci] = m.renderUnifiedChunk(st, ch, ci == 0)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (m Model) renderRowText(row renderedRow, selected bool) string {
+	if row.lazy == nil {
+		return row.text
+	}
+	spec := row.lazy
+	switch spec.kind {
+	case lazyRowUnchanged, lazyRowUnified:
+		chunks := m.renderLazyLineChunks(spec, selected)
+		if len(chunks) == 0 {
+			return ""
+		}
 		ci := min(spec.chunkIdx, len(chunks)-1)
-		return m.renderUnifiedChunk(st, chunks[ci], spec.chunkIdx == 0)
+		return chunks[ci]
 	case lazyRowSplit:
 		sep := lipgloss.NewStyle().Foreground(m.theme.BorderInactive).Render(" │ ")
 		colW := max(10, (spec.width-3)/2)
@@ -166,19 +230,23 @@ func (m Model) renderRowText(row renderedRow, selected bool) string {
 	}
 }
 
-func normalizeRenderedRowWidth(rendered string, padToW int) string {
-	if padToW <= 0 {
+func clipRenderedRowWidth(rendered string, maxW int, pad bool) string {
+	if maxW <= 0 {
 		return rendered
 	}
 	vis := ansi.StringWidth(rendered)
-	if vis > padToW {
-		rendered = ansi.Truncate(rendered, padToW, "…")
+	if vis > maxW {
+		rendered = ansi.Truncate(rendered, maxW, "…")
 		vis = ansi.StringWidth(rendered)
 	}
-	if vis < padToW {
-		rendered += strings.Repeat(" ", padToW-vis)
+	if pad && vis < maxW {
+		rendered += strings.Repeat(" ", maxW-vis)
 	}
 	return rendered
+}
+
+func normalizeRenderedRowWidth(rendered string, padToW int) string {
+	return clipRenderedRowWidth(rendered, padToW, true)
 }
 
 func (m Model) syncRowCache() {
@@ -202,15 +270,42 @@ func (m Model) syncRowCache() {
 	}
 }
 
-func (m Model) renderCachedRowText(rowIdx int, row renderedRow, selected bool, padToW int) string {
+func (m Model) renderCachedRowText(rowIdx int, row renderedRow, selected bool, maxW int, pad bool) string {
 	if m.rowCache == nil {
-		return normalizeRenderedRowWidth(m.renderRowText(row, selected), padToW)
+		return clipRenderedRowWidth(m.renderRowText(row, selected), maxW, pad)
 	}
 	key := rowCacheKey{rowIdx: rowIdx, selected: selected}
 	if cached, ok := m.rowCache.entries[key]; ok {
 		return cached
 	}
-	rendered := normalizeRenderedRowWidth(m.renderRowText(row, selected), padToW)
+	if m.wrapLines && row.lazy != nil && (row.lazy.kind == lazyRowUnchanged || row.lazy.kind == lazyRowUnified) && row.lazy.line != nil {
+		chunks := m.renderLazyLineChunks(row.lazy, selected)
+		if len(chunks) > 0 {
+			if len(m.rowCache.entries)+len(chunks) >= 512 {
+				clear(m.rowCache.entries)
+			}
+			baseIdx := rowIdx - row.lazy.chunkIdx
+			for ci, ch := range chunks {
+				targetIdx := baseIdx + ci
+				if targetIdx < 0 || targetIdx >= len(m.rows) {
+					continue
+				}
+				sib := m.rows[targetIdx]
+				if sib.lazy == nil || sib.lazy.line != row.lazy.line || sib.lazy.chunkIdx != ci {
+					continue
+				}
+				m.rowCache.entries[rowCacheKey{rowIdx: targetIdx, selected: selected}] = clipRenderedRowWidth(ch, maxW, pad)
+			}
+			if cached, ok := m.rowCache.entries[key]; ok {
+				return cached
+			}
+			ci := min(row.lazy.chunkIdx, len(chunks)-1)
+			rendered := clipRenderedRowWidth(chunks[ci], maxW, pad)
+			m.rowCache.entries[key] = rendered
+			return rendered
+		}
+	}
+	rendered := clipRenderedRowWidth(m.renderRowText(row, selected), maxW, pad)
 	if len(m.rowCache.entries) >= 512 {
 		clear(m.rowCache.entries)
 	}
@@ -300,6 +395,7 @@ func (m *Model) rebuildDiffRows() {
 		}
 
 		useSplit := m.isSplitActive()
+		cmtIdx := m.buildFileCommentIndex(file.Path)
 
 		// Full-file diff mode: show the entire file from line 1 to EOF with inline +/- & word highlights.
 		if m.fullContext && file.Status != "D" && file.Status != "T" && len(file.Hunks) > 0 {
@@ -309,11 +405,11 @@ func (m *Model) rebuildDiffRows() {
 				stitched := stitchFullFileDiff(file, fullLines)
 				if len(stitched) > 0 {
 					if useSplit {
-						m.appendSplitLines(file.Path, stitched, innerWidth)
+						m.appendSplitLines(file.Path, cmtIdx, stitched, innerWidth)
 					} else {
 						for i := range stitched {
 							st := stitched[i]
-							m.appendUnifiedRow(file.Path, st.line, st.hunkIdx, st.isFirstInHnk, innerWidth)
+							m.appendUnifiedRow(file.Path, cmtIdx, st.line, st.hunkIdx, st.isFirstInHnk, innerWidth)
 						}
 					}
 					return
@@ -335,9 +431,9 @@ func (m *Model) rebuildDiffRows() {
 			m.rows = append(m.rows, renderedRow{text: header, isHunk: true, hunkIdx: idx})
 
 			if useSplit {
-				m.appendSplitHunk(file.Path, idx, hunk, innerWidth)
+				m.appendSplitHunk(file.Path, cmtIdx, idx, hunk, innerWidth)
 			} else {
-				m.appendUnifiedHunk(file.Path, idx, hunk, innerWidth)
+				m.appendUnifiedHunk(file.Path, cmtIdx, idx, hunk, innerWidth)
 			}
 		}
 		return
@@ -380,8 +476,9 @@ func wrappedChunkCount(text string, codeW int) int {
 
 func (m *Model) appendPreviewLines(path string, lines []string, innerWidth int) {
 	m.hl.prepareFileTokensWithKey(path, m.previewCacheKey(path), lines)
+	cmtIdx := m.buildFileCommentIndex(path)
 	for i, text := range lines {
-		lineObj := snapshot.DiffLine{
+		lineCopy := snapshot.DiffLine{
 			Kind:    snapshot.LineContext,
 			OldLine: i + 1,
 			NewLine: i + 1,
@@ -393,7 +490,6 @@ func (m *Model) appendPreviewLines(path string, lines []string, innerWidth int) 
 			chunkCount = wrappedChunkCount(text, lineCodeW)
 		}
 		for ci := range chunkCount {
-			lineCopy := lineObj
 			m.rows = append(m.rows, renderedRow{
 				lazy: &lazyRowSpec{
 					kind:     lazyRowUnchanged,
@@ -407,7 +503,7 @@ func (m *Model) appendPreviewLines(path string, lines []string, innerWidth int) 
 				line:    &lineCopy,
 			})
 		}
-		for _, c := range m.commentsForLine(path, lineObj) {
+		for _, c := range cmtIdx.forLine(lineCopy) {
 			m.appendInlineCommentRows(c, innerWidth, -1)
 		}
 	}
@@ -541,7 +637,7 @@ func (m Model) renderUnifiedChunk(st unifiedLineStyle, chunk string, firstChunk 
 	return g + mk + chunk
 }
 
-func (m *Model) appendUnifiedRow(path string, line snapshot.DiffLine, hunkIdx int, isFirstInHunk bool, width int) {
+func (m *Model) appendUnifiedRow(path string, cmtIdx fileCommentIndex, line snapshot.DiffLine, hunkIdx int, isFirstInHunk bool, width int) {
 	lineCopy := line
 	chunkCount := 1
 	if m.wrapLines {
@@ -563,7 +659,7 @@ func (m *Model) appendUnifiedRow(path string, line snapshot.DiffLine, hunkIdx in
 		})
 	}
 
-	for _, c := range m.commentsForLine(path, line) {
+	for _, c := range cmtIdx.forLine(line) {
 		m.appendInlineCommentRows(c, width, hunkIdx)
 	}
 }
@@ -586,7 +682,7 @@ func (t *hunkBlockTracker) isSubBlockStart(kind snapshot.LineKind) bool {
 	return false
 }
 
-func (m *Model) appendSplitHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
+func (m *Model) appendSplitHunk(path string, cmtIdx fileCommentIndex, hunkIdx int, hunk snapshot.Hunk, width int) {
 	items := make([]stitchedLine, len(hunk.Lines))
 	var tracker hunkBlockTracker
 	for i := range hunk.Lines {
@@ -596,10 +692,10 @@ func (m *Model) appendSplitHunk(path string, hunkIdx int, hunk snapshot.Hunk, wi
 			isFirstInHnk: tracker.isSubBlockStart(hunk.Lines[i].Kind),
 		}
 	}
-	m.appendSplitLines(path, items, width)
+	m.appendSplitLines(path, cmtIdx, items, width)
 }
 
-func (m *Model) appendSplitLines(path string, items []stitchedLine, width int) {
+func (m *Model) appendSplitLines(path string, cmtIdx fileCommentIndex, items []stitchedLine, width int) {
 	for i := 0; i < len(items); {
 		if items[i].line.Kind == snapshot.LineContext {
 			lineCopy := items[i].line
@@ -615,7 +711,7 @@ func (m *Model) appendSplitLines(path string, items []stitchedLine, width int) {
 				hunkIdx: hunkIdx,
 				line:    &lineCopy,
 			})
-			m.appendSplitComments(path, &lineCopy, &lineCopy, width, hunkIdx)
+			m.appendSplitComments(cmtIdx, &lineCopy, &lineCopy, width, hunkIdx)
 			i++
 			continue
 		}
@@ -668,15 +764,15 @@ func (m *Model) appendSplitLines(path string, items []stitchedLine, width int) {
 				hunkIdx: hunkIdx,
 				line:    primary,
 			})
-			m.appendSplitComments(path, leftLine, rightLine, width, hunkIdx)
+			m.appendSplitComments(cmtIdx, leftLine, rightLine, width, hunkIdx)
 		}
 	}
 }
 
-func (m *Model) appendUnifiedHunk(path string, hunkIdx int, hunk snapshot.Hunk, width int) {
+func (m *Model) appendUnifiedHunk(path string, cmtIdx fileCommentIndex, hunkIdx int, hunk snapshot.Hunk, width int) {
 	var tracker hunkBlockTracker
 	for i := range hunk.Lines {
-		m.appendUnifiedRow(path, hunk.Lines[i], hunkIdx, tracker.isSubBlockStart(hunk.Lines[i].Kind), width)
+		m.appendUnifiedRow(path, cmtIdx, hunk.Lines[i], hunkIdx, tracker.isSubBlockStart(hunk.Lines[i].Kind), width)
 	}
 }
 
@@ -1132,17 +1228,18 @@ func (m Model) renderDiffPane(h int) string {
 	}
 
 	if m.isCompact() {
+		compactRowW := max(1, m.width-1)
 		lines := make([]string, 0, h)
 		for i := start; i < end; i++ {
 			isSelected := m.visualMode && i >= selLo && i <= selHi
-			lines = append(lines, rowPrefix(i, isSelected)+m.renderCachedRowText(i, m.rows[i], isSelected, 0))
+			lines = append(lines, rowPrefix(i, isSelected)+m.renderCachedRowText(i, m.rows[i], isSelected, compactRowW, false))
 		}
 		for len(lines) < h {
 			lines = append(lines, "")
 		}
 		divider := lipgloss.NewStyle().
 			Foreground(borderColor).
-			Render(strings.Repeat("─", max(10, m.width)))
+			Render(strings.Repeat("─", max(1, m.width)))
 		return divider + "\n" + strings.Join(lines, "\n")
 	}
 
@@ -1162,7 +1259,7 @@ func (m Model) renderDiffPane(h int) string {
 			isSelected := m.visualMode && i >= selLo && i <= selHi
 			sb.WriteString(borderV)
 			sb.WriteString(rowPrefix(i, isSelected))
-			sb.WriteString(m.renderCachedRowText(i, m.rows[i], isSelected, rowW))
+			sb.WriteString(m.renderCachedRowText(i, m.rows[i], isSelected, rowW, true))
 			sb.WriteString(borderV)
 		} else {
 			sb.WriteString(blankRow)

@@ -3607,3 +3607,141 @@ func TestVisualCodeLineCountNearestEditorLineAndStaticEditMessage(t *testing.T) 
 		t.Fatalf("expected static-mode edit guard message, got cmd=%v status=%q", cmd, staticM.statusMsg)
 	}
 }
+
+func TestVisualSelectAndCursorClampAfterShrinkTransitions(t *testing.T) {
+	t.Parallel()
+
+	// Build a file with 10 del + 10 add lines so switching unified -> split halves len(m.rows).
+	hunkLines := make([]snapshot.DiffLine, 0, 20)
+	for i := 1; i <= 10; i++ {
+		hunkLines = append(hunkLines, snapshot.DiffLine{Kind: snapshot.LineDel, OldLine: i, Text: fmt.Sprintf("oldLine%d := %s", i, strings.Repeat("x", 60))})
+	}
+	for i := 1; i <= 10; i++ {
+		hunkLines = append(hunkLines, snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: i, Text: fmt.Sprintf("newLine%d := %s", i, strings.Repeat("y", 60))})
+	}
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:      "main.go",
+			Status:    "M",
+			Kind:      snapshot.KindFile,
+			Additions: 10,
+			Deletions: 10,
+			Hunks:     []snapshot.Hunk{{Header: "@@ -1,10 +1,10 @@", OldStart: 1, OldCount: 10, NewStart: 1, NewCount: 10, Lines: hunkLines}},
+		}},
+		AllFiles: []string{"main.go", "long_unchanged.go"},
+	}
+
+	m := newSizedTestModel(t, 140, 24, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "all"}, summary)
+	m.fullContext = false
+	m.rebuildDiffRows()
+
+	// Move cursor to very last unified row, then toggle split ('s') and enter visual mode ('v').
+	m.cursorRow = len(m.rows) - 1
+	next, _ := m.Update(tea.KeyPressMsg{Text: "s"})
+	m = next.(Model)
+	if m.cursorRow >= len(m.rows) {
+		t.Fatalf("expected cursorRow clamped after split toggle, cursor=%d len=%d", m.cursorRow, len(m.rows))
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "v"})
+	m = next.(Model)
+	if !m.visualMode {
+		t.Fatalf("expected 'v' after split shrink to enter visualMode without panicking")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+
+	// Wrapped narrow window -> widen window via WindowSizeMsg -> 'v' must not panic.
+	m.splitMode = false
+	m.wrapLines = true
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 40, Height: 24})
+	m = next.(Model)
+	m.cursorRow = len(m.rows) - 1
+	m.diffScroll = m.maxDiffScroll()
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	m = next.(Model)
+	if m.cursorRow >= len(m.rows) || m.diffScroll > m.maxDiffScroll() {
+		t.Fatalf("expected cursor/scroll clamped on resize shrink, cursor=%d scroll=%d len=%d", m.cursorRow, m.diffScroll, len(m.rows))
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "v"})
+	m = next.(Model)
+	if !m.visualMode {
+		t.Fatalf("expected 'v' after resize shrink to enter visualMode cleanly")
+	}
+
+	// Switching from a long unchanged file (all mode) to shorter changed file via 'a' must reset cursor & avoid panic.
+	m.clearVisualSelection()
+	m.selectedIdx = -1
+	m.selectedPath = "long_unchanged.go"
+	longPreview := make([]string, 80)
+	for i := range longPreview {
+		longPreview[i] = fmt.Sprintf("line %d", i+1)
+	}
+	*m.previewCache = filePreviewCache{key: m.previewCacheKey("long_unchanged.go"), lines: longPreview}
+	m.rebuildDiffRows()
+	m.cursorRow = 75
+	m.diffScroll = 60
+
+	next, _ = m.Update(tea.KeyPressMsg{Text: "a"})
+	m = next.(Model)
+	if m.selectedPath != "main.go" || m.cursorRow >= len(m.rows) || m.diffScroll > m.maxDiffScroll() {
+		t.Fatalf("expected 'a' switching from unchanged to changed file to clamp/reset cursor, path=%q cursor=%d scroll=%d len=%d",
+			m.selectedPath, m.cursorRow, m.diffScroll, len(m.rows))
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "v"})
+	m = next.(Model)
+	if !m.visualMode {
+		t.Fatalf("expected 'v' after 'a' file switch to succeed without panicking")
+	}
+}
+
+func TestStartupFocusAndWatchEventDoNotClobberInitialLoad(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	m = next.(Model)
+
+	// Simulate immediate FocusMsg & watchEventMsg arriving before initial seq=0 diffLoadedMsg returns.
+	next, focusCmd := m.Update(tea.FocusMsg{})
+	m = next.(Model)
+	if m.loadSeq != 0 || !m.reloadQueued {
+		t.Fatalf("expected FocusMsg during initial loading to queue without bumping loadSeq, seq=%d queued=%v cmd=%v", m.loadSeq, m.reloadQueued, focusCmd)
+	}
+	next, _ = m.Update(watchEventMsg{event: watch.Event{Kind: watch.EventWorktree}, ok: true})
+	m = next.(Model)
+	if m.loadSeq != 0 || !m.reloadQueued {
+		t.Fatalf("expected watchEventMsg during initial loading to stay queued at seq=0, seq=%d queued=%v", m.loadSeq, m.reloadQueued)
+	}
+
+	// Initial seq=0 load completes with a real hunk: must NOT be dropped and must jump to first hunk.
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "pkg/app.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,3 +1,3 @@",
+				OldStart: 1, OldCount: 3, NewStart: 1, NewCount: 3,
+				Lines: []snapshot.DiffLine{
+					{Kind: snapshot.LineContext, OldLine: 1, NewLine: 1, Text: "package pkg"},
+					{Kind: snapshot.LineAdd, NewLine: 2, Text: "var added = 1"},
+				},
+			}},
+		}},
+	}
+	next, followCmd := m.Update(diffLoadedMsg{seq: 0, hasSeq: true, summary: summary, fingerprint: "fp-init", silent: false})
+	m = next.(Model)
+	if m.loading || len(m.summary.Files) != 1 || m.selectedPath != "pkg/app.go" {
+		t.Fatalf("expected initial seq=0 diffLoadedMsg to apply cleanly, loading=%v files=%d path=%q", m.loading, len(m.summary.Files), m.selectedPath)
+	}
+	if followCmd == nil {
+		t.Fatalf("expected queued reload to flush after initial load completed")
+	}
+	if m.treeCursor < 0 || m.treeCursor >= len(m.treeRows) || m.treeRows[m.treeCursor].path != "pkg/app.go" {
+		t.Fatalf("expected initial non-silent load to sync treeCursor to selected file pkg/app.go, cursor=%d rows=%+v", m.treeCursor, m.treeRows)
+	}
+}

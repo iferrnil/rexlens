@@ -166,6 +166,7 @@ type repoState struct {
 	reviewedByScope      map[snapshot.Scope]map[string]string
 	reviewedLoaded       bool
 	reviewedTotal        int
+	reviewedSaveGate     *reviewedSaveGate
 	commentsByFile       map[string][]comments.Comment
 	openCommentsByFile   map[string]int
 }
@@ -481,6 +482,7 @@ func newModelWithWatcher(opts Options, watcher *watch.Watcher) Model {
 			commitIdx:          0,
 			reviewedFiles:      activeReviewed,
 			reviewedByScope:    map[snapshot.Scope]map[string]string{scope: activeReviewed},
+			reviewedSaveGate:   &reviewedSaveGate{},
 			loading:            opts.StdinSummary == nil,
 			reloadQueuedSilent: true,
 			fileDigests:        map[string]string{},
@@ -532,6 +534,7 @@ func newModelWithWatcher(opts Options, watcher *watch.Watcher) Model {
 		m.recomputeDerivedCaches()
 		m.reconcileSelection()
 		m.rebuildTree()
+		m.syncTreeCursorToSelected()
 		m.rebuildDiffRows()
 		m.jumpToFirstChange()
 	}
@@ -603,7 +606,9 @@ func (m *Model) cancelFilterMode() {
 		m.showSidebar = m.filterPrevSidebar
 		m.filterHasPrevState = false
 		if prevVis != m.sidebarVisible() {
+			anchor := m.captureCursorAnchor()
 			m.rebuildDiffRows()
+			m.restoreCursorAnchor(anchor)
 		}
 	}
 }
@@ -647,9 +652,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		anchor := m.captureCursorAnchor()
 		m.width = msg.Width
 		m.height = msg.Height
 		m.rebuildDiffRows()
+		if m.visualMode {
+			m.clampCursor()
+			m.visualAnchor = clampIndex(m.visualAnchor, len(m.rows))
+		} else {
+			m.restoreCursorAnchor(anchor)
+		}
+		m.ensureTreeVisible()
 		return m, nil
 
 	case tea.BackgroundColorMsg:
@@ -922,6 +935,8 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		insertTextAtCursor(&m.commentInput, &m.commentCursor, msg.Content)
 	case modeFilter:
 		if insertTextAtCursor(&m.filterQuery, &m.filterCursor, msg.Content) {
+			m.treeCursor = 0
+			m.fileScroll = 0
 			m.rebuildTree()
 		}
 	case modeSearch:
@@ -1215,6 +1230,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 				m.clearVisualSelection()
 				m.statusMsg = ""
 			} else {
+				m.clampCursor()
 				m.visualMode = true
 				m.visualAnchor = m.cursorRow
 				r := m.rows[m.cursorRow]
@@ -1284,6 +1300,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 			m.statusMsg = "Window too narrow to show sidebar"
 			return m, nil
 		}
+		anchor := m.captureCursorAnchor()
 		m.showSidebar = !m.showSidebar
 		if !m.sidebarVisible() {
 			m.activePane = focusDiff
@@ -1292,6 +1309,12 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 			m.statusMsg = "Sidebar shown"
 		}
 		m.rebuildDiffRows()
+		if m.visualMode {
+			m.clampCursor()
+			m.visualAnchor = clampIndex(m.visualAnchor, len(m.rows))
+		} else {
+			m.restoreCursorAnchor(anchor)
+		}
 		return m, nil
 	case actFlipSidebar:
 		if !m.requireMultiFile() {
@@ -1309,6 +1332,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 		if !m.canToggleAllFiles() {
 			return m, nil
 		}
+		prevPath := m.selectedPath
 		m.showAllFiles = !m.showAllFiles
 		if m.showAllFiles {
 			m.statusMsg = "Tree: full repository (changed files marked)"
@@ -1317,7 +1341,17 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 		}
 		m.reconcileSelection()
 		m.rebuildTree()
+		m.syncTreeCursorToSelected()
 		m.rebuildDiffRows()
+		if m.selectedPath != prevPath {
+			m.clearVisualSelection()
+			m.hScroll = 0
+			m.diffScroll = 0
+			m.cursorRow = 0
+			m.jumpToFirstChange()
+		} else {
+			m.clampCursor()
+		}
 		return m, m.ensureActiveFilePreviewCmd()
 	case actToggleHideReviewed:
 		if !m.canReviewMark() {
@@ -1369,6 +1403,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 		if !m.canToggleSplit() {
 			return m, nil
 		}
+		anchor := m.captureCursorAnchor()
 		m.clearVisualSelection()
 		m.hScroll = 0
 		m.splitMode = !m.splitMode
@@ -1378,6 +1413,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 			m.statusMsg = ""
 		}
 		m.rebuildDiffRows()
+		m.restoreCursorAnchor(anchor)
 		return m, nil
 	case actScopeChanges, actScopeCommits, actScopeBranch, actScopeTurns:
 		if !m.requireMultiFile() {

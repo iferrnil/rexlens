@@ -8,6 +8,12 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+)
+
+const (
+	maxSearchLineBytes    = 8 * 1024
+	maxSearchHitTextRunes = 512
 )
 
 // SearchHit represents a single full-repo grep match.
@@ -99,12 +105,15 @@ func streamSearchCmd(ctx context.Context, dir string, maxHits, perFileMax int, b
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	truncated := false
 	for {
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readBoundedSearchLine(reader, maxSearchLineBytes)
 		line = strings.TrimRight(line, "\r\n")
 		if line != "" {
 			if hit, ok := parseSearchHitLine(line); ok {
 				if perFileMax > 0 && perFile[hit.Path] >= perFileMax {
 					// Cap matches per file so a dense file does not exhaust maxHits.
+					if readErr != nil {
+						break
+					}
 					continue
 				}
 				if len(hits) >= maxHits {
@@ -138,6 +147,34 @@ func streamSearchCmd(ctx context.Context, dir string, maxHits, perFileMax int, b
 	return hits, false, exitCode, waitErr
 }
 
+func readBoundedSearchLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	overflowed := false
+	for {
+		frag, err := r.ReadSlice('\n')
+		if !overflowed && len(frag) > 0 {
+			if len(buf)+len(frag) <= maxBytes {
+				buf = append(buf, frag...)
+			} else {
+				rem := maxBytes - len(buf)
+				if rem > 0 {
+					buf = append(buf, frag[:rem]...)
+				}
+				overflowed = true
+			}
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			if overflowed {
+				// Trim any trailing incomplete UTF-8 sequence created by byte-capping.
+				for len(buf) > 0 && !utf8.Valid(buf) && len(buf) > max(0, maxBytes-4) {
+					buf = buf[:len(buf)-1]
+				}
+			}
+			return string(buf), err
+		}
+	}
+}
+
 func parseSearchHitLine(line string) (SearchHit, bool) {
 	nul := strings.IndexByte(line, 0)
 	if nul <= 0 {
@@ -159,6 +196,6 @@ func parseSearchHitLine(line string) (SearchHit, bool) {
 	return SearchHit{
 		Path: path,
 		Line: lineNo,
-		Text: strings.TrimSpace(rest[i+1:]),
+		Text: truncateRunes(strings.TrimSpace(rest[i+1:]), maxSearchHitTextRunes),
 	}, true
 }

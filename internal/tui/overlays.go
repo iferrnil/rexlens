@@ -82,6 +82,8 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	if editTextCursor(&m.filterQuery, &m.filterCursor, msg) {
+		m.treeCursor = 0
+		m.fileScroll = 0
 		m.rebuildTree()
 	}
 	return m, nil

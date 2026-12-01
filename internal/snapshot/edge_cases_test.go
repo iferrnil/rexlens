@@ -259,3 +259,194 @@ func TestParseDiffGitHeaderSpacesAndRevertCRLFAndExecClear(t *testing.T) {
 		t.Fatalf("expected graceful fallback when turn tree pruned, got err=%v label=%q", err, turnDiff.Label)
 	}
 }
+
+func TestParseUnifiedDiffRealGitSpacesQuotesAndTimestamps(t *testing.T) {
+	t.Parallel()
+
+	repo, git := initTestRepo(t, nil)
+	ctx := t.Context()
+
+	spacedRel := "my dir/my file.txt"
+	quotedRel := `a "q" b.txt`
+	if err := os.MkdirAll(filepath.Join(repo, "my dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(spacedRel)), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, quotedRel), []byte("alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-m", "add spaced and quoted paths")
+
+	if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(spacedRel)), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, quotedRel), []byte("beta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := ComputeDiff(ctx, repo, ScopeUncommitted)
+	if err != nil {
+		t.Fatalf("ComputeDiff failed: %v", err)
+	}
+	if len(sum.Files) != 2 {
+		t.Fatalf("expected 2 files, got %d (%+v)", len(sum.Files), sum.Files)
+	}
+	byPath := map[string]FileChange{}
+	for _, f := range sum.Files {
+		byPath[f.Path] = f
+	}
+	spacedFC, okSpace := byPath[spacedRel]
+	quotedFC, okQuote := byPath[quotedRel]
+	if !okSpace || !okQuote {
+		t.Fatalf("expected exact paths %q and %q without trailing tab/quotes, got %+v", spacedRel, quotedRel, sum.Files)
+	}
+
+	// Verify ReadFilePreview and RevertHunk work with parsed paths.
+	if lines, _, _, err := ReadFilePreview(repo, spacedFC.Path); err != nil || len(lines) != 1 || lines[0] != "two" {
+		t.Fatalf("ReadFilePreview(%q) failed: lines=%v err=%v", spacedFC.Path, lines, err)
+	}
+	if lines, _, _, err := ReadFilePreview(repo, quotedFC.Path); err != nil || len(lines) != 1 || lines[0] != "beta" {
+		t.Fatalf("ReadFilePreview(%q) failed: lines=%v err=%v", quotedFC.Path, lines, err)
+	}
+	if err := RevertHunk(ctx, repo, spacedFC, 0); err != nil {
+		t.Fatalf("RevertHunk on spaced path failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(spacedRel))); err != nil || string(got) != "one\n" {
+		t.Fatalf("unexpected content after spaced RevertHunk: %q err=%v", string(got), err)
+	}
+
+	// Verify GNU diff timestamp after tab on ---/+++ is stripped cleanly.
+	tsDiff := "diff --git a/demo.go b/demo.go\n--- a/demo.go\t2026-01-01 00:00:00 +0000\n+++ b/demo.go\t2026-01-02 00:00:00 +0000\n@@ -1 +1 @@\n-old\n+new\n"
+	parsed := ParseUnifiedDiff(tsDiff)
+	if len(parsed) != 1 || parsed[0].Path != "demo.go" {
+		t.Fatalf("expected timestamp suffix stripped from +++ path, got %+v", parsed)
+	}
+}
+
+func TestCaptureTreeHonorsUntrackedWhenShowUntrackedFilesNo(t *testing.T) {
+	t.Parallel()
+
+	repo, git := initTestRepo(t, nil)
+	ctx := t.Context()
+
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "base.txt")
+	git("commit", "-m", "init")
+	git("config", "status.showUntrackedFiles", "no")
+
+	if err := os.WriteFile(filepath.Join(repo, "agent_new.txt"), []byte("created by agent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	headTree := resolveHeadOrEmpty(ctx, repo)
+	captured, err := CaptureTree(ctx, repo)
+	if err != nil {
+		t.Fatalf("CaptureTree failed: %v", err)
+	}
+	if captured == headTree {
+		t.Fatalf("expected CaptureTree to include new untracked file even when status.showUntrackedFiles=no")
+	}
+	blob, err := runGit(ctx, repo, nil, "cat-file", "blob", "--end-of-options", captured+":agent_new.txt")
+	if err != nil || blob != "created by agent\n" {
+		t.Fatalf("expected agent_new.txt in captured tree, got %q err=%v", blob, err)
+	}
+}
+
+func TestParseUnifiedDiffOversizedSingleLineAndEarlyStop(t *testing.T) {
+	t.Parallel()
+
+	// Single added line larger than maxFileBytes must mark file Truncated without failing.
+	hugeLine := "+" + strings.Repeat("x", maxFileBytes+1024) + "\n"
+	raw := "diff --git a/bundle.min.js b/bundle.min.js\n--- a/bundle.min.js\n+++ b/bundle.min.js\n@@ -1 +1 @@\n-small\n" + hugeLine +
+		"diff --git a/ok.go b/ok.go\n--- a/ok.go\n+++ b/ok.go\n@@ -1 +1 @@\n-a\n+b\n"
+	files, err := ParseUnifiedDiffReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseUnifiedDiffReader failed: %v", err)
+	}
+	if len(files) != 2 || !files[0].Truncated || len(files[0].Hunks) != 0 {
+		t.Fatalf("expected oversized single-line file truncated cleanly, got %+v", files)
+	}
+	if files[1].Path != "ok.go" || files[1].Truncated || files[1].Additions != 1 {
+		t.Fatalf("expected subsequent file parsed normally after oversized line, got %+v", files[1])
+	}
+
+	// Early-stop on fileLimitHit in real git diff.
+	repo, git := initTestRepo(t, nil)
+	ctx := t.Context()
+	for _, name := range []string{"a.txt", "b.txt", "c.txt", "d.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-A")
+	git("commit", "-m", "init")
+	for _, name := range []string{"a.txt", "b.txt", "c.txt", "d.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sum, err := diffWorktreeAgainstBaseWithLimits(ctx, repo, ScopeUncommitted, "HEAD", "", diffLimits{
+		maxFiles:      2,
+		maxTotalBytes: 1024 * 1024,
+		maxUntracked:  10,
+	})
+	if err != nil {
+		t.Fatalf("diffWorktreeAgainstBaseWithLimits early-stop failed: %v", err)
+	}
+	if !sum.Truncated || len(sum.Files) != 2 {
+		t.Fatalf("expected Truncated=true and 2 files on maxFiles=2, got truncated=%v len=%d", sum.Truncated, len(sum.Files))
+	}
+}
+
+func TestReadCommitFilePreviewNormalizesRelPathAndBoundedUntracked(t *testing.T) {
+	t.Parallel()
+
+	repo, git := initTestRepo(t, nil)
+	ctx := t.Context()
+
+	if err := os.MkdirAll(filepath.Join(repo, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "dir", "a.go"), []byte("package dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "reconcile.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-m", "init")
+
+	for _, rel := range []string{"./dir/a.go", "dir//a.go"} {
+		lines, isBin, isTrunc, err := ReadCommitFilePreview(ctx, repo, "HEAD", rel)
+		if err != nil || isBin || isTrunc || len(lines) != 1 || lines[0] != "package dir" {
+			t.Fatalf("ReadCommitFilePreview(%q) failed: lines=%v bin=%v trunc=%v err=%v", rel, lines, isBin, isTrunc, err)
+		}
+	}
+
+	// listRepoFilesAndUntracked caps ordinary untracked entries while always preserving deletedPaths.
+	git("rm", "--cached", "reconcile.txt")
+	for _, name := range []string{"u1.txt", "u2.txt", "u3.txt", "u4.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, untracked := listRepoFilesAndUntracked(ctx, repo, map[string]bool{"reconcile.txt": true}, 2)
+	foundReconcile := false
+	for _, p := range untracked {
+		if p == "reconcile.txt" {
+			foundReconcile = true
+		}
+	}
+	if !foundReconcile {
+		t.Fatalf("expected deletedPath reconcile.txt preserved despite maxUntracked cap, got %v", untracked)
+	}
+	if len(untracked) != 3 { // 2 capped ordinary untracked + 1 deletedPath
+		t.Fatalf("expected 3 untracked entries (2 capped + 1 deletedPath), got %d (%v)", len(untracked), untracked)
+	}
+}

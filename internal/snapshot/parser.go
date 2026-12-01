@@ -77,11 +77,11 @@ func ParseUnifiedDiff(raw string) []FileChange {
 // ParseUnifiedDiffReader streams `git diff --no-color` output from r into structured FileChanges
 // without buffering the entire raw diff in memory.
 func ParseUnifiedDiffReader(r io.Reader) ([]FileChange, error) {
-	files, _, err := parseUnifiedDiffReaderWithLimits(r, defaultDiffLimits)
+	files, _, _, err := parseUnifiedDiffReaderWithLimits(r, defaultDiffLimits)
 	return files, err
 }
 
-func parseUnifiedDiffReaderWithLimits(r io.Reader, limits diffLimits) ([]FileChange, bool, error) {
+func parseUnifiedDiffReaderWithLimits(r io.Reader, limits diffLimits) ([]FileChange, bool, bool, error) {
 	p := diffParser{
 		limits: limits,
 		files:  []FileChange{},
@@ -103,23 +103,77 @@ type diffParser struct {
 	fileLimitHit     bool
 }
 
-func (p *diffParser) parse(r io.Reader) ([]FileChange, bool, error) {
+func (p *diffParser) parse(r io.Reader) ([]FileChange, bool, bool, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	for {
-		line, err := br.ReadString('\n')
-		line = strings.TrimRight(line, "\r\n")
-		if line != "" || err == nil {
+		line, oversized, eof, err := readLineBounded(br, maxFileBytes)
+		if err != nil {
+			return nil, false, false, err
+		}
+		if oversized {
+			p.handleOversizedLine()
+		} else if line != "" || !eof {
 			p.processLine(line)
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, false, err
+		if p.fileLimitHit || eof {
+			break
 		}
 	}
 	p.flushFile()
-	return p.files, p.summaryTruncated, nil
+	return p.files, p.summaryTruncated, p.fileLimitHit, nil
+}
+
+func (p *diffParser) handleOversizedLine() {
+	if p.fileLimitHit {
+		return
+	}
+	p.totalDiffBytes += maxFileBytes + 1
+	if p.limits.maxTotalBytes > 0 && p.totalDiffBytes > p.limits.maxTotalBytes {
+		p.summaryTruncated = true
+	}
+	if p.cur != nil && !p.cur.Truncated {
+		p.cur.Truncated = true
+		p.cur.Hunks = []Hunk{}
+		p.cur.Additions = 0
+		p.cur.Deletions = 0
+		p.curHunk = nil
+	}
+}
+
+func readLineBounded(br *bufio.Reader, maxLen int) (string, bool, bool, error) {
+	frag, err := br.ReadSlice('\n')
+	if err == nil {
+		return strings.TrimRight(string(frag), "\r\n"), false, false, nil
+	}
+	if errors.Is(err, io.EOF) {
+		return strings.TrimRight(string(frag), "\r\n"), false, true, nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return "", false, false, err
+	}
+
+	var sb strings.Builder
+	sb.Grow(min(maxLen, len(frag)*2))
+	sb.Write(frag)
+	oversized := sb.Len() > maxLen
+	for errors.Is(err, bufio.ErrBufferFull) {
+		frag, err = br.ReadSlice('\n')
+		if !oversized {
+			if sb.Len()+len(frag) > maxLen {
+				oversized = true
+			} else {
+				sb.Write(frag)
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", oversized, false, err
+	}
+	eof := errors.Is(err, io.EOF)
+	if oversized {
+		return "", true, eof, nil
+	}
+	return strings.TrimRight(sb.String(), "\r\n"), false, eof, nil
 }
 
 func (p *diffParser) flushFile() {
@@ -222,6 +276,7 @@ func (p *diffParser) parseHeaderLine(line string) {
 		p.cur.Path = unquoteGitPath(rest)
 		p.cur.Status = "R"
 	} else if rawOld, ok := strings.CutPrefix(line, "--- "); ok {
+		rawOld, _, _ = strings.Cut(rawOld, "\t")
 		if rawOld != "/dev/null" {
 			oldPath := strings.TrimPrefix(unquoteGitPath(rawOld), "a/")
 			if oldPath != "" && p.cur.Status == "R" && p.cur.OldPath == "" {
@@ -229,6 +284,7 @@ func (p *diffParser) parseHeaderLine(line string) {
 			}
 		}
 	} else if rawNew, ok := strings.CutPrefix(line, "+++ "); ok {
+		rawNew, _, _ = strings.Cut(rawNew, "\t")
 		if rawNew != "/dev/null" {
 			if newPath := strings.TrimPrefix(unquoteGitPath(rawNew), "b/"); newPath != "" {
 				p.cur.Path = newPath

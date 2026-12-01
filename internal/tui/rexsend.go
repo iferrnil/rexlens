@@ -27,17 +27,13 @@ type sourcePaneInfo struct {
 }
 
 func resolveRexBin() (string, error) {
-	bin, err := exec.LookPath("rex")
-	if err == nil {
-		return bin, nil
-	}
 	if dir := strings.TrimSpace(os.Getenv("REX_BIN_DIR")); dir != "" {
 		cand := filepath.Join(dir, "rex")
-		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return cand, nil
 		}
 	}
-	return "", err
+	return exec.LookPath("rex")
 }
 
 func isInsideRex() bool {
@@ -119,11 +115,13 @@ func resolveSelfRexSession(ctx context.Context, fallbackSession string) string {
 	if s := strings.TrimSpace(os.Getenv("REX_SESSION")); s != "" && validateTargetID(s, "session ID") == nil {
 		return s
 	}
+	if isInsideRex() {
+		if s := querySelfRexSession(ctx); s != "" {
+			return s
+		}
+	}
 	if s := strings.TrimSpace(fallbackSession); s != "" && validateTargetID(s, "session ID") == nil {
 		return s
-	}
-	if isInsideRex() {
-		return querySelfRexSession(ctx)
 	}
 	return ""
 }
@@ -131,9 +129,18 @@ func resolveSelfRexSession(ctx context.Context, fallbackSession string) string {
 // loadSourcePane resolves the most recent invoking Rex pane from <git-dir>/rexlens/source-pane.json
 // when running inside Rex, rejecting self-references and validating recorded blocks against session.view.
 func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock string) (string, string) {
-	selfBlock := os.Getenv("REX_BLOCK")
-	inRex := isInsideRex() || (fallbackSession != "" && fallbackBlock != "")
-	selfSession := os.Getenv("REX_SESSION")
+	selfBlock := strings.TrimSpace(os.Getenv("REX_BLOCK"))
+	fallbackSession = strings.TrimSpace(fallbackSession)
+	fallbackBlock = strings.TrimSpace(fallbackBlock)
+	validFallback := fallbackSession != "" && fallbackBlock != "" &&
+		validateTargetID(fallbackSession, "session ID") == nil &&
+		validateTargetID(fallbackBlock, "block ID") == nil
+
+	inRex := isInsideRex() || validFallback
+	selfSession := strings.TrimSpace(os.Getenv("REX_SESSION"))
+	if selfSession != "" && validateTargetID(selfSession, "session ID") != nil {
+		selfSession = ""
+	}
 
 	views := map[string]*rexSessionView{}
 	queryView := func(sessionID string) *rexSessionView {
@@ -151,6 +158,21 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 		return v
 	}
 
+	validateCandidate := func(sessID, blkID string) bool {
+		if blkID == selfBlock {
+			return false
+		}
+		if selfSession != "" && sessID != selfSession {
+			v := queryView(sessID)
+			return v != nil && v.hasBlock(blkID)
+		}
+		if selfSession == "" {
+			return true
+		}
+		v := queryView(selfSession)
+		return v == nil || v.hasBlock(blkID)
+	}
+
 	if inRex {
 		if selfSession == "" {
 			selfSession = resolveSelfRexSession(ctx, fallbackSession)
@@ -161,27 +183,14 @@ func loadSourcePane(ctx context.Context, repoDir, fallbackSession, fallbackBlock
 			if json.Unmarshal(data, &info) == nil &&
 				validateTargetID(info.SessionID, "session ID") == nil &&
 				validateTargetID(info.BlockID, "block ID") == nil &&
-				info.BlockID != selfBlock {
-				if selfSession != "" && info.SessionID != selfSession {
-					if v := queryView(info.SessionID); v != nil && v.hasBlock(info.BlockID) {
-						return info.SessionID, info.BlockID
-					}
-				} else if selfSession == "" {
-					return info.SessionID, info.BlockID
-				} else if v := queryView(selfSession); v == nil || v.hasBlock(info.BlockID) {
-					return info.SessionID, info.BlockID
-				}
+				validateCandidate(info.SessionID, info.BlockID) {
+				return info.SessionID, info.BlockID
 			}
 		}
 	}
 
-	if fallbackSession != "" && fallbackBlock != "" && fallbackBlock != selfBlock {
-		if selfSession == "" || fallbackSession != selfSession {
-			return fallbackSession, fallbackBlock
-		}
-		if v := queryView(selfSession); v == nil || v.hasBlock(fallbackBlock) {
-			return fallbackSession, fallbackBlock
-		}
+	if validFallback && validateCandidate(fallbackSession, fallbackBlock) {
+		return fallbackSession, fallbackBlock
 	}
 	if selfSession != "" && selfBlock != "" {
 		if peer := queryView(selfSession).findPeerBlockID(selfBlock); peer != "" {
@@ -226,7 +235,8 @@ func sendToRexPaneWithMode(ctx context.Context, sessionID, blockID, text string,
 	if err := validateTargetID(blockID, "Rex block ID"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(text) == "" {
+	payload := sanitizePastePayload(text)
+	if strings.TrimSpace(payload) == "" {
 		return errors.New("nothing to send")
 	}
 	rexBin, err := resolveRexBin()
@@ -234,7 +244,6 @@ func sendToRexPaneWithMode(ctx context.Context, sessionID, blockID, text string,
 		return fmt.Errorf("rex CLI not found in PATH: %w", err)
 	}
 
-	payload := sanitizePastePayload(text)
 	if useBracketedPaste {
 		payload = bracketedPasteStart + payload + bracketedPasteEnd
 	}
@@ -424,6 +433,7 @@ type rexProcEntry struct {
 
 type rexTerminalProcess struct {
 	Foreground        *rexProcEntry `json:"foreground"`
+	Child             *rexProcEntry `json:"child"`
 	Name              string        `json:"name"`
 	ProcessName       string        `json:"process_name"`
 	Comm              string        `json:"comm"`
@@ -439,19 +449,24 @@ func parseIdleShellName(procJSON []byte) (string, bool) {
 		val     string
 		cmdLine bool
 	}
-	cands := make([]candidate, 0, 10)
-	if proc.Foreground != nil {
-		if len(proc.Foreground.Argv) > 0 {
-			cands = append(cands, candidate{proc.Foreground.Argv[0], false})
+	cands := make([]candidate, 0, 16)
+	appendEntry := func(entry *rexProcEntry) {
+		if entry == nil {
+			return
+		}
+		if len(entry.Argv) > 0 {
+			cands = append(cands, candidate{entry.Argv[0], false})
 		}
 		cands = append(cands,
-			candidate{proc.Foreground.Argv0, false},
-			candidate{proc.Foreground.Name, false},
-			candidate{proc.Foreground.ProcessName, false},
-			candidate{proc.Foreground.Comm, false},
-			candidate{proc.Foreground.Command, true},
+			candidate{entry.Argv0, false},
+			candidate{entry.Name, false},
+			candidate{entry.ProcessName, false},
+			candidate{entry.Comm, false},
+			candidate{entry.Command, true},
 		)
 	}
+	appendEntry(proc.Foreground)
+	appendEntry(proc.Child)
 	cands = append(cands,
 		candidate{proc.ForegroundProcess, true},
 		candidate{proc.Name, false},
@@ -596,7 +611,9 @@ func sendToTmuxPane(ctx context.Context, paneID, text string) error {
 		return err
 	}
 	if err := runCmdWithStderr(ctx, "tmux paste-buffer", "", tmuxBin, "paste-buffer", "-p", "-d", "-r", "-b", bufName, "-t", paneID); err != nil {
-		_ = exec.CommandContext(ctx, tmuxBin, "delete-buffer", "-b", bufName).Run()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		_ = exec.CommandContext(cleanupCtx, tmuxBin, "delete-buffer", "-b", bufName).Run()
+		cleanupCancel()
 		return err
 	}
 

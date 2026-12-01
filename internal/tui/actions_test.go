@@ -284,3 +284,70 @@ func TestStartCommentMixedDelAddPrefersNewSideAndLexerCache(t *testing.T) {
 		t.Fatalf("expected go code fence language")
 	}
 }
+
+func TestVisibleChangedFileIndicesFollowsVisualSidebarOrder(t *testing.T) {
+	t.Parallel()
+
+	// Git ASCII order puts README.md before dir/a.go; 2-level grouped sidebar puts dir/a.go, dir/b.go before README.md.
+	summary := snapshot.DiffSummary{
+		Scope: snapshot.ScopeUncommitted,
+		Files: []snapshot.FileChange{
+			{Path: "README.md", Status: "M", Kind: snapshot.KindFile},
+			{Path: "dir/b.go", Status: "M", Kind: snapshot.KindFile},
+			{Path: "dir/a.go", Status: "M", Kind: snapshot.KindFile},
+		},
+	}
+	m := newSizedTestModel(t, 120, 24, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "changed", MemoryComments: true}, summary)
+	// Start at README.md (bottom of sidebar), ']' wraps to top visual file dir/a.go -> dir/b.go -> README.md.
+	next, _ := m.Update(tea.KeyPressMsg{Text: "]"})
+	m = next.(Model)
+	if m.selectedPath != "dir/a.go" {
+		t.Fatalf("expected ']' from bottom root file README.md to wrap to first visual file dir/a.go, got %q", m.selectedPath)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "]"})
+	m = next.(Model)
+	if m.selectedPath != "dir/b.go" {
+		t.Fatalf("expected second ']' to step to dir/b.go, got %q", m.selectedPath)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "["})
+	m = next.(Model)
+	if m.selectedPath != "dir/a.go" {
+		t.Fatalf("expected '[' to step back to dir/a.go, got %q", m.selectedPath)
+	}
+}
+
+func TestReviewedSaveGatePreventsOutOfOrderOverwrite(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newModel(Options{RepoDir: repo, Scope: snapshot.ScopeUncommitted})
+	m.summary = snapshot.DiffSummary{
+		Scope: snapshot.ScopeUncommitted,
+		Files: []snapshot.FileChange{{Path: "a.go", Status: "M", Kind: snapshot.KindFile}},
+	}
+	m.recomputeDerivedCaches()
+	m.selectedIdx = 0
+	m.selectedPath = "a.go"
+
+	// Rapid toggle: mark reviewed (seq=1), then immediately unmark (seq=2).
+	next, cmd1 := m.toggleCurrentFileReviewed()
+	m = next.(Model)
+	next, cmd2 := m.toggleCurrentFileReviewed()
+	m = next.(Model)
+	if cmd1 == nil || cmd2 == nil {
+		t.Fatalf("expected both reviewed toggles to return save cmds")
+	}
+
+	// Execute out of order: newer seq=2 finishes first, then stale seq=1 runs second.
+	_ = cmd2()
+	_ = cmd1()
+
+	loaded := loadReviewedByScope(t.Context(), repo)
+	if len(loaded[snapshot.ScopeUncommitted]) != 0 {
+		t.Fatalf("expected stale seq=1 write to be skipped so final unmarked state persists, got %+v", loaded)
+	}
+}

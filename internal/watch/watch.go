@@ -521,6 +521,12 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) (EventKind, string, bool) {
 
 	if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
 		w.pruneSubtree(w.watchedDirs, clean)
+		if w.focusDir != "" && isWithinDir(w.focusDir, clean) {
+			if !w.coreDirs[w.focusDir] {
+				_ = w.fsw.Remove(w.focusDir)
+			}
+			w.focusDir = ""
+		}
 	}
 
 	if ev.Has(fsnotify.Create) && !w.degraded.Load() && !w.watchedDirs[clean] && isNonSymlinkDir(clean) {
@@ -658,6 +664,9 @@ func mergeEvents(a, b Event) Event {
 func isWithinDir(path, dir string) bool {
 	if path == dir {
 		return true
+	}
+	if dir == string(filepath.Separator) {
+		return strings.HasPrefix(path, dir)
 	}
 	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }

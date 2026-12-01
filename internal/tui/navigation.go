@@ -396,13 +396,6 @@ func (m Model) visibleChangedFileIndices() []int {
 	if len(m.summary.Files) == 0 {
 		return nil
 	}
-	if (!m.hideReviewed || !m.canReviewMark()) && (m.treeSortMode == TreeSortPath || !m.canSortTree()) && strings.TrimSpace(m.filterQuery) == "" {
-		order := make([]int, len(m.summary.Files))
-		for i := range order {
-			order[i] = i
-		}
-		return order
-	}
 	seen := make([]bool, len(m.summary.Files))
 	order := make([]int, 0, len(m.summary.Files))
 	for _, r := range m.treeRows {
@@ -411,10 +404,14 @@ func (m Model) visibleChangedFileIndices() []int {
 			order = append(order, r.fileIdx)
 		}
 	}
-	if len(order) > 0 {
+	isFiltered := strings.TrimSpace(m.filterQuery) != "" || (m.hideReviewed && m.canReviewMark())
+	if isFiltered && len(order) > 0 {
 		return order
 	}
 	for i, f := range m.summary.Files {
+		if seen[i] {
+			continue
+		}
 		if m.hideReviewed && m.canReviewMark() && m.isFileReviewed(f.Path) {
 			continue
 		}
@@ -437,7 +434,7 @@ func (m *Model) moveFileSelection(delta int) tea.Cmd {
 			next = order[len(order)-1]
 		}
 	} else {
-		nextPos := clampIndex(pos+delta, len(order))
+		nextPos := ((pos+delta)%len(order) + len(order)) % len(order)
 		next = order[nextPos]
 	}
 	if next == m.selectedIdx {
@@ -470,6 +467,13 @@ func (m *Model) ensureTreeVisible() {
 	}
 	if h <= 0 {
 		return
+	}
+	maxScroll := max(0, len(m.treeRows)-h)
+	if m.fileScroll > maxScroll {
+		m.fileScroll = maxScroll
+	}
+	if m.fileScroll < 0 {
+		m.fileScroll = 0
 	}
 	if m.treeCursor < m.fileScroll {
 		m.fileScroll = m.treeCursor

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -83,5 +84,33 @@ func TestWriteJSONAndReadRootFileLimited(t *testing.T) {
 
 	if _, _, err := ReadRootFileLimited(root, "nested", 1024); err == nil {
 		t.Fatal("expected directory open to be rejected as non-regular file")
+	}
+}
+
+func TestReadRootFileLimitedAndWriteFileRejectFIFO(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo failed: %v", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("OpenRoot failed: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if _, _, err := ReadRootFileLimited(root, "pipe.fifo", 1024); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("expected ErrNotRegularFile for FIFO read, got %v", err)
+	}
+
+	if err := WriteFile(WriteRequest{
+		Path:         fifoPath,
+		ExpectedHash: HashBytes([]byte("anything")),
+		Content:      []byte("data"),
+	}); !errors.Is(err, ErrNotRegularFile) {
+		t.Fatalf("expected ErrNotRegularFile for FIFO write, got %v", err)
 	}
 }

@@ -272,6 +272,9 @@ func upperAlnumRunLen(s string) int {
 }
 
 func containsHardcodedSecretAssign(line string) bool {
+	if len(line) < 18 || !strings.ContainsAny(line, "=:") {
+		return false
+	}
 	lower := strings.ToLower(line)
 	for _, kw := range secretKeywords {
 		offset := 0

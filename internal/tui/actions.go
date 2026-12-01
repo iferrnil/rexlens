@@ -1300,7 +1300,8 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 		}
 		m.statusMsg = fmt.Sprintf("Unmarked %s reviewed (%d/%d)", filepath.Base(f.Path), m.reviewedCount(), len(m.summary.Files))
 		if saveEligible {
-			return m, saveReviewedEntryCmd(m.repoDir, m.scope, f.Path, digest, false)
+			seq := m.reviewedSaveGate.nextSeq()
+			return m, saveReviewedScopeCmd(m.repoDir, m.scope, m.reviewedFiles, m.reviewedSaveGate, seq)
 		}
 		return m, nil
 	}
@@ -1309,7 +1310,8 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 	m.recomputeDerivedCaches()
 	var saveCmd tea.Cmd
 	if saveEligible {
-		saveCmd = saveReviewedEntryCmd(m.repoDir, m.scope, f.Path, digest, true)
+		seq := m.reviewedSaveGate.nextSeq()
+		saveCmd = saveReviewedScopeCmd(m.repoDir, m.scope, m.reviewedFiles, m.reviewedSaveGate, seq)
 	}
 	total := len(m.summary.Files)
 	done := m.reviewedCount()

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // ErrHashMismatch indicates the target file changed on disk since it was read.
@@ -44,6 +45,9 @@ func WriteFile(req WriteRequest) error {
 	if statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing to overwrite symlink %q", req.Path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file %q: %w", req.Path, ErrNotRegularFile)
 		}
 		perm = info.Mode().Perm()
 	} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -135,7 +139,18 @@ func WriteJSON(path string, v any) error {
 // ReadRootFileLimited opens local inside root, rejects non-regular files, and reads
 // at most maxBytes. Returns (nil, true, nil) when the file exceeds maxBytes.
 func ReadRootFileLimited(root *os.Root, local string, maxBytes int64) ([]byte, bool, error) {
-	f, err := root.Open(local)
+	statInfo, err := root.Stat(local)
+	if err != nil {
+		return nil, false, err
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, false, ErrNotRegularFile
+	}
+	if statInfo.Size() > maxBytes {
+		return nil, true, nil
+	}
+
+	f, err := root.OpenFile(local, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, false, err
 	}

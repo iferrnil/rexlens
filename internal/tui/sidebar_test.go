@@ -67,7 +67,7 @@ func TestSidebarSemanticStatusColorsAndDirRollup(t *testing.T) {
 		{Path: "pkg/renamed/move.go", Status: "R", Additions: 1, Deletions: 1},
 	}
 
-	rows := buildTreeRowsFiltered(files, nil, false, map[string]bool{}, "", nil)
+	rows := buildTreeRowsFiltered(files, nil, true, map[string]bool{}, "", nil)
 	dirStatus := map[string]string{}
 	for _, r := range rows {
 		if r.isDir {
@@ -125,7 +125,7 @@ func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
 	}
 
 	// Wide terminal: collapsed dir shows dot •; expanded tree omits inner │ guides, omits • on dir,
-	// omits · placeholder on unchanged files, and aligns (2) M on the right.
+	// omits · placeholder on unchanged files, keeps M on left of filename, and aligns (2) on the right.
 	mWide := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
 	next, _ := mWide.Update(tea.WindowSizeMsg{Width: 160, Height: 24})
 	mWide = next.(Model)
@@ -169,23 +169,26 @@ func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
 	if strings.Contains(expandedPlain, "· plain.go") || !strings.Contains(expandedPlain, "plain.go") {
 		t.Fatalf("expected unchanged file without leading dot '· ', got:\n%s", expandedPlain)
 	}
-	if !strings.Contains(expandedPlain, "model.go") || !strings.Contains(expandedPlain, "(2) M") {
-		t.Fatalf("expected wide sidebar to show right-aligned '(2) M' for model.go, got:\n%s", expandedPlain)
+	if !strings.Contains(expandedPlain, "M model.go") || !strings.Contains(expandedPlain, "(2)") {
+		t.Fatalf("expected wide sidebar to show left 'M model.go' and right '(2)', got:\n%s", expandedPlain)
+	}
+	if strings.Contains(expandedPlain, "(2) M") {
+		t.Fatalf("expected status badge on left of filename rather than right of comment badge, got:\n%s", expandedPlain)
 	}
 	if strings.Contains(expandedPlain, "+42") || strings.Contains(expandedPlain, "-5") ||
 		strings.Contains(expandedPlain, "+99") || strings.Contains(expandedPlain, "-11") {
 		t.Fatalf("expected wide sidebar to omit +N/-M diff stats, got:\n%s", expandedPlain)
 	}
 
-	// Reviewed file shows (2) ✓ on the right and updates top border counter to 1/2 ✓.
+	// Reviewed file shows ✓ immediately to the left of the filename and updates top border counter to 1/2 ✓.
 	mWide.reviewedFiles["dir/model.go"] = fileChangeDigest(files[0])
 	mWide.recomputeDerivedCaches()
 	reviewedPlain := ansi.Strip(mWide.renderSidebar(mWide.contentHeight()))
-	if !strings.Contains(reviewedPlain, "(2) ✓") || !strings.Contains(reviewedPlain, "1/2 ✓") {
-		t.Fatalf("expected reviewed file to show right-aligned '(2) ✓' and border '1/2 ✓', got:\n%s", reviewedPlain)
+	if !strings.Contains(reviewedPlain, "✓ model.go") || !strings.Contains(reviewedPlain, "(2)") || !strings.Contains(reviewedPlain, "1/2 ✓") {
+		t.Fatalf("expected reviewed file to show left '✓ model.go', right '(2)', and border '1/2 ✓', got:\n%s", reviewedPlain)
 	}
 
-	// Narrow terminal (sidebarWidth=22, innerW=20): long filename keeps right-aligned (1) M without diffstat.
+	// Narrow terminal (sidebarWidth=22, innerW=20): long filename keeps left status M and right comment badge (1) without diffstat.
 	mNarrow := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
 	next, _ = mNarrow.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	mNarrow = next.(Model)
@@ -197,8 +200,8 @@ func TestSidebarRightColumnOmitsDiffStatsAndKeepsBadges(t *testing.T) {
 	})
 	mNarrow = next.(Model)
 	narrowPlain := ansi.Strip(mNarrow.renderSidebar(mNarrow.contentHeight()))
-	if !strings.Contains(narrowPlain, "(1) M") || !strings.Contains(narrowPlain, "very_long") {
-		t.Fatalf("expected narrow sidebar to preserve right-aligned '(1) M', got:\n%s", narrowPlain)
+	if !strings.Contains(narrowPlain, "(1)") || !strings.Contains(narrowPlain, "M very_long") {
+		t.Fatalf("expected narrow sidebar to preserve left 'M ' status and right '(1)', got:\n%s", narrowPlain)
 	}
 	if strings.Contains(narrowPlain, "+99") || strings.Contains(narrowPlain, "-11") {
 		t.Fatalf("expected narrow sidebar to omit +99/-11 diff stats, got:\n%s", narrowPlain)
@@ -371,7 +374,9 @@ func TestTruncatePathPrefixLeftRespectsWidthBudget(t *testing.T) {
 		{"a/b/c/d/", 5, "…/d/"},
 		{"a/b/c/d/", 6, "…/c/d/"},
 		{"a/b/c/d/", 8, "a/b/c/d/"},
-		{"internal/tui/", 8, "…/l/tui/"},
+		{"internal/tui/", 8, "…/tui/"},
+		{"src/main/java/com/acme/", 10, "…/acme/"},
+		{"src/main/java/com/acme/", 14, "…/com/acme/"},
 		{"中文目录/子目录/", 10, "…/子目录/"},
 	}
 
@@ -383,5 +388,142 @@ func TestTruncatePathPrefixLeftRespectsWidthBudget(t *testing.T) {
 		if w := ansi.StringWidth(got); w > tc.maxW {
 			t.Fatalf("truncatePathPrefixLeft(%q, %d) = %q has width %d > %d", tc.prefix, tc.maxW, got, w, tc.maxW)
 		}
+	}
+}
+
+func TestSidebarDeepDirLeftTruncationAndFullTreeCompactIndent(t *testing.T) {
+	t.Parallel()
+
+	// Changed mode (2-level grouped) in narrow sidebar preserves leaf dir name via left ellipsis.
+	mChanged := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "changed"})
+	next, _ := mChanged.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	mChanged = next.(Model)
+	next, _ = mChanged.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{
+			Scope:      snapshot.ScopeUncommitted,
+			TotalFiles: 1,
+			Files: []snapshot.FileChange{
+				{Path: "src/main/java/com/acme/orders/handler.go", Status: "M", Additions: 3},
+			},
+		},
+	})
+	mChanged = next.(Model)
+	changedPlain := ansi.Strip(mChanged.renderSidebar(mChanged.contentHeight()))
+	if !strings.Contains(changedPlain, "…/") || !strings.Contains(changedPlain, "orders") || !strings.Contains(changedPlain, "M handler.go") {
+		t.Fatalf("expected narrow grouped view to left-truncate ancestor and preserve leaf dir 'orders' + 'M handler.go', got:\n%s", changedPlain)
+	}
+
+	// Full nested tree mode uses compact 1-space indent per depth level.
+	mAll := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "all"})
+	next, _ = mAll.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	mAll = next.(Model)
+	next, _ = mAll.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{
+			Scope:      snapshot.ScopeUncommitted,
+			TotalFiles: 2,
+			Files: []snapshot.FileChange{
+				{Path: "a/b/c/leaf.go", Status: "M", Additions: 1},
+				{Path: "a/top.go", Status: "A", Additions: 1},
+			},
+			AllFiles: []string{"a/b/c/leaf.go", "a/top.go"},
+		},
+	})
+	mAll = next.(Model)
+	allPlain := ansi.Strip(mAll.renderSidebar(mAll.contentHeight()))
+	if !strings.Contains(allPlain, "│ ▾ a ") || !strings.Contains(allPlain, "│  ▾ b/c ") || !strings.Contains(allPlain, "│▏  M leaf.go") || !strings.Contains(allPlain, "│  A top.go") {
+		t.Fatalf("expected full nested tree to use compact 1-space indent per level, got:\n%s", allPlain)
+	}
+}
+
+func TestSidebarCursorSyncOnToggleAllAndFileScrollClamp(t *testing.T) {
+	t.Parallel()
+
+	allFiles := make([]string, 0, 40)
+	for i := range 38 {
+		allFiles = append(allFiles, fmt.Sprintf("pkg/mod_%02d/file.go", i))
+	}
+	allFiles = append(allFiles, "internal/tui/sidebar.go", "README.md")
+
+	files := []snapshot.FileChange{
+		{Path: "README.md", Status: "M", Additions: 1},
+		{Path: "internal/tui/sidebar.go", Status: "M", Additions: 5},
+	}
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "changed"})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	m = next.(Model)
+	next, _ = m.Update(diffLoadedMsg{
+		summary: snapshot.DiffSummary{
+			Scope:      snapshot.ScopeUncommitted,
+			TotalFiles: len(files),
+			Files:      files,
+			AllFiles:   allFiles,
+		},
+	})
+	m = next.(Model)
+
+	// Initial load selects README.md (at bottom of 2-level grouped tree); treeCursor must sync to it, not dir header 0.
+	if m.treeRows[m.treeCursor].path != "README.md" {
+		t.Fatalf("expected initial treeCursor synced to README.md, got cursor=%d row=%+v", m.treeCursor, m.treeRows[m.treeCursor])
+	}
+
+	// Switch to all-files tree ('a') and scroll down, then toggle back to changed-only ('a').
+	next, _ = m.Update(tea.KeyPressMsg{Text: "a"})
+	m = next.(Model)
+	if !m.showAllFiles || m.treeRows[m.treeCursor].path != "README.md" {
+		t.Fatalf("expected 'a' to sync treeCursor to README.md in full tree, showAll=%v cursor=%d row=%+v", m.showAllFiles, m.treeCursor, m.treeRows[m.treeCursor])
+	}
+	m.fileScroll = 25
+	next, _ = m.Update(tea.KeyPressMsg{Text: "a"})
+	m = next.(Model)
+	if m.showAllFiles || m.treeRows[m.treeCursor].path != "README.md" {
+		t.Fatalf("expected second 'a' to sync treeCursor to README.md in grouped view, showAll=%v cursor=%d row=%+v", m.showAllFiles, m.treeCursor, m.treeRows[m.treeCursor])
+	}
+	if m.fileScroll != 0 {
+		t.Fatalf("expected fileScroll clamped to 0 when tree shrinks below viewport height, got %d", m.fileScroll)
+	}
+
+	// Verify scrollbar thumb stays visible when fileScroll exceeds maxScroll after height grows or rows shrink.
+	many := make([]snapshot.FileChange, 0, 25)
+	for i := range 25 {
+		many = append(many, snapshot.FileChange{Path: fmt.Sprintf("dir/f_%02d.go", i), Status: "M"})
+	}
+	next, _ = m.Update(diffLoadedMsg{summary: snapshot.DiffSummary{Scope: snapshot.ScopeUncommitted, TotalFiles: len(many), Files: many}})
+	m = next.(Model)
+	m.fileScroll = 999
+	m.ensureTreeVisible()
+	maxExpected := max(0, len(m.treeRows)-m.contentHeight())
+	if m.fileScroll > maxExpected {
+		t.Fatalf("expected ensureTreeVisible to clamp fileScroll <= %d, got %d", maxExpected, m.fileScroll)
+	}
+	out := ansi.Strip(m.renderSidebar(m.contentHeight()))
+	if !strings.Contains(out, "┃") {
+		t.Fatalf("expected scrollbar thumb '┃' visible after clamping fileScroll, got:\n%s", out)
+	}
+}
+
+func TestSidebarPathSplitLabelHighlightsParentSegments(t *testing.T) {
+	t.Parallel()
+
+	m := newModel(Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted})
+	m.filterQuery = "acme"
+
+	// Parent segment match inside left-truncated grouped dir header must be highlighted (underlined+bold accent).
+	rendered, w := m.renderPathSplitLabel("src/main/java/com/acme/orders", m.theme.TreeDirFg, nil, true, 16)
+	plain := ansi.Strip(rendered)
+	if plain != "…/acme/orders" || w != ansi.StringWidth(plain) {
+		t.Fatalf("unexpected truncated path label: plain=%q w=%d", plain, w)
+	}
+	wantHi := renderStyledSeg("acme", m.theme.Accent, nil, true, true)
+	if !strings.Contains(rendered, wantHi) {
+		t.Fatalf("expected parent segment 'acme' highlighted in rendered label, got %q (want substring %q)", rendered, wantHi)
+	}
+
+	// Cross-segment query highlights both parent and leaf segments.
+	m.filterQuery = "tui/side"
+	crossRendered, _ := m.renderPathSplitLabel("internal/tui/sidebar.go", m.theme.TextPrimary, nil, false, 30)
+	if !strings.Contains(crossRendered, renderStyledSeg("tui/", m.theme.Accent, nil, true, true)) ||
+		!strings.Contains(crossRendered, renderStyledSeg("side", m.theme.Accent, nil, true, true)) {
+		t.Fatalf("expected cross-segment query 'tui/side' to highlight both 'tui/' and 'side', got %q", crossRendered)
 	}
 }

@@ -4,9 +4,14 @@ package hook
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/lang/rexlens/internal/snapshot"
 )
+
+// agyOpenTurnMaxAge caps how long an unclosed agy turn is reused across mid-turn
+// PreInvocation model calls. Older unclosed turns are treated as interrupted and closed.
+const agyOpenTurnMaxAge = 30 * time.Minute
 
 // Agent identifies a supported coding agent CLI.
 type Agent string
@@ -45,6 +50,11 @@ func Handle(ctx context.Context, req Request) error {
 
 	switch req.Event {
 	case EventTurnStart:
+		// agy fires PreInvocation before every model call within a single turn.
+		// Reuse the active unclosed agy turn instead of repeatedly snapshotting and splitting it.
+		if req.Agent == AgentAgy && hasActiveAgyTurn(req.RepoDir, time.Now().UTC()) {
+			return nil
+		}
 		if _, err := snapshot.RecordTurnStart(ctx, req.RepoDir, string(req.Agent)); err != nil {
 			return fmt.Errorf("recording turn start: %w", err)
 		}
@@ -57,4 +67,20 @@ func Handle(ctx context.Context, req Request) error {
 	}
 
 	return nil
+}
+
+func hasActiveAgyTurn(repoDir string, now time.Time) bool {
+	hist, err := snapshot.LoadTurnHistory(repoDir)
+	if err != nil || len(hist.Turns) == 0 {
+		return false
+	}
+	last := hist.Turns[len(hist.Turns)-1]
+	if last.Agent != string(AgentAgy) || last.EndTree != "" {
+		return false
+	}
+	if last.StartedAt.IsZero() {
+		return false
+	}
+	age := now.Sub(last.StartedAt)
+	return age >= 0 && age < agyOpenTurnMaxAge
 }

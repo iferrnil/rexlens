@@ -12,7 +12,7 @@ all: fmt vet test build
 ## build: Build the rexlens CLI binary
 build:
 	@mkdir -p bin
-	$(GO) build $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rexlens
+	CGO_ENABLED=0 $(GO) build -trimpath $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rexlens
 
 ## install: Build and install rexlens binary and Rex Lua plugin
 install: build

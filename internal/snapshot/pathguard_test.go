@@ -105,3 +105,30 @@ func TestRevertAndPreviewRejectTraversalAndDashRefs(t *testing.T) {
 		t.Fatalf("expected ReadCommitFilePreview to reject flag-like ref")
 	}
 }
+
+func TestResolveSafeRepoPathRejectsDanglingSymlink(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	outside := t.TempDir()
+	outsideNew := filepath.Join(outside, "nonexistent.txt")
+
+	if err := os.Symlink(outsideNew, filepath.Join(repo, "dangling.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// followLeaf=true must reject a dangling symlink (e.g. $EDITOR handoff cannot create outside file).
+	if _, err := ResolveSafeRepoPath(repo, "dangling.txt", true); err == nil {
+		t.Fatalf("expected ResolveSafeRepoPath(..., followLeaf=true) to reject dangling symlink")
+	}
+
+	// followLeaf=false still allows resolving the symlink entry itself (e.g. RevertFile replacing it).
+	if _, err := ResolveSafeRepoPath(repo, "dangling.txt", false); err != nil {
+		t.Fatalf("expected ResolveSafeRepoPath(..., followLeaf=false) to succeed, got %v", err)
+	}
+
+	// Regular non-existent path inside repo remains allowed when followLeaf=true.
+	if _, err := ResolveSafeRepoPath(repo, "brandnew.txt", true); err != nil {
+		t.Fatalf("expected ResolveSafeRepoPath on regular nonexistent path to succeed, got %v", err)
+	}
+}

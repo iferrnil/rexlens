@@ -409,3 +409,105 @@ func TestBatch2RenderSidebarBudgetModifiersAndInlineCommentWrap(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactModeTruncatesLongNoticeAndDiffRows(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:      "go.sum",
+			Status:    "M",
+			Kind:      snapshot.KindFile,
+			Additions: 120,
+			Deletions: 10,
+			Hunks:     []snapshot.Hunk{{Header: "@@ -1 +1 @@"}},
+		}},
+	}
+	m := newSizedTestModel(t, 48, 18, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	if !m.isCompact() {
+		t.Fatalf("expected compact mode at 48x18")
+	}
+	out := ansi.Strip(m.renderDiffPane(m.contentHeight()))
+	for idx, line := range strings.Split(out, "\n") {
+		if w := ansi.StringWidth(line); w > m.width {
+			t.Fatalf("compact diff pane line %d exceeds width %d (got %d): %q", idx, m.width, w, line)
+		}
+	}
+}
+
+func TestWrappedSiblingChunkCacheAndCommentIndex(t *testing.T) {
+	t.Parallel()
+
+	longLine := "var longIdent = " + strings.Repeat("abcdefghij", 12)
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "wrap.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,1 +1,1 @@",
+				OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []snapshot.DiffLine{
+					{Kind: snapshot.LineAdd, NewLine: 1, Text: longLine},
+				},
+			}},
+		}},
+		AllFiles: []string{"wrap.go", "plain.go"},
+	}
+
+	m := newSizedTestModel(t, 90, 24, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "all"}, summary)
+	m.fullContext = false
+	m.wrapLines = true
+	m.comments = []comments.Comment{
+		{ID: "c1", Path: "wrap.go", Side: comments.SideNew, StartLine: 1, Status: comments.StatusOpen, Body: "indexed comment"},
+	}
+	m.recomputeDerivedCaches()
+	m.rebuildDiffRows()
+
+	// Find first wrapped code row (chunkIdx 0) and verify rendering it populates sibling chunks in rowCache.
+	chunk0Idx := -1
+	chunkCount := 0
+	for i, r := range m.rows {
+		if r.lazy != nil && r.lazy.kind == lazyRowUnified {
+			if r.lazy.chunkIdx == 0 {
+				chunk0Idx = i
+			}
+			chunkCount++
+		}
+	}
+	if chunk0Idx < 0 || chunkCount < 2 {
+		t.Fatalf("expected wrapped line with >=2 chunks, got start=%d count=%d", chunk0Idx, chunkCount)
+	}
+	m.syncRowCache()
+	_ = m.renderCachedRowText(chunk0Idx, m.rows[chunk0Idx], false, 60, true)
+	for ci := range chunkCount {
+		if _, ok := m.rowCache.entries[rowCacheKey{rowIdx: chunk0Idx + ci, selected: false}]; !ok {
+			t.Fatalf("expected sibling wrapped chunk %d pre-populated in rowCache", ci)
+		}
+	}
+
+	// Verify inline comment was attached via fileCommentIndex.
+	hasComment := false
+	for _, r := range m.rows {
+		if r.isComment && r.commentID == "c1" {
+			hasComment = true
+			break
+		}
+	}
+	if !hasComment {
+		t.Fatalf("expected inline comment c1 rendered via fileCommentIndex")
+	}
+
+	// Unchanged wrapped preview chunks must share the same *DiffLine pointer so visual selection deduplicates them.
+	m.selectedIdx = -1
+	m.selectedPath = "plain.go"
+	*m.previewCache = filePreviewCache{key: m.previewCacheKey("plain.go"), lines: []string{longLine}}
+	m.rebuildDiffRows()
+	if len(m.rows) < 2 || m.rows[0].line != m.rows[1].line {
+		t.Fatalf("expected unchanged wrapped preview chunks to share *DiffLine pointer, len=%d", len(m.rows))
+	}
+}

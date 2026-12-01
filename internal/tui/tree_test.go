@@ -76,3 +76,69 @@ func TestBuildTurnAndCommitTreeRows(t *testing.T) {
 		t.Fatalf("unexpected commit tree rows: %+v", commitRows)
 	}
 }
+
+func TestBuildGroupedChangedRowsTwoLevelAndRootFiles(t *testing.T) {
+	t.Parallel()
+
+	files := []snapshot.FileChange{
+		{Path: "src/main/java/com/acme/orders/validator.go", Status: "A"},
+		{Path: "src/main/java/com/acme/orders/handler.go", Status: "M"},
+		{Path: "internal/snapshot/risk.go", Status: "D"},
+		{Path: "README.md", Status: "M"},
+	}
+
+	rows := buildTreeRowsFiltered(files, []string{"unused/other.go"}, false, map[string]bool{}, "", nil)
+	if len(rows) != 6 {
+		t.Fatalf("expected 6 rows (2 dir groups + 3 grouped files + 1 root file), got %d: %+v", len(rows), rows)
+	}
+
+	// Sorted dir groups first, root files at depth 0 without "." header.
+	if !rows[0].isDir || rows[0].path != "internal/snapshot" || rows[0].depth != 0 || !rows[0].expanded || rows[0].status != "D" {
+		t.Fatalf("unexpected first dir group: %+v", rows[0])
+	}
+	if rows[1].isDir || rows[1].path != "internal/snapshot/risk.go" || rows[1].label != "risk.go" || rows[1].depth != 1 {
+		t.Fatalf("unexpected file under first dir group: %+v", rows[1])
+	}
+	if !rows[2].isDir || rows[2].path != "src/main/java/com/acme/orders" || rows[2].depth != 0 || !rows[2].expanded || rows[2].status != "M" {
+		t.Fatalf("unexpected second dir group: %+v", rows[2])
+	}
+	if rows[3].label != "handler.go" || rows[3].depth != 1 || rows[4].label != "validator.go" || rows[4].depth != 1 {
+		t.Fatalf("expected files sorted within second dir group at depth 1, got %+v %+v", rows[3], rows[4])
+	}
+	if rows[5].isDir || rows[5].path != "README.md" || rows[5].label != "README.md" || rows[5].depth != 0 {
+		t.Fatalf("expected root file directly at depth 0 without '.' header, got %+v", rows[5])
+	}
+
+	// Collapsing a group hides its files; filter query force-expands matching groups.
+	overrides := map[string]bool{"src/main/java/com/acme/orders": false}
+	collapsed := buildTreeRowsFiltered(files, nil, false, overrides, "", nil)
+	if len(collapsed) != 4 {
+		t.Fatalf("expected 4 rows when deep group collapsed, got %d: %+v", len(collapsed), collapsed)
+	}
+	filtered := buildTreeRowsFiltered(files, nil, false, overrides, "handler", nil)
+	if len(filtered) != 2 || !filtered[0].expanded || filtered[1].label != "handler.go" {
+		t.Fatalf("expected filter to force-expand matching group, got %+v", filtered)
+	}
+}
+
+func TestFlattenNodeDeterministicCaseOnlySiblings(t *testing.T) {
+	t.Parallel()
+
+	allFiles := []string{"Makefile", "makefile", "README.md", "readme.md", "Dir/a.go", "dir/b.go"}
+	first := buildTreeRowsFiltered(nil, allFiles, true, map[string]bool{}, "", nil)
+	for run := range 30 {
+		got := buildTreeRowsFiltered(nil, allFiles, true, map[string]bool{}, "", nil)
+		if len(got) != len(first) {
+			t.Fatalf("run %d: row count mismatch %d vs %d", run, len(got), len(first))
+		}
+		for i := range first {
+			if got[i].path != first[i].path || got[i].label != first[i].label {
+				t.Fatalf("run %d idx %d: non-deterministic sibling order: got %q want %q", run, i, got[i].path, first[i].path)
+			}
+		}
+	}
+	// Uppercase ASCII precedes lowercase ASCII on case-insensitive tie.
+	if first[0].path != "Dir" || first[1].path != "dir" {
+		t.Fatalf("expected deterministic dir tie-break Dir before dir, got %+v %+v", first[0], first[1])
+	}
+}

@@ -15,8 +15,8 @@
 --       -- del_line = "#2c161b", del_word = "#6e2736", del_gutter = "#3f1d25", del_sign = "#f85149",
 --       -- visual_bg = "#263554",
 --     },
---     float_width = 0.90,
---     float_height = 0.90,
+--     float_width = 0.88,
+--     float_height = 0.88,
 --     split_width = 0.58,
 --     keymap = "cmd+shift+f",     -- set to false to disable default binding
 --     -- dock_keymap = "cmd+shift+d", -- optional binding to pin/unpin float <-> right split without restarting
@@ -262,6 +262,22 @@ local function matches_repo_label(label, target_label)
   return label:sub(1, #suffix_prefix) == suffix_prefix
 end
 
+local function window_has_block(win, block_id)
+  if type(win) ~= "table" or type(win.layers) ~= "table" or type(block_id) ~= "string" or block_id == "" then
+    return false
+  end
+  for _, layer in ipairs(win.layers) do
+    if type(layer.blocks) == "table" then
+      for _, blk in ipairs(layer.blocks) do
+        if blk.block_id == block_id then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
 local function get_active_window(ctx)
   if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
     return nil
@@ -270,12 +286,21 @@ local function get_active_window(ctx)
   if not ok or type(view) ~= "table" or type(view.windows) ~= "table" then
     return nil
   end
-  for _, win in ipairs(view.windows) do
-    if win.window_id == view.active_window_id then
-      return win
+  if type(view.active_window_id) == "string" and view.active_window_id ~= "" then
+    for _, win in ipairs(view.windows) do
+      if win.window_id == view.active_window_id then
+        return win
+      end
     end
   end
-  return nil
+  if type(ctx.block_id) == "string" and ctx.block_id ~= "" then
+    for _, win in ipairs(view.windows) do
+      if window_has_block(win, ctx.block_id) then
+        return win
+      end
+    end
+  end
+  return view.windows[1]
 end
 
 local function find_block_rect(node, block_id)
@@ -518,13 +543,49 @@ local function record_source_pane(ctx, t)
   end
 end
 
+local function find_ctx_rexlens_block(ctx, active_win)
+  if not active_win or type(active_win.layers) ~= "table" then
+    return nil, false, nil
+  end
+  local ctx_blk = type(ctx.block_id) == "string" and ctx.block_id ~= "" and ctx.block_id or nil
+  if not ctx_blk then
+    return nil, false, nil
+  end
+  for _, layer in ipairs(active_win.layers) do
+    if type(layer.blocks) == "table" then
+      local layer_float = layer.kind ~= "tiled"
+      for _, blk in ipairs(layer.blocks) do
+        if blk.block_id == ctx_blk and is_rexlens_label(blk.label) then
+          return blk.block_id, layer_float, layer
+        end
+      end
+    end
+  end
+  return nil, false, nil
+end
+
 local function resolve_target_context(ctx)
   if type(ctx) ~= "table" or type(ctx.session_id) ~= "string" or ctx.session_id == "" then
     return nil
   end
-  local cwd, git_dir = resolve_focused_cwd(ctx)
   local active_win = get_active_window(ctx)
-  local blk_id, is_floating, layer, ctx_is_rexlens = find_rexlens_block_anywhere(ctx, make_label(cwd), active_win)
+  local blk_id, is_floating, layer = find_ctx_rexlens_block(ctx, active_win)
+  if blk_id then
+    return {
+      cwd = nil,
+      git_dir = nil,
+      active_win = active_win,
+      blk_id = blk_id,
+      is_floating = is_floating,
+      layer = layer,
+      is_focused = true,
+      source_valid = false,
+    }
+  end
+
+  local cwd, git_dir = resolve_focused_cwd(ctx)
+  local ctx_is_rexlens
+  blk_id, is_floating, layer, ctx_is_rexlens = find_rexlens_block_anywhere(ctx, make_label(cwd), active_win)
   local is_focused = blk_id ~= nil and ((blk_id == ctx.block_id) or (active_win and blk_id == active_win.focused_block_id))
   local source_valid = type(ctx.block_id) == "string" and ctx.block_id ~= "" and not ctx_is_rexlens
   return {
@@ -658,7 +719,7 @@ function M.setup(user_opts)
     if t.blk_id then
       if t.is_floating and (want_split or (t.layer and t.layer.layer_id)) then
         local minimized = t.layer and t.layer.state == "minimized"
-        if want_split and minimized then
+        if want_split then
           record_source_pane(ctx, t)
           if dock_to_split(ctx, t) or restore_float(ctx, t) then
             return
@@ -675,9 +736,10 @@ function M.setup(user_opts)
         if t.is_focused then
           local ok_f, res_f = float_block_with_bounds(ctx, t, not want_split)
           if not want_split then
-            return
-          end
-          if ok_f and type(res_f) == "table" and res_f.layer_id then
+            if ok_f then
+              return
+            end
+          elseif ok_f and type(res_f) == "table" and res_f.layer_id then
             set_layer_state(ctx.session_id, res_f.layer_id, "minimized")
             return
           end
@@ -740,10 +802,10 @@ function M.setup(user_opts)
     run = function(ctx) open_rexlens(ctx, config.default_mode) end,
   })
 
-  if config.keymap then
+  if type(config.keymap) == "string" and config.keymap ~= "" then
     rex.bind(config.keymap, "rexlens_open")
   end
-  if config.dock_keymap then
+  if type(config.dock_keymap) == "string" and config.dock_keymap ~= "" then
     rex.bind(config.dock_keymap, "rexlens_toggle_dock")
   end
 end

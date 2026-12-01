@@ -93,9 +93,17 @@ func isPipedInput(r io.Reader) bool {
 }
 
 func readBoundedDiffStream(r io.Reader, allowEmpty bool) (*snapshot.DiffSummary, bool, error) {
-	data, err := io.ReadAll(io.LimitReader(r, maxStdinDiffBytes))
+	return readBoundedDiffStreamWithLimit(r, allowEmpty, maxStdinDiffBytes)
+}
+
+func readBoundedDiffStreamWithLimit(r io.Reader, allowEmpty bool, limit int64) (*snapshot.DiffSummary, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("reading stdin diff: %w", err)
+	}
+	truncated := int64(len(data)) > limit
+	if truncated {
+		data = data[:limit]
 	}
 	if allowEmpty && len(bytes.TrimSpace(data)) == 0 {
 		return nil, false, nil
@@ -103,6 +111,9 @@ func readBoundedDiffStream(r io.Reader, allowEmpty bool) (*snapshot.DiffSummary,
 	summary, err := snapshot.ParseDiffStream(bytes.NewReader(data), "stdin")
 	if err != nil {
 		return nil, false, err
+	}
+	if truncated {
+		summary.Truncated = true
 	}
 	return &summary, true, nil
 }
@@ -375,6 +386,9 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 	if help, err := parseSubcmdFlags(fs, args, true); help || err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) for ui: %s", strings.Join(fs.Args(), " "))
+	}
 
 	scopeExplicit := false
 	fs.Visit(func(f *flag.Flag) {
@@ -427,7 +441,11 @@ func runDiff(ctx context.Context, args []string, preloaded *snapshot.DiffSummary
 	stdinSummary := preloaded
 	consumedStdin := preloaded != nil
 
-	if stdinSummary == nil {
+	if stdinSummary != nil {
+		if fs.NArg() > 0 {
+			return fmt.Errorf("unexpected positional argument(s) for piped diff: %s", strings.Join(fs.Args(), " "))
+		}
+	} else {
 		pos := fs.Args()
 		var err error
 		switch {
@@ -469,6 +487,9 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer, lau
 	}
 	if fs.NArg() < 1 {
 		return errors.New("review requires a file path: rexlens review <file>")
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("review accepts a single file path, got %d arguments", fs.NArg())
 	}
 	if err := common.validate(stdout); err != nil {
 		return err
@@ -520,7 +541,7 @@ func runReview(ctx context.Context, args []string, stdout, stderr io.Writer, lau
 }
 
 func runHook(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	hookCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	hookCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	fs := newFlagSet("hook", stderr)
@@ -564,8 +585,11 @@ func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	uninstall := fs.Bool("uninstall", false, "remove rexlens hooks without affecting other settings")
 	binFlag := fs.String("bin", "", "override binary path recorded in hook commands")
 
-	if help, err := parseSubcmdFlags(fs, args, false); help || err != nil {
+	if help, err := parseSubcmdFlags(fs, args, true); help || err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) for install: %s", strings.Join(fs.Args(), " "))
 	}
 
 	resolvedRepo := snapshot.ResolveRepoRoot(ctx, *repoDir)

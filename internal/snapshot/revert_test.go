@@ -233,3 +233,60 @@ func TestDiffSummaryTruncatedOnHugeChangeset(t *testing.T) {
 		t.Fatalf("expected 3 untracked files marked truncated after cap=2, got %d", truncatedCount)
 	}
 }
+
+func TestRevertFileCaseOnlyRenamePreservesContent(t *testing.T) {
+	t.Parallel()
+
+	repo, git := initTestRepo(t, nil)
+	ctx := t.Context()
+
+	origPath := filepath.Join(repo, "foo.go")
+	if err := os.WriteFile(origPath, []byte("package foo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "foo.go")
+	git("commit", "-m", "add foo.go")
+
+	// Two-step rename works on both case-insensitive (macOS APFS) and case-sensitive (Linux) filesystems.
+	tmpPath := filepath.Join(repo, "foo.go.tmp_rename")
+	renamedPath := filepath.Join(repo, "Foo.go")
+	if err := os.Rename(origPath, tmpPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, renamedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(renamedPath, []byte("package Foo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := FileChange{Path: "Foo.go", OldPath: "foo.go", Status: "R", Kind: KindFile}
+	if err := RevertFile(ctx, repo, "HEAD", fc); err != nil {
+		t.Fatalf("RevertFile on case-only rename failed: %v", err)
+	}
+
+	data, err := os.ReadFile(origPath)
+	if err != nil {
+		t.Fatalf("expected foo.go to exist after case-only rename revert: %v", err)
+	}
+	if string(data) != "package foo\n" {
+		t.Fatalf("expected original content restored, got %q", string(data))
+	}
+
+	entries, err := os.ReadDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundLower, foundUpper := false, false
+	for _, e := range entries {
+		switch e.Name() {
+		case "foo.go":
+			foundLower = true
+		case "Foo.go":
+			foundUpper = true
+		}
+	}
+	if !foundLower || foundUpper {
+		t.Fatalf("expected only foo.go after revert, got foundLower=%v foundUpper=%v", foundLower, foundUpper)
+	}
+}

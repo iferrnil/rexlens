@@ -86,7 +86,11 @@ func ResolveSafeRepoPath(repoDir, relPath string, followLeaf bool) (string, erro
 			if !isContainedCanonical(evalTarget, canonRoot) {
 				return "", fmt.Errorf("target path %q escapes repository root via symlink", relPath)
 			}
-		} else if !errors.Is(evalErr, os.ErrNotExist) {
+		} else if errors.Is(evalErr, os.ErrNotExist) {
+			if info, lstatErr := os.Lstat(target); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("target path %q is a dangling symlink", relPath)
+			}
+		} else {
 			return "", fmt.Errorf("resolving %q: %w", relPath, evalErr)
 		}
 	}
@@ -125,6 +129,9 @@ func isContainedCanonical(path, root string) bool {
 	cleanRoot := filepath.Clean(root)
 	if cleanPath == cleanRoot {
 		return true
+	}
+	if cleanRoot == string(filepath.Separator) {
+		return strings.HasPrefix(cleanPath, cleanRoot)
 	}
 	return strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator))
 }

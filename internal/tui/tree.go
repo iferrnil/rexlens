@@ -117,13 +117,16 @@ func buildTreeRowsFiltered(
 	filterQuery string,
 	hidePath func(path string) bool,
 ) []treeRow {
+	query := strings.ToLower(strings.TrimSpace(filterQuery))
+	if !showAll {
+		return buildGroupedChangedRows(files, dirExpanded, query, hidePath)
+	}
+
 	root := &treeNode{
 		isDir:    true,
 		fileIdx:  -1,
 		children: map[string]*treeNode{},
 	}
-
-	query := strings.ToLower(strings.TrimSpace(filterQuery))
 
 	insertPath := func(rawPath string, fileIdx int, status string) {
 		clean := cleanSlashPath(rawPath)
@@ -176,13 +179,11 @@ func buildTreeRowsFiltered(
 		}
 	}
 
-	if showAll {
-		for _, p := range allFiles {
-			if hidePath != nil && hidePath(p) {
-				continue
-			}
-			insertPath(p, -1, "")
+	for _, p := range allFiles {
+		if hidePath != nil && hidePath(p) {
+			continue
 		}
+		insertPath(p, -1, "")
 	}
 
 	// Overlay changed files (including deleted files not present in ls-files).
@@ -197,6 +198,138 @@ func buildTreeRowsFiltered(
 
 	rows := make([]treeRow, 0, min(max(len(files), 32), 512))
 	flattenNode(root, 0, dirExpanded, query != "", &rows)
+	return rows
+}
+
+func buildGroupedChangedRows(
+	files []snapshot.FileChange,
+	dirExpanded map[string]bool,
+	query string,
+	hidePath func(path string) bool,
+) []treeRow {
+	type groupedFile struct {
+		path      string
+		base      string
+		lowerBase string
+		fileIdx   int
+		status    string
+	}
+	type dirGroup struct {
+		dir      string
+		lowerDir string
+		status   string
+		bestPrio int
+		files    []groupedFile
+	}
+
+	byDir := make(map[string]*dirGroup)
+	var rootFiles []groupedFile
+
+	for idx, f := range files {
+		if hidePath != nil && hidePath(f.Path) {
+			continue
+		}
+		clean := cleanSlashPath(f.Path)
+		if clean == "." || clean == "" {
+			continue
+		}
+		if query != "" && !fuzzyMatchFold(clean, query) {
+			continue
+		}
+
+		dir := path.Dir(clean)
+		base := path.Base(clean)
+		gf := groupedFile{
+			path:      f.Path,
+			base:      base,
+			lowerBase: strings.ToLower(base),
+			fileIdx:   idx,
+			status:    f.Status,
+		}
+		if dir == "." {
+			rootFiles = append(rootFiles, gf)
+			continue
+		}
+
+		g, ok := byDir[dir]
+		if !ok {
+			g = &dirGroup{
+				dir:      dir,
+				lowerDir: strings.ToLower(dir),
+			}
+			byDir[dir] = g
+		}
+		g.files = append(g.files, gf)
+		if p := statusPriority(f.Status); p > g.bestPrio {
+			g.bestPrio = p
+			g.status = f.Status
+		}
+	}
+
+	groups := make([]*dirGroup, 0, len(byDir))
+	for _, g := range byDir {
+		slices.SortStableFunc(g.files, func(a, b groupedFile) int {
+			if c := cmp.Compare(a.lowerBase, b.lowerBase); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.path, b.path)
+		})
+		groups = append(groups, g)
+	}
+	slices.SortStableFunc(groups, func(a, b *dirGroup) int {
+		if c := cmp.Compare(a.lowerDir, b.lowerDir); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.dir, b.dir)
+	})
+	slices.SortStableFunc(rootFiles, func(a, b groupedFile) int {
+		if c := cmp.Compare(a.lowerBase, b.lowerBase); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+
+	rows := make([]treeRow, 0, len(groups)+len(files))
+	for _, g := range groups {
+		isExpanded := true
+		if query != "" {
+			isExpanded = true
+		} else if ov, ok := dirExpanded[g.dir]; ok {
+			isExpanded = ov
+		}
+		rows = append(rows, treeRow{
+			path:       g.dir,
+			label:      g.dir,
+			depth:      0,
+			isDir:      true,
+			expanded:   isExpanded,
+			fileIdx:    -1,
+			status:     g.status,
+			hasChanges: true,
+		})
+		if isExpanded {
+			for _, f := range g.files {
+				rows = append(rows, treeRow{
+					path:       f.path,
+					label:      f.base,
+					depth:      1,
+					fileIdx:    f.fileIdx,
+					status:     f.status,
+					hasChanges: true,
+				})
+			}
+		}
+	}
+	for _, f := range rootFiles {
+		rows = append(rows, treeRow{
+			path:       f.path,
+			label:      f.base,
+			depth:      0,
+			fileIdx:    f.fileIdx,
+			status:     f.status,
+			hasChanges: true,
+		})
+	}
 	return rows
 }
 
@@ -303,7 +436,10 @@ func flattenNode(
 			}
 			return 1
 		}
-		return cmp.Compare(a.lowerName, b.lowerName)
+		if c := cmp.Compare(a.lowerName, b.lowerName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.name, b.name)
 	})
 
 	for _, c := range children {

@@ -3,9 +3,13 @@ package hook
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/lang/rexlens/internal/snapshot"
 )
 
 func TestInstallDryRunWritesNothingAndNeverTouchesAgentsMD(t *testing.T) {
@@ -196,5 +200,86 @@ func TestUninstallAllThreeAgentsPreservesUserSettingsAndCleansEmptyFiles(t *test
 		if len(res.UpdatedFiles) != 0 {
 			t.Fatalf("expected idempotent 0 updated files for %s, got %+v", agent, res.UpdatedFiles)
 		}
+	}
+}
+
+func initTestGitRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("v0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "file.txt")
+	runGit("commit", "-q", "-m", "init")
+	return repo
+}
+
+func TestHandleAgyReusesOpenTurnAcrossPreInvocationCalls(t *testing.T) {
+	t.Parallel()
+
+	repo := initTestGitRepo(t)
+	ctx := context.Background()
+
+	// 1. First PreInvocation opens turn #1 at baseline v0.
+	if err := Handle(ctx, Request{Agent: AgentAgy, Event: EventTurnStart, RepoDir: repo}); err != nil {
+		t.Fatalf("first agy turn-start failed: %v", err)
+	}
+	hist1, err := snapshot.LoadTurnHistory(repo)
+	if err != nil || len(hist1.Turns) != 1 || hist1.Turns[0].EndTree != "" {
+		t.Fatalf("expected 1 open agy turn, got %+v (err=%v)", hist1.Turns, err)
+	}
+	origStartTree := hist1.Turns[0].StartTree
+
+	// 2. Agent edits file mid-turn and fires PreInvocation again: must reuse open turn #1.
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Handle(ctx, Request{Agent: AgentAgy, Event: EventTurnStart, RepoDir: repo}); err != nil {
+		t.Fatalf("second agy turn-start failed: %v", err)
+	}
+	hist2, err := snapshot.LoadTurnHistory(repo)
+	if err != nil || len(hist2.Turns) != 1 || hist2.Turns[0].StartTree != origStartTree || hist2.Turns[0].EndTree != "" {
+		t.Fatalf("expected mid-turn agy PreInvocation to reuse turn #1 without splitting, got %+v (err=%v)", hist2.Turns, err)
+	}
+
+	// 3. Stop closes turn #1, and subsequent PreInvocation starts turn #2.
+	if err := Handle(ctx, Request{Agent: AgentAgy, Event: EventTurnEnd, RepoDir: repo}); err != nil {
+		t.Fatalf("agy turn-end failed: %v", err)
+	}
+	if err := Handle(ctx, Request{Agent: AgentAgy, Event: EventTurnStart, RepoDir: repo}); err != nil {
+		t.Fatalf("next agy turn-start failed: %v", err)
+	}
+	hist3, err := snapshot.LoadTurnHistory(repo)
+	if err != nil || len(hist3.Turns) != 2 || hist3.Turns[0].EndTree == "" || hist3.Turns[1].EndTree != "" {
+		t.Fatalf("expected closed turn #1 and open turn #2, got %+v (err=%v)", hist3.Turns, err)
+	}
+
+	// 4. Stale open turn older than agyOpenTurnMaxAge is not treated as active.
+	if hasActiveAgyTurn(repo, hist3.Turns[1].StartedAt.Add(agyOpenTurnMaxAge+time.Second)) {
+		t.Fatalf("expected open turn older than %s not to be reused", agyOpenTurnMaxAge)
+	}
+
+	// 5. Claude UserPromptSubmit still opens a fresh turn (self-healing any earlier open turn).
+	if err := Handle(ctx, Request{Agent: AgentClaude, Event: EventTurnStart, RepoDir: repo}); err != nil {
+		t.Fatalf("claude turn-start failed: %v", err)
+	}
+	hist4, err := snapshot.LoadTurnHistory(repo)
+	if err != nil || len(hist4.Turns) != 3 || hist4.Turns[1].EndTree == "" || hist4.Turns[2].Agent != string(AgentClaude) {
+		t.Fatalf("expected claude turn-start to close previous open turn and open turn #3, got %+v (err=%v)", hist4.Turns, err)
 	}
 }

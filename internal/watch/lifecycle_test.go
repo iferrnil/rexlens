@@ -286,3 +286,64 @@ func TestTopLevelVsNestedIgnoredDirsAndLiveEdit(t *testing.T) {
 		t.Fatalf("expected EventWorktree for nested internal/build/builder.go, got %+v", ev)
 	}
 }
+
+func TestDegradedWatcherRewatchesRecreatedFocusDir(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(repo, "sub")
+	otherDir := filepath.Join(repo, "other")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := New(t.Context(), Config{
+		RepoDir:  repo,
+		GitDir:   gitDir,
+		MaxDirs:  1, // forces immediate degraded mode
+		Debounce: 30 * time.Millisecond,
+		MaxWait:  90 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New watcher failed: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if !w.Degraded() {
+		t.Fatalf("expected watcher to start in degraded mode")
+	}
+
+	w.FocusFile("sub/a.go")
+	time.Sleep(60 * time.Millisecond)
+
+	// Delete focused dir -> focusDir must be cleared so recreation + re-focus re-adds the watch.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+	waitForEvent(t, w.Events(), 2*time.Second)
+
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.FocusFile("sub/a.go")
+	time.Sleep(80 * time.Millisecond)
+
+	if err := os.WriteFile(filepath.Join(subDir, "a.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForEventMatching(t, w.Events(), 2*time.Second, "recreated focus dir sub/a.go", func(ev Event) bool {
+		for _, p := range ev.Paths {
+			if p == "sub/a.go" {
+				return true
+			}
+		}
+		return false
+	})
+}

@@ -375,7 +375,7 @@ func (m *Model) triggerReload(silent bool) tea.Cmd {
 }
 
 func (m *Model) triggerReloadWithCursor(silent, preserveCursor bool) tea.Cmd {
-	if m.reloading {
+	if m.reloading || (m.loading && silent) {
 		m.reloadQueued = true
 		if !silent {
 			m.reloadQueuedSilent = false
@@ -523,11 +523,12 @@ func (m Model) handleWatchEvent(msg watchEventMsg) (tea.Model, tea.Cmd) {
 	if !msg.ok {
 		return m, nil
 	}
+	var rearm tea.Cmd
 	if m.watcher != nil {
 		m.watchDegraded = m.watcher.Degraded()
+		rearm = waitWatchEventCmd(m.watcher.Events())
 	}
 	m.pollInterval = watchDegradedMinPoll
-	rearm := waitWatchEventCmd(m.watcher.Events())
 	if m.isInteractionBusy() {
 		m.pendingUpdate = true
 		return m, rearm
@@ -758,6 +759,9 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 	m.recomputeDerivedCaches()
 	m.reconcileSelection()
 	m.rebuildTree()
+	if !msg.silent || (m.activePane != focusFiles && m.selectedPath != anchor.path) {
+		m.syncTreeCursorToSelected()
+	}
 	m.rebuildDiffRows()
 	if list := m.filteredComments(); m.commentsCursor >= len(list) {
 		m.commentsCursor = max(0, len(list)-1)

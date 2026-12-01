@@ -82,3 +82,31 @@ func TestStreamSearchCmdPerFileCapAndTruncated(t *testing.T) {
 		t.Fatalf("expected <=10 per-file hits with truncated=false, got len=%d truncated=%v", len(singleHits), singleTrunc)
 	}
 }
+
+func TestSearchRepoCapsLongMinifiedLine(t *testing.T) {
+	t.Parallel()
+
+	// Verify parseSearchHitLine caps hit.Text to maxSearchHitTextRunes.
+	huge := "minified.js\x001:" + strings.Repeat("a中", 1000)
+	hit, ok := parseSearchHitLine(huge)
+	if !ok {
+		t.Fatalf("expected parseSearchHitLine to succeed on long line")
+	}
+	if gotRunes := len([]rune(hit.Text)); gotRunes > maxSearchHitTextRunes {
+		t.Fatalf("expected hit.Text capped to <= %d runes, got %d", maxSearchHitTextRunes, gotRunes)
+	}
+
+	// Verify searchRepo handles a >16KB single-line minified file without error or unbounded hit.Text.
+	dir := t.TempDir()
+	longPayload := "UniqueNeedle999 " + strings.Repeat("x", 20000) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "bundle.min.js"), []byte(longPayload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hits, _, err := searchRepo(context.Background(), dir, "UniqueNeedle999")
+	if err != nil {
+		t.Fatalf("searchRepo failed on minified file: %v", err)
+	}
+	if len(hits) != 1 || len([]rune(hits[0].Text)) > maxSearchHitTextRunes {
+		t.Fatalf("expected 1 bounded hit from minified file, got %+v", hits)
+	}
+}

@@ -212,7 +212,7 @@ func ParseDiffStream(r io.Reader, label string) (DiffSummary, error) {
 	if r == nil {
 		return DiffSummary{}, errors.New("nil diff stream")
 	}
-	files, truncated, err := parseUnifiedDiffReaderWithLimits(r, defaultDiffLimits)
+	files, truncated, _, err := parseUnifiedDiffReaderWithLimits(r, defaultDiffLimits)
 	if err != nil {
 		return DiffSummary{}, fmt.Errorf("parsing unified diff stream: %w", err)
 	}
@@ -296,7 +296,17 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 	if err != nil {
 		return DiffSummary{}, fmt.Errorf("running git diff: %w", err)
 	}
-	allFiles, untracked := listRepoFilesAndUntracked(ctx, root)
+	deletedPaths := make(map[string]bool)
+	for _, f := range files {
+		if f.Status == "D" {
+			deletedPaths[f.Path] = true
+		}
+	}
+	untrackedLimit := max(limits.maxFiles, limits.maxUntracked)
+	if untrackedLimit > 0 {
+		untrackedLimit++
+	}
+	allFiles, untracked := listRepoFilesAndUntracked(ctx, root, deletedPaths, untrackedLimit)
 	untrackedSet := make(map[string]bool, len(untracked))
 	for _, u := range untracked {
 		untrackedSet[u] = true
@@ -611,7 +621,10 @@ func diffTrees(ctx context.Context, root string, scope Scope, baseRef, headRef, 
 }
 
 func streamGitDiffWithLimits(ctx context.Context, root string, limits diffLimits, args ...string) ([]FileChange, bool, error) {
-	cmd := gitCmd(ctx, root, nil, args...)
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := gitCmd(cmdCtx, root, nil, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, false, err
@@ -622,8 +635,16 @@ func streamGitDiffWithLimits(ctx context.Context, root string, limits diffLimits
 		return nil, false, err
 	}
 
-	files, truncated, parseErr := parseUnifiedDiffReaderWithLimits(stdout, limits)
+	files, truncated, stoppedEarly, parseErr := parseUnifiedDiffReaderWithLimits(stdout, limits)
 	_ = stdout.Close()
+	if stoppedEarly {
+		cancel()
+		_ = cmd.Wait()
+		if parseErr != nil {
+			return nil, false, parseErr
+		}
+		return files, truncated, nil
+	}
 	waitErr := cmd.Wait()
 	if parseErr != nil {
 		return nil, false, parseErr
@@ -634,9 +655,22 @@ func streamGitDiffWithLimits(ctx context.Context, root string, limits diffLimits
 	return files, truncated, nil
 }
 
+const maxAllRepoFiles = 10000
+
 // listRepoFilesAndUntracked returns tracked+untracked repository paths (capped at 10,000)
-// and all untracked non-ignored paths in a single `git ls-files -z -t` invocation.
-func listRepoFilesAndUntracked(ctx context.Context, repoDir string) ([]string, []string) {
+// and bounded untracked non-ignored paths (always preserving any path present in deletedPaths)
+// in a single `git ls-files -z -t` invocation.
+func listRepoFilesAndUntracked(ctx context.Context, repoDir string, deletedPaths map[string]bool, maxUntracked int) ([]string, []string) {
+	return listRepoFilesInternal(ctx, repoDir, true, deletedPaths, maxUntracked)
+}
+
+// listRepoFiles returns tracked and non-ignored untracked repository paths (capped at 10,000).
+func listRepoFiles(ctx context.Context, repoDir string) []string {
+	all, _ := listRepoFilesInternal(ctx, repoDir, false, nil, 0)
+	return all
+}
+
+func listRepoFilesInternal(ctx context.Context, repoDir string, wantUntracked bool, deletedPaths map[string]bool, maxUntracked int) ([]string, []string) {
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -650,9 +684,22 @@ func listRepoFilesAndUntracked(ctx context.Context, repoDir string) ([]string, [
 		return []string{}, nil
 	}
 
-	const maxAllFiles = 10000
+	if wantUntracked && maxUntracked <= 0 {
+		maxUntracked = maxAllRepoFiles
+	}
 	result := make([]string, 0, 256)
-	untracked := make([]string, 0, 32)
+	var untracked []string
+	if wantUntracked {
+		untracked = make([]string, 0, min(32, maxUntracked))
+	}
+	remainingDeleted := len(deletedPaths)
+	var seenDeleted map[string]bool
+	if remainingDeleted > 0 {
+		seenDeleted = make(map[string]bool, remainingDeleted)
+	}
+	extraUntracked := 0
+	stoppedEarly := false
+
 	reader := bufio.NewReaderSize(stdout, 32*1024)
 	for {
 		entry, readErr := reader.ReadBytes(0)
@@ -660,28 +707,40 @@ func listRepoFilesAndUntracked(ctx context.Context, repoDir string) ([]string, [
 		if len(entry) >= 3 && entry[1] == ' ' {
 			tag := entry[0]
 			rel := filepath.ToSlash(string(entry[2:]))
-			if len(result) < maxAllFiles {
+			if len(result) < maxAllRepoFiles {
 				result = append(result, rel)
 			}
-			if tag == '?' {
-				untracked = append(untracked, rel)
+			if wantUntracked && tag == '?' {
+				if deletedPaths[rel] {
+					if !seenDeleted[rel] {
+						seenDeleted[rel] = true
+						remainingDeleted--
+						untracked = append(untracked, rel)
+					}
+				} else if extraUntracked < maxUntracked {
+					extraUntracked++
+					untracked = append(untracked, rel)
+				}
 			}
 		}
 		if readErr != nil {
 			break
 		}
+		if len(result) >= maxAllRepoFiles && (!wantUntracked || (extraUntracked >= maxUntracked && remainingDeleted == 0)) {
+			stoppedEarly = true
+			break
+		}
 	}
 	_ = stdout.Close()
+	if stoppedEarly {
+		cancel()
+		_ = cmd.Wait()
+		return result, untracked
+	}
 	if waitErr := cmd.Wait(); waitErr != nil {
 		return []string{}, nil
 	}
 	return result, untracked
-}
-
-// listRepoFiles returns tracked and non-ignored untracked repository paths (capped at 10,000).
-func listRepoFiles(ctx context.Context, repoDir string) []string {
-	all, _ := listRepoFilesAndUntracked(ctx, repoDir)
-	return all
 }
 
 func finalizePreviewBytes(data []byte, truncated bool) ([]string, bool, bool) {
@@ -713,11 +772,12 @@ func ReadCommitFilePreview(ctx context.Context, repoDir, ref, relPath string) ([
 	if err := validateGitRef(ref); err != nil {
 		return nil, false, false, err
 	}
-	if _, err := ValidateRelPath(relPath); err != nil {
+	local, err := ValidateRelPath(relPath)
+	if err != nil {
 		return nil, false, false, err
 	}
 
-	spec := ref + ":" + filepath.ToSlash(relPath)
+	spec := ref + ":" + filepath.ToSlash(local)
 	data, truncated, err := runGitBytesLimited(ctx, repoDir, nil, maxFileBytes, "cat-file", "blob", "--end-of-options", spec)
 	if err != nil {
 		return nil, false, false, fmt.Errorf("reading %q at %s: %w", relPath, ref, err)

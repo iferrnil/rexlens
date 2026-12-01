@@ -2,12 +2,14 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -48,6 +50,9 @@ func TestSendToRexPaneAdaptiveBracketedPaste(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "")
 
 	if err := sendToRexPaneWithMode(t.Context(), "sess-1", "blk-1", "hello\nworld", true); err != nil {
 		t.Fatalf("send buffered paste: %v", err)
@@ -105,6 +110,9 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "")
 
 	msg := deliverTextToSourcePane(t.Context(), pasteDeliveryRequest{
 		repoDir:         t.TempDir(),
@@ -258,6 +266,8 @@ func TestViewNativeCursorAcrossInputModes(t *testing.T) {
 
 func TestCopyAsyncCmdUsesNativeOSC52AndFallback(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("REX_BIN_DIR", "")
+	t.Setenv("REX_SESSION", "")
 	t.Setenv("REX_BLOCK", "blk-1")
 
 	cmd := copyAsyncCmd("copied snippet", "Copied to clipboard")
@@ -327,6 +337,7 @@ fi
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
 	t.Setenv("REX_SESSION", "live-sess")
 	t.Setenv("REX_BLOCK", "blk-self")
 
@@ -399,6 +410,7 @@ exit 0
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
 	t.Setenv("REX_SESSION", "s1")
 	t.Setenv("REX_BLOCK", "blk-self")
 
@@ -462,10 +474,196 @@ func TestLoadSourcePaneClosedFallbackSelectsLivePeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
 	t.Setenv("REX_SESSION", "sess-1")
 	t.Setenv("REX_BLOCK", "self-blk")
 	gotSess, gotBlk := loadSourcePane(t.Context(), t.TempDir(), "sess-1", "closed-fallback-blk")
 	if gotSess != "sess-1" || gotBlk != "live-peer" {
 		t.Fatalf("expected closed fallbackBlock to resolve live peer, got sess=%q blk=%q", gotSess, gotBlk)
+	}
+}
+
+func TestResolveRexBinPrefersExecutableRexBinDirOverPath(t *testing.T) {
+	pathDir := t.TempDir()
+	pathRex := filepath.Join(pathDir, "rex")
+	if err := os.WriteFile(pathRex, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rexBinDir := t.TempDir()
+	rexDirBin := filepath.Join(rexBinDir, "rex")
+	if err := os.WriteFile(rexDirBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", pathDir)
+	t.Setenv("REX_BIN_DIR", rexBinDir)
+
+	got, err := resolveRexBin()
+	if err != nil || got != rexDirBin {
+		t.Fatalf("expected executable REX_BIN_DIR/rex %q to win over PATH, got %q (err=%v)", rexDirBin, got, err)
+	}
+
+	// Non-executable REX_BIN_DIR/rex must be skipped in favor of PATH.
+	if err := os.Chmod(rexDirBin, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveRexBin()
+	if err != nil || got != pathRex {
+		t.Fatalf("expected non-executable REX_BIN_DIR/rex skipped for PATH %q, got %q (err=%v)", pathRex, got, err)
+	}
+}
+
+func TestResolveSelfRexSessionPrefersWhoamiAndLoadSourcePaneValidatesFallback(t *testing.T) {
+	binDir := t.TempDir()
+	callsPath := filepath.Join(binDir, "calls.log")
+	rexScript := `#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  whoami)
+    printf '{"session_id":"self-sess"}\n'
+    ;;
+  api)
+    printf '%s\n' "$*" >> "` + callsPath + `"
+    sess=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-s" ]; then
+        sess="$2"
+        shift 2
+        continue
+      fi
+      shift
+    done
+    if [ "$sess" = "dead-sess" ]; then
+      exit 1
+    fi
+    if [ "$sess" = "self-sess" ]; then
+      printf '{"active_window_id":"w1","windows":[{"window_id":"w1","layers":[{"layer_id":"float-1","kind":"floating","blocks":[{"block_id":"blk-self"}]},{"layer_id":"tiled-1","kind":"tiled","blocks":[{"block_id":"live-peer"}]}]}]}\n'
+      exit 0
+    fi
+    printf '{"windows":[{"window_id":"w2","layers":[{"layer_id":"t2","kind":"tiled","blocks":[{"block_id":"other-agent"}]}]}]}\n'
+    ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "blk-self")
+
+	// 1. Dead cross-session fallback must NOT become selfSession or win over live peer.
+	gotSess, gotBlk := loadSourcePane(t.Context(), t.TempDir(), "dead-sess", "dead-blk")
+	if gotSess != "self-sess" || gotBlk != "live-peer" {
+		t.Fatalf("expected dead fallback rejected via whoami and live peer chosen, got (%q, %q)", gotSess, gotBlk)
+	}
+
+	// 2. Invalid fallback IDs must be rejected and fall back to live peer.
+	gotSess, gotBlk = loadSourcePane(t.Context(), t.TempDir(), "-bad-sess", "bad blk")
+	if gotSess != "self-sess" || gotBlk != "live-peer" {
+		t.Fatalf("expected invalid fallback rejected and live peer chosen, got (%q, %q)", gotSess, gotBlk)
+	}
+
+	// 3. minimizeSelfAndFocusSource minimizes float in whoami session even when target is in another session.
+	minimized, focused := minimizeSelfAndFocusSource(t.Context(), "other-sess", "other-agent")
+	if !minimized || !focused {
+		t.Fatalf("expected minimized=true and focused=true across sessions, got minimized=%v focused=%v", minimized, focused)
+	}
+	callsRaw, err := os.ReadFile(callsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := string(callsRaw)
+	if !strings.Contains(calls, "-s self-sess session.set_layer_state") || !strings.Contains(calls, "-s other-sess session.focus_block") {
+		t.Fatalf("expected set_layer_state on self-sess and focus_block on other-sess, got:\n%s", calls)
+	}
+}
+
+func TestParseIdleShellNameDetectsChildFallback(t *testing.T) {
+	t.Parallel()
+
+	if name, idle := parseIdleShellName([]byte(`{"foreground":null,"child":{"name":"zsh"}}`)); !idle || name != "zsh" {
+		t.Fatalf("expected child zsh detected when foreground is null, got name=%q idle=%v", name, idle)
+	}
+	if name, idle := parseIdleShellName([]byte(`{"child":{"argv":["-bash"]}}`)); !idle || name != "bash" {
+		t.Fatalf("expected child -bash detected when foreground is absent, got name=%q idle=%v", name, idle)
+	}
+	if name, idle := parseIdleShellName([]byte(`{"foreground":{"name":"claude"},"child":{"name":"zsh"}}`)); idle {
+		t.Fatalf("expected foreground claude to take precedence over child zsh, got name=%q idle=%v", name, idle)
+	}
+}
+
+func TestSendToRexPaneRejectsControlOnlyPayload(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("REX_BIN_DIR", "")
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "")
+
+	err := sendToRexPaneWithMode(t.Context(), "sess-1", "blk-1", "\x1b[31m\x07\r", true)
+	if err == nil || !strings.Contains(err.Error(), "nothing to send") {
+		t.Fatalf("expected control-only payload rejected as nothing to send, got %v", err)
+	}
+}
+
+func TestSendToTmuxPaneCleansUpBufferOnCanceledContext(t *testing.T) {
+	binDir := t.TempDir()
+	startedPath := filepath.Join(binDir, "paste-started")
+	deletedPath := filepath.Join(binDir, "deleted.txt")
+	tmuxScript := `#!/bin/sh
+case "$1" in
+  load-buffer)
+    cat >/dev/null
+    exit 0
+    ;;
+  paste-buffer)
+    : > "` + startedPath + `"
+    sleep 5
+    exit 0
+    ;;
+  delete-buffer)
+    printf '%s\n' "$*" > "` + deletedPath + `"
+    exit 0
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tmux"), []byte(tmuxScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(startedPath); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	err := sendToTmuxPane(ctx, "%1", "hello")
+	close(done)
+	if err == nil {
+		t.Fatalf("expected paste-buffer cancellation error, got nil")
+	}
+	raw, err := os.ReadFile(deletedPath)
+	if err != nil {
+		t.Fatalf("expected delete-buffer cleanup to run after paste-buffer cancel: %v", err)
+	}
+	if !strings.Contains(string(raw), "delete-buffer -b rexlens-") {
+		t.Fatalf("unexpected delete-buffer args: %q", string(raw))
 	}
 }

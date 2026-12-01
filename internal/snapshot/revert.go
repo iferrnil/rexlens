@@ -116,8 +116,14 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		restorePath = oldTarget
 	}
 
+	srcLocal, err := ValidateRelPath(srcPath)
+	if err != nil {
+		return fmt.Errorf("validating %q for file revert: %w", srcPath, err)
+	}
+	srcSlash := filepath.ToSlash(srcLocal)
+
 	baseMode := ""
-	if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", filepath.ToSlash(srcPath)); modeErr == nil {
+	if modeOut, modeErr := runGitBytes(ctx, repoDir, nil, "ls-tree", "--end-of-options", baseRef, "--", srcSlash); modeErr == nil {
 		fields := strings.Fields(string(modeOut))
 		if len(fields) > 0 {
 			baseMode = fields[0]
@@ -127,13 +133,29 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		return fmt.Errorf("cannot revert submodule %q automatically", srcPath)
 	}
 
-	content, err := runGitBytes(ctx, repoDir, nil, "cat-file", "blob", "--end-of-options", baseRef+":"+filepath.ToSlash(srcPath))
+	content, err := runGitBytes(ctx, repoDir, nil, "cat-file", "blob", "--end-of-options", baseRef+":"+srcSlash)
 	if err != nil {
 		return fmt.Errorf("reading base content of %q at %s: %w", srcPath, baseRef, err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(restorePath), 0o755); err != nil {
 		return fmt.Errorf("creating parent directory for %q: %w", srcPath, err)
+	}
+
+	isRename := file.Status == "R" && file.OldPath != "" && restorePath != targetPath
+	sameTarget := false
+	if isRename {
+		if rInfo, rErr := os.Lstat(restorePath); rErr == nil {
+			if tInfo, tErr := os.Lstat(targetPath); tErr == nil && os.SameFile(rInfo, tInfo) {
+				sameTarget = true
+				// Case-only rename on a case-insensitive filesystem (e.g. macOS APFS):
+				// rename in place first to restore original filename casing and avoid deleting
+				// the restored file in the post-write cleanup step.
+				if renErr := os.Rename(targetPath, restorePath); renErr != nil {
+					return fmt.Errorf("restoring rename casing %q -> %q: %w", file.Path, srcPath, renErr)
+				}
+			}
+		}
 	}
 
 	baseIsSymlink := baseMode == "120000" || (baseMode == "" && (file.OldKind == KindSymlink || (file.OldKind == "" && file.Kind == KindSymlink)))
@@ -160,7 +182,7 @@ func RevertFile(ctx context.Context, repoDir, baseRef string, file FileChange) e
 		}
 	}
 
-	if file.Status == "R" && file.OldPath != "" && restorePath != targetPath {
+	if isRename && !sameTarget {
 		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing renamed destination %q: %w", file.Path, err)
 		}

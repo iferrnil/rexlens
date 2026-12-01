@@ -3,8 +3,11 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -12,6 +15,22 @@ import (
 	"github.com/lang/rexlens/internal/fsatomic"
 	"github.com/lang/rexlens/internal/snapshot"
 )
+
+type reviewedSaveGate struct {
+	mu  sync.Mutex
+	seq atomic.Uint64
+}
+
+func (g *reviewedSaveGate) nextSeq() uint64 {
+	if g == nil {
+		return 0
+	}
+	return g.seq.Add(1)
+}
+
+func (g *reviewedSaveGate) isSuperseded(seq uint64) bool {
+	return g != nil && g.seq.Load() > seq
+}
 
 type reviewedStorePayload struct {
 	Scopes map[string]map[string]string `json:"scopes"`
@@ -60,19 +79,31 @@ func loadReviewedByScope(ctx context.Context, repoDir string) map[snapshot.Scope
 	return out
 }
 
-func saveReviewedEntryCmd(repoDir string, scope snapshot.Scope, relPath, digest string, marked bool) tea.Cmd {
+func saveReviewedScopeCmd(repoDir string, scope snapshot.Scope, scopeFiles map[string]string, gate *reviewedSaveGate, seq uint64) tea.Cmd {
+	snap := maps.Clone(scopeFiles)
 	return func() tea.Msg {
+		if gate != nil {
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			if gate.isSuperseded(seq) {
+				return nil
+			}
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 
 		path, ok := reviewedStatePath(ctx, repoDir)
-		if !ok || relPath == "" {
+		if !ok {
 			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil
 		}
 		_ = fsatomic.WithLockContext(ctx, path+".lock", func() error {
+			if gate != nil && gate.isSuperseded(seq) {
+				return nil
+			}
 			payload := reviewedStorePayload{Scopes: map[string]map[string]string{}}
 			if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
 				if json.Unmarshal(data, &payload) != nil || payload.Scopes == nil {
@@ -81,19 +112,16 @@ func saveReviewedEntryCmd(repoDir string, scope snapshot.Scope, relPath, digest 
 			}
 
 			scKey := string(scope)
-			if marked {
-				if digest == "" {
-					return nil
+			cleaned := make(map[string]string, len(snap))
+			for p, d := range snap {
+				if p != "" && d != "" {
+					cleaned[p] = d
 				}
-				if payload.Scopes[scKey] == nil {
-					payload.Scopes[scKey] = map[string]string{}
-				}
-				payload.Scopes[scKey][relPath] = digest
-			} else if payload.Scopes[scKey] != nil {
-				delete(payload.Scopes[scKey], relPath)
-				if len(payload.Scopes[scKey]) == 0 {
-					delete(payload.Scopes, scKey)
-				}
+			}
+			if len(cleaned) > 0 {
+				payload.Scopes[scKey] = cleaned
+			} else {
+				delete(payload.Scopes, scKey)
 			}
 
 			return fsatomic.WriteJSON(path, payload)

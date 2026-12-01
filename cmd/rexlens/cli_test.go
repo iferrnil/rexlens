@@ -186,3 +186,64 @@ func TestRunDiffAndBaseAndExportRouting(t *testing.T) {
 		t.Fatalf("expected TTY input and output requested when stdin piped and --stdout-comments set, got in=%v out=%v", ttyNeedIn, ttyNeedOut)
 	}
 }
+
+func TestRunSubcommandsRejectUnexpectedPositionalArgs(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+
+	// `rexlens install agy --dry-run` must NOT silently ignore --dry-run and write hooks for all agents.
+	for _, args := range [][]string{
+		{"install", "agy", "--dry-run", "--repo", repo},
+		{"install", "claude", "--uninstall", "--repo", repo},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := run(context.Background(), args, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "unexpected positional") {
+			t.Fatalf("expected unexpected positional error for %v, got %v", args, err)
+		}
+	}
+	for _, rel := range []string{".agents/hooks.json", ".claude/settings.local.json", ".codex/hooks.json"} {
+		if _, statErr := os.Stat(filepath.Join(repo, rel)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no hook file written at %s on invalid install args, statErr=%v", rel, statErr)
+		}
+	}
+
+	// `ui`, `review`, and implicit piped diff reject extra positional arguments.
+	var stdout, stderr bytes.Buffer
+	if err := run(context.Background(), []string{"ui", "main..HEAD"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "unexpected positional") {
+		t.Fatalf("expected ui positional arg error, got %v", err)
+	}
+	if err := run(context.Background(), []string{"review", "a.go", "b.go"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "single file path") {
+		t.Fatalf("expected review extra arg error, got %v", err)
+	}
+
+	stubTTY := func(_, _ bool, stderr io.Writer) (io.Reader, io.Writer, func(), error) {
+		return nil, stderr, func() {}, nil
+	}
+	noopUI := func(_ context.Context, _ tui.Options) error { return nil }
+	rawPatch := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-a\n+b\n"
+	if err := runWithDeps(
+		context.Background(),
+		[]string{"--tree", "left", "extra-arg"},
+		strings.NewReader(rawPatch), &stdout, &stderr, noopUI, stubTTY,
+	); err == nil || !strings.Contains(err.Error(), "unexpected positional") {
+		t.Fatalf("expected piped diff extra arg error, got %v", err)
+	}
+}
+
+func TestReadBoundedDiffStreamSetsTruncatedWhenOverLimit(t *testing.T) {
+	t.Parallel()
+
+	rawPatch := "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-old\n+new\n"
+
+	summary, ok, err := readBoundedDiffStreamWithLimit(strings.NewReader(rawPatch), false, int64(len(rawPatch)))
+	if err != nil || !ok || summary.Truncated {
+		t.Fatalf("expected exact-limit diff not truncated, got ok=%v truncated=%v err=%v", ok, summary != nil && summary.Truncated, err)
+	}
+
+	truncSummary, ok, err := readBoundedDiffStreamWithLimit(strings.NewReader(rawPatch), false, int64(len(rawPatch)-1))
+	if err != nil || !ok || !truncSummary.Truncated {
+		t.Fatalf("expected over-limit diff marked Truncated=true, got ok=%v truncated=%v err=%v", ok, truncSummary != nil && truncSummary.Truncated, err)
+	}
+}
