@@ -8,18 +8,21 @@ import (
 )
 
 // sanitizeSingleLine strips ANSI/OSC/CSI escape sequences, expands tabs to 4 spaces,
-// and drops CR/LF plus C0/C1/DEL control characters for safe single-line TUI display.
+// folds CR/LF line breaks into single spaces (so multi-line bodies never glue words
+// together), and drops remaining C0/C1/DEL control characters for safe single-line display.
 func sanitizeSingleLine(s string) string {
 	if s == "" {
 		return ""
 	}
-	stripped := ansi.Strip(s)
+	stripped := ansi.Strip(strings.ReplaceAll(s, "\r\n", "\n"))
 	var sb strings.Builder
 	sb.Grow(len(stripped))
 	for _, r := range stripped {
 		switch {
 		case r == '\t':
 			sb.WriteString("    ")
+		case r == '\n' || r == '\r':
+			sb.WriteByte(' ')
 		case r == '\uFEFF' || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
 			continue
 		default:

@@ -100,13 +100,14 @@ BIN_SRC="${TMP_DIR}/rexlens"
 [ -f "$BIN_SRC" ] || err "extracted archive does not contain rexlens binary"
 
 mkdir -p "$REXLENS_INSTALL_DIR"
-rm -f "${REXLENS_INSTALL_DIR}/rexlens"
+BIN_STAGE="${REXLENS_INSTALL_DIR}/.rexlens.tmp.$$"
 if command -v install >/dev/null 2>&1; then
-  install -m 755 "$BIN_SRC" "${REXLENS_INSTALL_DIR}/rexlens"
+  install -m 755 "$BIN_SRC" "$BIN_STAGE"
 else
-  cp "$BIN_SRC" "${REXLENS_INSTALL_DIR}/rexlens"
-  chmod 755 "${REXLENS_INSTALL_DIR}/rexlens"
+  cp "$BIN_SRC" "$BIN_STAGE"
+  chmod 755 "$BIN_STAGE"
 fi
+mv -f "$BIN_STAGE" "${REXLENS_INSTALL_DIR}/rexlens"
 
 say "Installed binary: ${REXLENS_INSTALL_DIR}/rexlens"
 if version_out="$("${REXLENS_INSTALL_DIR}/rexlens" version 2>/dev/null || true)"; then
@@ -123,7 +124,9 @@ if [ "$REXLENS_NO_REX_PLUGIN" != "1" ]; then
   fi
   if [ -n "$LUA_SRC" ]; then
     mkdir -p "$REXLENS_REX_PLUGIN_DIR"
-    cp "$LUA_SRC" "${REXLENS_REX_PLUGIN_DIR}/rexlens.lua"
+    LUA_STAGE="${REXLENS_REX_PLUGIN_DIR}/.rexlens.lua.tmp.$$"
+    cp "$LUA_SRC" "$LUA_STAGE"
+    mv -f "$LUA_STAGE" "${REXLENS_REX_PLUGIN_DIR}/rexlens.lua"
     PLUGIN_INSTALLED=1
     say "Installed Rex plugin: ${REXLENS_REX_PLUGIN_DIR}/rexlens.lua"
   fi

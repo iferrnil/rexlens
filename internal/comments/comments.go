@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/lang/rexlens/internal/fsatomic"
 )
@@ -36,6 +37,80 @@ const (
 	StatusStale    Status = "stale"
 )
 
+// AuthorHuman identifies review comments created by the human reviewer.
+const AuthorHuman = "human"
+
+// NormalizeAuthor normalizes a comment author identifier (stripping leading '@',
+// dropping control characters, collapsing whitespace to '-', lowercasing, and capping length).
+// Empty or whitespace-only values default to AuthorHuman for backward compatibility.
+func NormalizeAuthor(author string) string {
+	s := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(author), "@"))
+	if s == "" {
+		return AuthorHuman
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), 32))
+	lastHyphen := false
+	runes := 0
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if b.Len() > 0 && !lastHyphen && runes < 32 {
+				b.WriteByte('-')
+				lastHyphen = true
+				runes++
+			}
+			continue
+		}
+		if runes >= 32 {
+			break
+		}
+		b.WriteRune(r)
+		lastHyphen = false
+		runes++
+	}
+	out := strings.TrimRight(b.String(), "-")
+	if out == "" {
+		return AuthorHuman
+	}
+	return out
+}
+
+// IsAgentAuthor reports whether author identifies a non-human agent annotator.
+func IsAgentAuthor(author string) bool {
+	return NormalizeAuthor(author) != AuthorHuman
+}
+
+// ParseSide parses a comment diff side ("new" or "old"), case-insensitively.
+func ParseSide(raw string) (Side, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(SideNew):
+		return SideNew, true
+	case string(SideOld):
+		return SideOld, true
+	default:
+		return "", false
+	}
+}
+
+// ParseStatus parses a comment lifecycle status, case-insensitively.
+func ParseStatus(raw string) (Status, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(StatusOpen):
+		return StatusOpen, true
+	case string(StatusSent):
+		return StatusSent, true
+	case string(StatusResolved):
+		return StatusResolved, true
+	case string(StatusStale):
+		return StatusStale, true
+	default:
+		return "", false
+	}
+}
+
 // Kind describes the reviewer's intent for a comment so coding agents know whether
 // to modify code or answer a question without touching code.
 type Kind string
@@ -46,12 +121,31 @@ const (
 	KindQuestion   Kind = "question"
 	KindSuggestion Kind = "suggestion"
 	KindNit        Kind = "nit"
+	KindNote       Kind = "note"
 )
+
+// ParseKind parses a comment kind, case-insensitively.
+func ParseKind(raw string) (Kind, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(KindIssue):
+		return KindIssue, true
+	case string(KindQuestion):
+		return KindQuestion, true
+	case string(KindSuggestion):
+		return KindSuggestion, true
+	case string(KindNit):
+		return KindNit, true
+	case string(KindNote):
+		return KindNote, true
+	default:
+		return "", false
+	}
+}
 
 // NormalizeKind maps empty or unknown kinds to KindIssue for backward compatibility.
 func NormalizeKind(k Kind) Kind {
 	switch k {
-	case KindIssue, KindQuestion, KindSuggestion, KindNit:
+	case KindIssue, KindQuestion, KindSuggestion, KindNit, KindNote:
 		return k
 	default:
 		return KindIssue
@@ -75,19 +169,41 @@ func NextKind(k Kind) Kind {
 
 // Comment represents a single line-anchored review remark shared with coding agents.
 type Comment struct {
-	ID          string    `json:"id"`
-	Path        string    `json:"path"`
-	Side        Side      `json:"side"`
-	StartLine   int       `json:"startLine"`
-	EndLine     int       `json:"endLine"`
-	Kind        Kind      `json:"kind,omitempty"`
-	Snippet     string    `json:"snippet"`
-	ContextHash string    `json:"contextHash"`
-	Body        string    `json:"body"`
-	Status      Status    `json:"status"`
-	Author      string    `json:"author"`
-	CreatedAt   time.Time `json:"createdAt"`
-	UpdatedAt   time.Time `json:"updatedAt"`
+	ID            string    `json:"id"`
+	Path          string    `json:"path"`
+	Side          Side      `json:"side"`
+	StartLine     int       `json:"startLine"`
+	EndLine       int       `json:"endLine"`
+	Kind          Kind      `json:"kind,omitempty"`
+	ReviewContext string    `json:"reviewContext,omitempty"`
+	Snippet       string    `json:"snippet"`
+	ContextHash   string    `json:"contextHash"`
+	Body          string    `json:"body"`
+	Status        Status    `json:"status"`
+	Author        string    `json:"author"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// AuthorLabel returns the normalized author name, defaulting empty values to AuthorHuman.
+func (c Comment) AuthorLabel() string {
+	return NormalizeAuthor(c.Author)
+}
+
+// IsAgent reports whether this comment was authored by a coding agent rather than a human.
+func (c Comment) IsAgent() bool {
+	return IsAgentAuthor(c.Author)
+}
+
+// OpenHumanComments returns open comments authored by a human reviewer (excluding agent notes).
+func OpenHumanComments(items []Comment) []Comment {
+	open := make([]Comment, 0, len(items))
+	for _, c := range items {
+		if c.Status == StatusOpen && !c.IsAgent() {
+			open = append(open, c)
+		}
+	}
+	return open
 }
 
 // Store persists comments in <repo>/.git/rexlens/comments.json or strictly in memory.
@@ -294,7 +410,7 @@ func ReconcileStale(repoDir string, items []Comment) ([]Comment, bool) {
 
 	for i := range items {
 		c := &items[i]
-		if c.Status != StatusOpen || c.Side != SideNew || c.Path == "" || c.ContextHash == "" {
+		if c.Status != StatusOpen || c.Side != SideNew || c.Path == "" || c.StartLine <= 0 || c.ContextHash == "" {
 			continue
 		}
 
@@ -379,23 +495,37 @@ func findUniqueSnippetMatch(fileLines []string, snippet, wantHash string, spanLe
 
 const maxSnippetLines = 12
 
-// FormatMarkdown formats all open comments into a clean Markdown checklist ready to paste to any coding agent.
+// FormatMarkdown formats all open human comments into a clean Markdown checklist ready to paste to any coding agent.
+// Agent-authored open notes are excluded by default so batch sends do not bounce agent notes back to the agent.
 func FormatMarkdown(items []Comment) string {
-	open := make([]Comment, 0, len(items))
-	for _, c := range items {
-		if c.Status == StatusOpen {
-			open = append(open, c)
-		}
-	}
-	return FormatSelectedMarkdown(open)
+	return FormatSelectedMarkdown(OpenHumanComments(items))
 }
 
 // FormatSelectedMarkdown formats the given slice of comments into a clean Markdown checklist
 // regardless of each comment's status, ready to copy or paste to any coding agent.
 func FormatSelectedMarkdown(items []Comment) string {
+	return FormatSelectedMarkdownWithContext(items, "")
+}
+
+// FormatSelectedMarkdownWithContext formats comments into a clean Markdown checklist and
+// includes an optional review-context blockquote so coding agents know the branch/base and
+// target working tree when comments come from non-default review scopes such as 3:Branch.
+func FormatSelectedMarkdownWithContext(items []Comment, reviewContext string) string {
 	if len(items) == 0 {
 		return ""
 	}
+
+	topContext := strings.TrimSpace(reviewContext)
+	mixedContexts := false
+	if topContext == "" {
+		shared, allSame := sharedCommentReviewContext(items)
+		if allSame {
+			topContext = shared
+		} else {
+			mixedContexts = true
+		}
+	}
+
 	var sb strings.Builder
 	hasQuestion := false
 	for idx, c := range items {
@@ -404,12 +534,25 @@ func FormatSelectedMarkdown(items []Comment) string {
 		if k == KindQuestion {
 			hasQuestion = true
 		}
+		inlineCtx := ""
+		itemCtx := strings.TrimSpace(c.ReviewContext)
+		if mixedContexts || (topContext != "" && itemCtx != "" && itemCtx != topContext) {
+			if ctxTag := inlineReviewContextSummary(itemCtx); ctxTag != "" {
+				inlineCtx = " (" + ctxTag + ")"
+			}
+		}
 
+		authorPrefix := ""
+		if c.IsAgent() {
+			authorPrefix = "[@" + c.AuthorLabel() + "] "
+		}
+
+		body := formatCommentBodyMarkdown(c.Body)
 		switch {
 		case c.Path == "":
-			fmt.Fprintf(&sb, "%d. [%s] (general): %s\n", count, k, c.Body)
+			fmt.Fprintf(&sb, "%d. %s[%s]%s (general): %s\n", count, authorPrefix, k, inlineCtx, body)
 		case c.StartLine <= 0:
-			fmt.Fprintf(&sb, "%d. [%s] `%s`: %s\n", count, k, c.Path, c.Body)
+			fmt.Fprintf(&sb, "%d. %s[%s]%s `%s`: %s\n", count, authorPrefix, k, inlineCtx, c.Path, body)
 		default:
 			var loc string
 			if c.Side == SideOld {
@@ -424,7 +567,7 @@ func FormatSelectedMarkdown(items []Comment) string {
 					loc = fmt.Sprintf("%s:%d-%d", c.Path, c.StartLine, c.EndLine)
 				}
 			}
-			fmt.Fprintf(&sb, "%d. [%s] `%s`: %s\n", count, k, loc, c.Body)
+			fmt.Fprintf(&sb, "%d. %s[%s]%s `%s`: %s\n", count, authorPrefix, k, inlineCtx, loc, body)
 		}
 
 		if strings.TrimSpace(c.Snippet) != "" {
@@ -441,11 +584,73 @@ func FormatSelectedMarkdown(items []Comment) string {
 			sb.WriteString("   " + fence + "\n")
 		}
 	}
-	header := "Please address these review comments:\n\n"
+
+	var out strings.Builder
 	if hasQuestion {
-		header = "Please address these review comments (for [question] items, answer/explain without modifying code unless requested):\n\n"
+		out.WriteString("Please address these review comments (for [question] items, answer/explain without modifying code unless requested):\n\n")
+	} else {
+		out.WriteString("Please address these review comments:\n\n")
 	}
-	return header + sb.String()
+	if quote := FormatBlockquote(topContext); quote != "" {
+		out.WriteString(quote)
+		out.WriteString("\n\n")
+	}
+	out.WriteString(sb.String())
+	return out.String()
+}
+
+func sharedCommentReviewContext(items []Comment) (string, bool) {
+	shared := ""
+	for _, c := range items {
+		ctx := strings.TrimSpace(c.ReviewContext)
+		if ctx == "" {
+			continue
+		}
+		if shared == "" {
+			shared = ctx
+			continue
+		}
+		if ctx != shared {
+			return "", false
+		}
+	}
+	return shared, shared != ""
+}
+
+func inlineReviewContextSummary(raw string) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(raw, "\r", ""))
+	if clean == "" {
+		return ""
+	}
+	firstLine, _, _ := strings.Cut(clean, "\n")
+	firstLine = strings.TrimSpace(strings.TrimPrefix(firstLine, "Review Context:"))
+	return firstLine
+}
+
+func formatCommentBodyMarkdown(body string) string {
+	clean := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
+	if !strings.Contains(clean, "\n") {
+		return clean
+	}
+	return strings.ReplaceAll(clean, "\n", "\n   ")
+}
+
+// FormatBlockquote prefixes each non-empty line of text with "> ".
+func FormatBlockquote(text string) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(text, "\r", ""))
+	if clean == "" {
+		return ""
+	}
+	lines := strings.Split(clean, "\n")
+	quoted := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		quoted = append(quoted, "> "+trimmed)
+	}
+	return strings.Join(quoted, "\n")
 }
 
 // SafeCodeFence returns a Markdown backtick fence strictly longer than any backtick run in body (minimum 3).

@@ -21,8 +21,8 @@ func TestPasteMsgWorksAcrossAllTextInputs(t *testing.T) {
 	m.commentTarget = &snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: 1, Text: "x"}
 	next, _ := m.Update(tea.PasteMsg{Content: "line1\nline2\x1b[31m!"})
 	m = next.(Model)
-	if m.commentInput != "line1 line2!" {
-		t.Fatalf("expected sanitized paste into commentInput, got %q", m.commentInput)
+	if m.commentInput != "line1\nline2!" {
+		t.Fatalf("expected sanitized multiline paste into commentInput, got %q", m.commentInput)
 	}
 	m.mode = modeNone
 
@@ -427,5 +427,388 @@ func TestQuickOpenCtrlPAndCtrlCQuitAcrossOverlays(t *testing.T) {
 		if _, isQuit := cmd().(tea.QuitMsg); !isQuit {
 			t.Fatalf("expected tea.QuitMsg for Ctrl+C in mode %d", mode)
 		}
+	}
+}
+
+func TestCommentsModalCheckboxClickAndReviewContext(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeBranch,
+		TotalFiles: 2,
+		Files: []snapshot.FileChange{
+			{Path: "a.go", Status: "M", Kind: snapshot.KindFile},
+			{Path: "b.go", Status: "M", Kind: snapshot.KindFile},
+		},
+	}
+	m := newSizedTestModel(t, 120, 30, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeBranch}, summary)
+	m.comments = []comments.Comment{
+		{
+			ID:            "c1",
+			Path:          "a.go",
+			Side:          comments.SideNew,
+			StartLine:     3,
+			Status:        comments.StatusOpen,
+			Body:          "branch comment",
+			ReviewContext: "Review Context: `branch-diff` (`feat` vs `main`, merge-base `abc1234`)\nTarget: Edit files directly.",
+		},
+		{
+			ID:        "c2",
+			Path:      "b.go",
+			Side:      comments.SideNew,
+			StartLine: 7,
+			Status:    comments.StatusOpen,
+			Body:      "second comment",
+		},
+	}
+
+	next, _ := m.Update(tea.KeyPressMsg{Text: "m"})
+	m = next.(Model)
+	if m.mode != modeCommentsList {
+		t.Fatalf("expected modeCommentsList open")
+	}
+
+	overlayPlain := ansi.Strip(m.renderCommentsOverlay(m.contentHeight()))
+	if !strings.Contains(overlayPlain, "branch-diff (feat vs main, merge-base abc1234)") {
+		t.Fatalf("expected compact ReviewContext in comments preview, got:\n%s", overlayPlain)
+	}
+
+	// Left click on row 1's `[ ]` checkbox toggles selection without jumping or closing.
+	rect := m.modalBoxRect(modalComments, m.contentHeight())
+	hdrLines := len(m.commentsOverlayHeaderLines(rect.innerW))
+	row1Y := m.overlayHeaderLines() + rect.y + 1 + hdrLines + 1
+	checkboxX := rect.x + 1 + 3
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: checkboxX, Y: row1Y})
+	m = next.(Model)
+	if m.mode != modeCommentsList || !m.commentsSelected["c2"] || m.commentsCursor != 1 {
+		t.Fatalf("expected checkbox click to toggle c2 selection without closing, mode=%v sel=%v cursor=%d", m.mode, m.commentsSelected, m.commentsCursor)
+	}
+
+	// Second click on body text column of row 1 jumps & closes modal.
+	bodyX := rect.x + 1 + 20
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: bodyX, Y: row1Y})
+	m = next.(Model)
+	if m.mode != modeNone || m.selectedPath != "b.go" {
+		t.Fatalf("expected body click on selected row to jump to b.go and close modal, mode=%v path=%q", m.mode, m.selectedPath)
+	}
+}
+
+func TestFilterClickCommitsAndSearchClickMovesCursor(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 2,
+		Files: []snapshot.FileChange{
+			{Path: "alpha.go", Status: "M", Kind: snapshot.KindFile, Hunks: []snapshot.Hunk{{Header: "@@ -1 +1 @@", Lines: []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "a"}}}}},
+			{Path: "beta.go", Status: "M", Kind: snapshot.KindFile, Hunks: []snapshot.Hunk{{Header: "@@ -1 +1 @@", Lines: []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "b"}}}}},
+		},
+	}
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted, TreeMode: "changed"}, summary)
+
+	// Ctrl+P opens filter; clicking beta.go row in sidebar opens beta.go and focuses diff.
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	m = next.(Model)
+	betaRow := -1
+	for i, tr := range m.treeRows {
+		if tr.path == "beta.go" {
+			betaRow = i
+			break
+		}
+	}
+	if betaRow < 0 {
+		t.Fatalf("expected beta.go in treeRows")
+	}
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 5, Y: 3 + betaRow})
+	m = next.(Model)
+	if m.mode != modeNone || m.selectedPath != "beta.go" || m.activePane != focusDiff {
+		t.Fatalf("expected clicking sidebar row in modeFilter to open beta.go, mode=%v path=%q pane=%v", m.mode, m.selectedPath, m.activePane)
+	}
+
+	// Clicking outside sidebar rows cancels persistent filter cleanly.
+	m.activePane = focusFiles
+	next, _ = m.Update(tea.KeyPressMsg{Text: "/"})
+	m = next.(Model)
+	m.filterQuery = "beta"
+	m.rebuildTree()
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: m.sidebarWidth() + 5, Y: 5})
+	m = next.(Model)
+	if m.mode != modeNone || m.filterQuery != "" {
+		t.Fatalf("expected clicking outside sidebar in modeFilter to cancel filter, mode=%v query=%q", m.mode, m.filterQuery)
+	}
+}
+
+func TestCommentFloatingModalKindClickMultiLineAndEmptyOutsideDismiss(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "app.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,1 +1,1 @@",
+				OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "func run() error {"}},
+			}},
+		}},
+	}
+	m := newSizedTestModel(t, 120, 28, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	m.fullContext = false
+	m.rebuildDiffRows()
+	m.activePane = focusDiff
+	m.cursorRow = 1
+
+	next, _ := m.Update(tea.KeyPressMsg{Text: "c"})
+	m = next.(Model)
+	if m.mode != modeComment {
+		t.Fatalf("expected modeComment open")
+	}
+
+	view := m.View()
+	plain := ansi.Strip(view.Content)
+	if !strings.Contains(plain, "Comment app.go:1") || !strings.Contains(plain, "│ func run() error {") {
+		t.Fatalf("expected floating comment modal with file title and snippet preview, got:\n%s", plain)
+	}
+	if view.Cursor == nil {
+		t.Fatalf("expected cursor inside floating comment composer")
+	}
+
+	// Shift+Enter inserts newline instead of submitting.
+	for _, ch := range "line one" {
+		next, _ = m.Update(tea.KeyPressMsg{Text: string(ch)})
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModShift})
+	m = next.(Model)
+	for _, ch := range "line two" {
+		next, _ = m.Update(tea.KeyPressMsg{Text: string(ch)})
+		m = next.(Model)
+	}
+	if m.mode != modeComment || m.commentInput != "line one\nline two" {
+		t.Fatalf("expected Shift+Enter to insert newline without closing, mode=%v input=%q", m.mode, m.commentInput)
+	}
+
+	// Clicking "suggestion" pill selects KindSuggestion.
+	rect := m.modalBoxRect(modalComment, m.contentHeight())
+	kindY := m.overlayHeaderLines() + rect.y + 2
+	suggX := rect.x + 2 + len(" issue ") + len(" question ") + 2
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: suggX, Y: kindY})
+	m = next.(Model)
+	if m.commentKind != comments.KindSuggestion {
+		t.Fatalf("expected clicking suggestion pill to switch commentKind, got %q", m.commentKind)
+	}
+
+	// Non-empty draft is protected against outside click.
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 1, Y: 1})
+	m = next.(Model)
+	if m.mode != modeComment || m.commentInput != "line one\nline two" {
+		t.Fatalf("expected non-empty draft preserved on outside click, mode=%v input=%q", m.mode, m.commentInput)
+	}
+
+	// Empty composer dismisses cleanly on outside click.
+	m.commentInput = ""
+	m.commentCursor = 0
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 1, Y: 1})
+	m = next.(Model)
+	if m.mode != modeNone {
+		t.Fatalf("expected empty comment modal dismissed on outside click, mode=%v", m.mode)
+	}
+}
+
+func TestLiveDiffSearchIncrementalCountAndZeroMatchRetention(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "search.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,4 +1,4 @@",
+				OldStart: 1, OldCount: 4, NewStart: 1, NewCount: 4,
+				Lines: []snapshot.DiffLine{
+					{Kind: snapshot.LineContext, OldLine: 1, NewLine: 1, Text: "package demo"},
+					{Kind: snapshot.LineAdd, NewLine: 2, Text: "needle alpha"},
+					{Kind: snapshot.LineContext, OldLine: 3, NewLine: 3, Text: "middle"},
+					{Kind: snapshot.LineAdd, NewLine: 4, Text: "needle beta"},
+				},
+			}},
+		}},
+	}
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	m.fullContext = false
+	m.rebuildDiffRows()
+	m.activePane = focusDiff
+	m.cursorRow = 3 // row "middle"
+
+	next, _ := m.Update(tea.KeyPressMsg{Text: "/"})
+	m = next.(Model)
+	for _, ch := range "needle" {
+		next, _ = m.Update(tea.KeyPressMsg{Text: string(ch)})
+		m = next.(Model)
+	}
+	if len(m.searchMatches) != 2 || m.searchMatchIdx != 0 || m.cursorRow != m.searchMatches[0] {
+		t.Fatalf("expected live search to find 2 matches and preview match 0, matches=%v idx=%d cursor=%d", m.searchMatches, m.searchMatchIdx, m.cursorRow)
+	}
+	if foot := ansi.Strip(m.renderFooter()); !strings.Contains(foot, "[1/2") {
+		t.Fatalf("expected live footer counter '[1/2', got %q", foot)
+	}
+
+	// Arrow Down steps live preview to 2/2.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(Model)
+	if m.searchMatchIdx != 1 || m.cursorRow != m.searchMatches[1] {
+		t.Fatalf("expected Down in modeSearch to preview match 1, idx=%d cursor=%d", m.searchMatchIdx, m.cursorRow)
+	}
+
+	// Typing typo yields 0 matches; Enter stays in modeSearch so user can fix query.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "Z"})
+	m = next.(Model)
+	if len(m.searchMatches) != 0 || !strings.Contains(ansi.Strip(m.renderFooter()), "[0 matches") {
+		t.Fatalf("expected 0 matches badge, len=%d footer=%q", len(m.searchMatches), ansi.Strip(m.renderFooter()))
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.mode != modeSearch {
+		t.Fatalf("expected Enter on 0 matches to stay in modeSearch, got mode=%v", m.mode)
+	}
+
+	// Esc clears search and restores cursor anchor to row 3 ("middle").
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if m.mode != modeNone || m.searchQuery != "" || m.cursorRow != 3 {
+		t.Fatalf("expected Esc to clear search and restore saved cursor row 3, mode=%v query=%q row=%d", m.mode, m.searchQuery, m.cursorRow)
+	}
+}
+
+func TestGrepClickPromptAndBackspaceRefocusesInput(t *testing.T) {
+	t.Parallel()
+
+	m := newSizedTestModel(t, 120, 28, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
+	m.mode = modeGrep
+	m.grepInputFocused = false
+	m.grepQuery = "hello"
+	m.grepCursorPos = 5
+	m.grepHits = []SearchHit{{Path: "a.go", Line: 1, Text: "hello world"}}
+
+	// Clicking prompt row refocuses input without activating list item.
+	rect := m.modalBoxRect(modalGrep, m.contentHeight())
+	promptY := m.overlayHeaderLines() + rect.y + 2
+	next, _ := m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: rect.x + 12, Y: promptY})
+	m = next.(Model)
+	if !m.grepInputFocused || m.mode != modeGrep {
+		t.Fatalf("expected clicking grep prompt row to refocus input, focused=%v mode=%v", m.grepInputFocused, m.mode)
+	}
+
+	// When list is focused, Backspace switches back to input and deletes last char.
+	m.grepInputFocused = false
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	m = next.(Model)
+	if !m.grepInputFocused || m.grepQuery != "hell" {
+		t.Fatalf("expected Backspace on grep list to refocus input and delete char, focused=%v query=%q", m.grepInputFocused, m.grepQuery)
+	}
+}
+
+func TestCommentsOverlayDisplaysAgentBadgeAndHeaderCount(t *testing.T) {
+	t.Parallel()
+
+	m := newSizedTestModel(t, 120, 28, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{
+		Scope: snapshot.ScopeUncommitted,
+	})
+	m.mode = modeCommentsList
+	m.comments = []comments.Comment{
+		{ID: "a1", Path: "main.go", Side: comments.SideNew, StartLine: 10, EndLine: 10, Kind: comments.KindNote, Author: "agy", Status: comments.StatusOpen, Body: "agent note here"},
+		{ID: "h1", Path: "main.go", Side: comments.SideNew, StartLine: 20, EndLine: 20, Kind: comments.KindIssue, Author: "human", Status: comments.StatusOpen, Body: "human issue here"},
+	}
+	m.recomputeDerivedCaches()
+	m.commentsOpenOnly = true
+	m.commentsCursor = 0
+
+	overlay := ansi.Strip(m.renderCommentsOverlay(m.contentHeight()))
+	if !strings.Contains(overlay, "2 open (1 agent) / 2 total") {
+		t.Fatalf("expected agent count in comments overlay header, got:\n%s", overlay)
+	}
+	if !strings.Contains(overlay, "[@agy]") || !strings.Contains(overlay, "[note]") {
+		t.Fatalf("expected [@agy] [note] badge in comments overlay list and preview, got:\n%s", overlay)
+	}
+}
+
+func TestP2OverlayInputMultiselectAndGrepClickGuards(t *testing.T) {
+	t.Parallel()
+
+	// 1. Cursor-only Left arrow in modeSearch preserves stepped searchMatchIdx instead of resetting to 0.
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "s.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,3 +1,3 @@",
+				OldStart: 1, OldCount: 3, NewStart: 1, NewCount: 3,
+				Lines: []snapshot.DiffLine{
+					{Kind: snapshot.LineAdd, NewLine: 1, Text: "needle one"},
+					{Kind: snapshot.LineContext, OldLine: 2, NewLine: 2, Text: "mid"},
+					{Kind: snapshot.LineAdd, NewLine: 3, Text: "needle two"},
+				},
+			}},
+		}},
+	}
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	m.fullContext = false
+	m.rebuildDiffRows()
+	next, _ := m.Update(tea.KeyPressMsg{Text: "/"})
+	m = next.(Model)
+	for _, ch := range "needle" {
+		next, _ = m.Update(tea.KeyPressMsg{Text: string(ch)})
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(Model)
+	if m.searchMatchIdx != 1 {
+		t.Fatalf("expected match index 1 before Left arrow, got %d", m.searchMatchIdx)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	m = next.(Model)
+	if m.searchMatchIdx != 1 {
+		t.Fatalf("expected Left arrow in modeSearch to keep searchMatchIdx=1, got %d", m.searchMatchIdx)
+	}
+
+	// 2. Hidden filtered-out selected comment is excluded from selectedCommentsList/Count, and Enter clears selection.
+	m.mode = modeCommentsList
+	m.comments = []comments.Comment{
+		{ID: "r1", Path: "s.go", Side: comments.SideNew, StartLine: 1, Status: comments.StatusResolved, Body: "done"},
+		{ID: "o1", Path: "s.go", Side: comments.SideNew, StartLine: 3, Status: comments.StatusOpen, Body: "open"},
+	}
+	m.commentsSelected = map[string]bool{"r1": true}
+	m.commentsOpenOnly = true
+	if m.selectedCommentsCount() != 0 || len(m.selectedCommentsList()) != 0 {
+		t.Fatalf("expected hidden resolved selection excluded under Filter: open, count=%d", m.selectedCommentsCount())
+	}
+	m.commentsSelected["o1"] = true
+	m.commentsCursor = 0
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.mode != modeNone || len(m.commentsSelected) != 0 {
+		t.Fatalf("expected Enter jump in comments modal to close and clear selection, mode=%v sel=%v", m.mode, m.commentsSelected)
+	}
+
+	// 3. Clicking row 0 in modeGrep while input is focused focuses list without prematurely jumping.
+	m.mode = modeGrep
+	m.grepInputFocused = true
+	m.grepCursor = 0
+	m.grepHits = []SearchHit{{Path: "s.go", Line: 1, Text: "needle one"}}
+	rect := m.modalBoxRect(modalGrep, m.contentHeight())
+	row0Y := m.overlayHeaderLines() + rect.y + 1 + 3
+	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: rect.x + 10, Y: row0Y})
+	m = next.(Model)
+	if m.mode != modeGrep || m.grepInputFocused {
+		t.Fatalf("expected first click on grep row 0 from input focus to stay in modeGrep and focus list, mode=%v focused=%v", m.mode, m.grepInputFocused)
 	}
 }

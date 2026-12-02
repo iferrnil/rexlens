@@ -194,9 +194,12 @@ func loadFilePreviewCmd(seq uint64, repoDir, headRef, relPath, key string) tea.C
 			isTrunc bool
 			err     error
 		)
-		if headRef != "" && headRef != "WORKTREE" {
+		switch {
+		case headRef == "INDEX":
+			lines, isBin, isTrunc, err = snapshot.ReadIndexFilePreview(ctx, repoDir, relPath)
+		case headRef != "" && headRef != "WORKTREE":
 			lines, isBin, isTrunc, err = snapshot.ReadCommitFilePreview(ctx, repoDir, headRef, relPath)
-		} else {
+		default:
 			lines, isBin, isTrunc, err = snapshot.ReadFilePreview(repoDir, relPath)
 		}
 		return filePreviewLoadedMsg{
@@ -255,6 +258,7 @@ type diffLoadParams struct {
 	seq           uint64
 	repoDir       string
 	scope         snapshot.Scope
+	changesFilter snapshot.ChangesFilter
 	branchBase    string
 	diffRange     string
 	turnIdx       int
@@ -272,6 +276,7 @@ func (m Model) diffLoadParams(seq uint64, commitHash, selectedPath string, silen
 		seq:           seq,
 		repoDir:       m.repoDir,
 		scope:         m.scope,
+		changesFilter: m.changesFilter,
 		branchBase:    m.branchBase,
 		diffRange:     m.diffRange,
 		turnIdx:       m.turnIdx,
@@ -322,6 +327,8 @@ func loadDiffCmdWithRange(p diffLoadParams) tea.Cmd {
 			summary, err = snapshot.ComputeBranchDiff(ctx, p.repoDir, p.branchBase)
 		case snapshot.ScopeRange:
 			summary, err = snapshot.ComputeRangeDiff(ctx, p.repoDir, p.diffRange)
+		case snapshot.ScopeUncommitted:
+			summary, err = snapshot.ComputeUncommittedDiff(ctx, p.repoDir, p.changesFilter)
 		default:
 			summary, err = snapshot.ComputeDiff(ctx, p.repoDir, p.scope)
 		}
@@ -601,6 +608,11 @@ func (m Model) handleFilePreviewLoaded(msg filePreviewLoadedMsg) (tea.Model, tea
 	case m.pendingJumpLine > 0:
 		m.jumpToLineNumber(m.pendingJumpLine)
 		m.pendingJumpLine = 0
+		m.hasPendingPreviewAnchor = false
+	case m.hasPendingPreviewAnchor:
+		a := m.pendingPreviewAnchor
+		m.hasPendingPreviewAnchor = false
+		m.restoreCursorAnchor(a)
 	case m.selectedIdx >= 0:
 		m.jumpToFirstChange()
 	default:
@@ -775,12 +787,18 @@ func (m Model) handleDiffLoaded(msg diffLoadedMsg) (tea.Model, tea.Cmd) {
 	}
 	preserve := m.preserveCursor
 	m.preserveCursor = false
+	m.hasPendingPreviewAnchor = false
 	if !msg.silent && !preserve {
 		m.jumpToFirstChange()
 	} else {
 		m.restoreCursorAnchor(anchor)
 	}
-	return m, tea.Batch(m.ensureActiveFilePreviewCmd(), m.flushQueuedReload())
+	previewCmd := m.ensureActiveFilePreviewCmd()
+	if previewCmd != nil && (msg.silent || preserve) {
+		m.pendingPreviewAnchor = anchor
+		m.hasPendingPreviewAnchor = true
+	}
+	return m, tea.Batch(previewCmd, m.flushQueuedReload())
 }
 
 func (m Model) handleActionDone(msg actionDoneMsg) (tea.Model, tea.Cmd) {

@@ -33,6 +33,52 @@ const (
 	ScopeStdin       Scope = "stdin"
 )
 
+// ChangesFilter selects a read-only sub-view of 1:Changes (ScopeUncommitted).
+type ChangesFilter string
+
+// Supported 1:Changes sub-filter modes.
+const (
+	ChangesAll      ChangesFilter = "all"
+	ChangesStaged   ChangesFilter = "staged"
+	ChangesUnstaged ChangesFilter = "unstaged"
+)
+
+// NormalizeChangesFilter maps empty or unknown filters to ChangesAll.
+func NormalizeChangesFilter(f ChangesFilter) ChangesFilter {
+	switch f {
+	case ChangesStaged, ChangesUnstaged:
+		return f
+	default:
+		return ChangesAll
+	}
+}
+
+// NextChangesFilter cycles 1:Changes sub-filters: all -> staged -> unstaged -> all.
+func NextChangesFilter(f ChangesFilter) ChangesFilter {
+	switch NormalizeChangesFilter(f) {
+	case ChangesAll:
+		return ChangesStaged
+	case ChangesStaged:
+		return ChangesUnstaged
+	default:
+		return ChangesAll
+	}
+}
+
+// ParseChangesFilter parses a 1:Changes sub-filter name, case-insensitively.
+func ParseChangesFilter(raw string) (ChangesFilter, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(ChangesAll):
+		return ChangesAll, true
+	case string(ChangesStaged):
+		return ChangesStaged, true
+	case string(ChangesUnstaged):
+		return ChangesUnstaged, true
+	default:
+		return "", false
+	}
+}
+
 // FileKind distinguishes regular files from symlinks and submodules.
 type FileKind string
 
@@ -62,6 +108,8 @@ type DiffSummary struct {
 	Scope          Scope        `json:"scope"`
 	BaseRef        string       `json:"baseRef,omitempty"`
 	HeadRef        string       `json:"headRef,omitempty"`
+	Branch         string       `json:"branch,omitempty"`
+	BaseName       string       `json:"baseName,omitempty"`
 	Label          string       `json:"label,omitempty"`
 	TotalFiles     int          `json:"totalFiles"`
 	TotalAdditions int          `json:"totalAdditions"`
@@ -137,12 +185,56 @@ func ComputeDiff(ctx context.Context, repoDir string, scope Scope) (DiffSummary,
 		}
 		return computeTurnDiff(ctx, rc.root, hist, len(hist.Turns)-1)
 	case ScopeUncommitted:
-		baseRef := resolveHeadOrEmpty(ctx, rc.root)
-		return diffWorktreeAgainstBase(ctx, rc.root, ScopeUncommitted, baseRef, "")
+		return ComputeUncommittedDiff(ctx, rc.root, ChangesAll)
 	case ScopeBranch:
 		return computeBranchDiff(ctx, rc.root, "")
 	default:
 		return DiffSummary{}, fmt.Errorf("unsupported diff scope %q", scope)
+	}
+}
+
+// ComputeUncommittedDiff computes 1:Changes for all, staged-only (HEAD->INDEX), or
+// unstaged-only (INDEX->WORKTREE + untracked) changes without touching .git/index.
+func ComputeUncommittedDiff(ctx context.Context, repoDir string, filter ChangesFilter) (DiffSummary, error) {
+	rc := resolveRepoContext(ctx, repoDir)
+	switch NormalizeChangesFilter(filter) {
+	case ChangesStaged:
+		baseRef := resolveHeadOrEmpty(ctx, rc.root)
+		// --cached must precede --end-of-options so Git interprets it as a diff option.
+		args := append(slices.Clone(baseDiffArgs[:len(baseDiffArgs)-1]), "--cached", "--end-of-options", baseRef, "--")
+		files, summaryTruncated, err := streamGitDiffWithLimits(ctx, rc.root, defaultDiffLimits, args...)
+		if err != nil {
+			return DiffSummary{}, fmt.Errorf("running staged git diff: %w", err)
+		}
+		slices.SortFunc(files, func(a, b FileChange) int {
+			return cmp.Compare(a.Path, b.Path)
+		})
+		return buildDiffSummary(ScopeUncommitted, baseRef, "INDEX", string(ChangesStaged), files, summaryTruncated, listCachedRepoFiles(ctx, rc.root)), nil
+	case ChangesUnstaged:
+		args := append(slices.Clone(baseDiffArgs), "--")
+		files, summaryTruncated, err := streamGitDiffWithLimits(ctx, rc.root, defaultDiffLimits, args...)
+		if err != nil {
+			return DiffSummary{}, fmt.Errorf("running unstaged git diff: %w", err)
+		}
+		seen := make(map[string]bool, len(files))
+		for _, f := range files {
+			seen[f.Path] = true
+		}
+		untrackedLimit := max(defaultDiffLimits.maxFiles, defaultDiffLimits.maxUntracked)
+		if untrackedLimit > 0 {
+			untrackedLimit++
+		}
+		allFiles, untracked := listRepoFilesAndUntracked(ctx, rc.root, nil, untrackedLimit)
+		var untrackedTruncated bool
+		files, untrackedTruncated = appendUntrackedFiles(rc.root, files, seen, untracked, defaultDiffLimits)
+		summaryTruncated = summaryTruncated || untrackedTruncated
+		slices.SortFunc(files, func(a, b FileChange) int {
+			return cmp.Compare(a.Path, b.Path)
+		})
+		return buildDiffSummary(ScopeUncommitted, "INDEX", "WORKTREE", string(ChangesUnstaged), files, summaryTruncated, allFiles), nil
+	default:
+		baseRef := resolveHeadOrEmpty(ctx, rc.root)
+		return diffWorktreeAgainstBase(ctx, rc.root, ScopeUncommitted, baseRef, "")
 	}
 }
 
@@ -154,15 +246,23 @@ func ComputeBranchDiff(ctx context.Context, repoDir, baseOverride string) (DiffS
 
 func computeBranchDiff(ctx context.Context, root, baseOverride string) (DiffSummary, error) {
 	trimmed := strings.TrimSpace(baseOverride)
+	var baseRef, baseName, curBranch, label string
 	if trimmed == "" {
-		baseRef, label := resolveBranchBase(ctx, root)
-		return diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
+		baseRef, baseName, curBranch, label = resolveBranchBase(ctx, root)
+	} else {
+		var err error
+		baseRef, baseName, curBranch, label, err = resolveExplicitBranchBase(ctx, root, trimmed)
+		if err != nil {
+			return DiffSummary{}, err
+		}
 	}
-	baseRef, label, err := resolveExplicitBranchBase(ctx, root, trimmed)
+	summary, err := diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
 	if err != nil {
 		return DiffSummary{}, err
 	}
-	return diffWorktreeAgainstBase(ctx, root, ScopeBranch, baseRef, label)
+	summary.Branch = curBranch
+	summary.BaseName = baseName
+	return summary, nil
 }
 
 // ComputeRangeDiff computes a read-only structured diff for a Git range specification
@@ -358,13 +458,26 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 	}
 	files = compact
 
+	var untrackedTruncated bool
+	files, untrackedTruncated = appendUntrackedFiles(root, files, seen, untracked, limits)
+	summaryTruncated = summaryTruncated || untrackedTruncated
+
+	slices.SortFunc(files, func(a, b FileChange) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+
+	return buildDiffSummary(scope, baseRef, "WORKTREE", label, files, summaryTruncated, allFiles), nil
+}
+
+func appendUntrackedFiles(root string, files []FileChange, seen map[string]bool, untracked []string, limits diffLimits) ([]FileChange, bool) {
+	truncated := false
 	untrackedRead := 0
 	for _, relPath := range untracked {
 		if seen[relPath] {
 			continue
 		}
 		if limits.maxFiles > 0 && len(files) >= limits.maxFiles {
-			summaryTruncated = true
+			truncated = true
 			break
 		}
 		if limits.maxUntracked > 0 && untrackedRead >= limits.maxUntracked {
@@ -376,7 +489,7 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 				Hunks:     []Hunk{},
 			})
 			seen[relPath] = true
-			summaryTruncated = true
+			truncated = true
 			continue
 		}
 		if fc, ok := buildUntrackedFileChange(root, relPath); ok {
@@ -385,12 +498,7 @@ func diffWorktreeAgainstBaseWithLimits(ctx context.Context, root string, scope S
 		}
 		untrackedRead++
 	}
-
-	slices.SortFunc(files, func(a, b FileChange) int {
-		return cmp.Compare(a.Path, b.Path)
-	})
-
-	return buildDiffSummary(scope, baseRef, "WORKTREE", label, files, summaryTruncated, allFiles), nil
+	return files, truncated
 }
 
 func diffBaseBlobVsWorktreeFile(ctx context.Context, root, baseRef, relPath string) (FileChange, bool) {
@@ -661,20 +769,31 @@ const maxAllRepoFiles = 10000
 // and bounded untracked non-ignored paths (always preserving any path present in deletedPaths)
 // in a single `git ls-files -z -t` invocation.
 func listRepoFilesAndUntracked(ctx context.Context, repoDir string, deletedPaths map[string]bool, maxUntracked int) ([]string, []string) {
-	return listRepoFilesInternal(ctx, repoDir, true, deletedPaths, maxUntracked)
+	return listRepoFilesInternal(ctx, repoDir, true, deletedPaths, maxUntracked, true)
 }
 
 // listRepoFiles returns tracked and non-ignored untracked repository paths (capped at 10,000).
 func listRepoFiles(ctx context.Context, repoDir string) []string {
-	all, _ := listRepoFilesInternal(ctx, repoDir, false, nil, 0)
+	all, _ := listRepoFilesInternal(ctx, repoDir, false, nil, 0, true)
 	return all
 }
 
-func listRepoFilesInternal(ctx context.Context, repoDir string, wantUntracked bool, deletedPaths map[string]bool, maxUntracked int) ([]string, []string) {
+// listCachedRepoFiles returns only index-tracked repository paths (capped at 10,000),
+// excluding untracked worktree files that do not exist in the Git index.
+func listCachedRepoFiles(ctx context.Context, repoDir string) []string {
+	all, _ := listRepoFilesInternal(ctx, repoDir, false, nil, 0, false)
+	return all
+}
+
+func listRepoFilesInternal(ctx context.Context, repoDir string, wantUntracked bool, deletedPaths map[string]bool, maxUntracked int, includeOthers bool) ([]string, []string) {
 	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "git", "-C", repoDir, "ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard")
+	lsArgs := []string{"-C", repoDir, "ls-files", "-z", "-t", "--cached"}
+	if includeOthers {
+		lsArgs = append(lsArgs, "--others", "--exclude-standard")
+	}
+	cmd := exec.CommandContext(cmdCtx, "git", lsArgs...)
 	cmd.Env = gitCommandEnv(nil)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -781,6 +900,22 @@ func ReadCommitFilePreview(ctx context.Context, repoDir, ref, relPath string) ([
 	data, truncated, err := runGitBytesLimited(ctx, repoDir, nil, maxFileBytes, "cat-file", "blob", "--end-of-options", spec)
 	if err != nil {
 		return nil, false, false, fmt.Errorf("reading %q at %s: %w", relPath, ref, err)
+	}
+	lines, isBin, isTrunc := finalizePreviewBytes(data, truncated)
+	return lines, isBin, isTrunc, nil
+}
+
+// ReadIndexFilePreview reads a staged file's exact blob from the Git index (":path")
+// without modifying the index, keeping Staged full-file context accurate.
+func ReadIndexFilePreview(ctx context.Context, repoDir, relPath string) ([]string, bool, bool, error) {
+	local, err := ValidateRelPath(relPath)
+	if err != nil {
+		return nil, false, false, err
+	}
+	spec := ":" + filepath.ToSlash(local)
+	data, truncated, err := runGitBytesLimited(ctx, repoDir, nil, maxFileBytes, "cat-file", "blob", "--end-of-options", spec)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("reading staged %q from index: %w", relPath, err)
 	}
 	lines, isBin, isTrunc := finalizePreviewBytes(data, truncated)
 	return lines, isBin, isTrunc, nil

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -17,18 +18,22 @@ type jumpPoint struct {
 }
 
 type cursorAnchor struct {
-	path      string
-	relOffset int
-	hasLine   bool
-	lineKind  snapshot.LineKind
-	oldLine   int
-	newLine   int
+	path           string
+	relOffset      int
+	fallbackRow    int
+	fallbackScroll int
+	hasLine        bool
+	lineKind       snapshot.LineKind
+	oldLine        int
+	newLine        int
 }
 
 func (m Model) captureCursorAnchor() cursorAnchor {
 	a := cursorAnchor{
-		path:      m.selectedPath,
-		relOffset: max(0, m.cursorRow-m.diffScroll),
+		path:           m.selectedPath,
+		relOffset:      max(0, m.cursorRow-m.diffScroll),
+		fallbackRow:    m.cursorRow,
+		fallbackScroll: m.diffScroll,
 	}
 	if m.cursorRow >= 0 && m.cursorRow < len(m.rows) && m.rows[m.cursorRow].line != nil {
 		l := m.rows[m.cursorRow].line
@@ -45,7 +50,13 @@ func (m *Model) restoreCursorAnchor(a cursorAnchor) {
 		m.jumpToFirstChange()
 		return
 	}
-	if !a.hasLine || len(m.rows) == 0 {
+	if len(m.rows) == 0 {
+		m.clampCursor()
+		return
+	}
+	if !a.hasLine {
+		m.cursorRow = clampIndex(a.fallbackRow, len(m.rows))
+		m.diffScroll = min(max(0, a.fallbackScroll), m.maxDiffScroll())
 		m.clampCursor()
 		return
 	}
@@ -84,6 +95,7 @@ func (m *Model) selectChangedFile(idx int, path string) tea.Cmd {
 	m.clearVisualSelection()
 	m.pendingJumpPath = ""
 	m.pendingJumpLine = 0
+	m.hasPendingPreviewAnchor = false
 	m.hScroll = 0
 	m.selectedIdx = idx
 	m.selectedPath = path
@@ -238,6 +250,31 @@ func (m *Model) pushJumpPoint() {
 	}
 }
 
+func (m Model) canOpenJumpTarget(relPath string) bool {
+	if relPath == "" {
+		return false
+	}
+	if relPath == m.reviewFile {
+		return true
+	}
+	if slices.ContainsFunc(m.summary.Files, func(f snapshot.FileChange) bool {
+		return f.Path == relPath
+	}) {
+		return true
+	}
+	if slices.Contains(m.summary.AllFiles, relPath) {
+		return true
+	}
+	if m.summary.HeadRef == "" || m.summary.HeadRef == "WORKTREE" {
+		if target, err := snapshot.ResolveSafeRepoPath(m.repoDir, relPath, true); err == nil {
+			if info, statErr := os.Stat(target); statErr == nil && info.Mode().IsRegular() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *Model) openFileAtLine(relPath string, lineNo int) tea.Cmd {
 	if relPath != m.reviewFile {
 		if _, err := snapshot.ValidateRelPath(relPath); err != nil {
@@ -249,6 +286,7 @@ func (m *Model) openFileAtLine(relPath string, lineNo int) tea.Cmd {
 		return f.Path == relPath
 	})
 	m.clearVisualSelection()
+	m.hasPendingPreviewAnchor = false
 	m.hScroll = 0
 	m.selectedIdx = foundIdx
 	m.selectedPath = relPath
@@ -302,6 +340,32 @@ func (m Model) switchScope(scope snapshot.Scope) (tea.Model, tea.Cmd) {
 		m.turnIdx = len(m.turns) - 1
 		m.selectedTurnNumber = 0
 	}
+	return m, m.reloadCmd(false)
+}
+
+func (m Model) setChangesFilter(filter snapshot.ChangesFilter) (tea.Model, tea.Cmd) {
+	next := snapshot.NormalizeChangesFilter(filter)
+	if m.scope == snapshot.ScopeUncommitted && m.changesFilter == next {
+		return m, nil
+	}
+	if m.scope != snapshot.ScopeUncommitted {
+		if m.reviewedFiles != nil {
+			if m.reviewedByScope == nil {
+				m.reviewedByScope = map[snapshot.Scope]map[string]string{}
+			}
+			m.reviewedByScope[m.scope] = m.reviewedFiles
+		}
+		m.scope = snapshot.ScopeUncommitted
+		m.reviewedFiles = m.ensureScopeReviewedMap(snapshot.ScopeUncommitted)
+		m.recomputeDerivedCaches()
+	}
+	m.clearVisualSelection()
+	m.pendingJumpPath = ""
+	m.pendingJumpLine = 0
+	m.hScroll = 0
+	m.changesFilter = next
+	m.loading = true
+	m.statusMsg = fmt.Sprintf("Changes filter: %s", next)
 	return m, m.reloadCmd(false)
 }
 

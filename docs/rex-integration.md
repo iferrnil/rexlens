@@ -19,7 +19,7 @@ Read this document before modifying `rex/rexlens.lua`, `internal/tui/rexsend.go`
   - The focused block ID lives at the window level (`window.focused_block_id`), not on individual layers.
   - Minimizing a split pane moves it to a `floating` layer with `state == "minimized"`. Always scan across **all** layers (`tiled` + `floating`) when looking up an existing `rexlens` block to avoid spawning duplicates.
 - **Source-pane handoff (`source-pane.json`):** `rex/rexlens.lua` atomically writes `<git-dir>/rexlens/source-pane.json` when invoked from a non-`rexlens` pane. `internal/tui/rexsend.go` validates the recorded target against `session.view` and rejects self-references before falling back to peer-pane lookup.
-- **On-demand pre-send probes:** Before pasting comments into the target agent pane, run concurrent short-timeout probes for `process` (idle-shell guard), `modes` (DEC 2004 adaptive Bracketed Paste), and `program_status` (gentle busy-agent warning).
+- **Delivery & pre-send probes:** Comment and snippet handoff uses Rex native `block.event` (`type: "paste"`) over stdin (`-`), falling back to `modes` (DEC 2004) + `rex send` only on older Rex servers. Before pasting, run concurrent short-timeout probes for `process` (idle-shell guard) and `program_status` (busy-agent handling). `View()` also emits OSC 7501 (`ProgramStatus`), OSC 9;4 (`ProgressBar`), and OSC 7577 (`ProgramResume`) when supported by the host terminal.
 - **`tmux` fallback:** Outside Rex, pass `--source-tmux-pane #{pane_id}` (or `REXLENS_SOURCE_TMUX_PANE`) so `m → s` pastes into the invoking `tmux` pane.
 
 ## Local Deployment & Reload Verification

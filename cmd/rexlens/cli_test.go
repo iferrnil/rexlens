@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lang/rexlens/internal/comments"
 	"github.com/lang/rexlens/internal/snapshot"
 	"github.com/lang/rexlens/internal/tui"
 )
@@ -108,6 +110,8 @@ func TestRunUIValidatesFlags(t *testing.T) {
 
 	for _, args := range [][]string{
 		{"ui", "--scope", "bogus"},
+		{"ui", "--changes", "bogus"},
+		{"ui", "--scope", "branch", "--changes", "staged"},
 		{"ui", "--tree", "top"},
 		{"ui", "--tree-mode", "none"},
 		{"ui", "--stdout-comments", "--export-format", "xml"},
@@ -140,6 +144,16 @@ func TestRunDiffAndBaseAndExportRouting(t *testing.T) {
 	}
 	if captured.Scope != snapshot.ScopeBranch || captured.BranchBase != "develop" {
 		t.Fatalf("expected ScopeBranch + BranchBase=develop, got scope=%s base=%q", captured.Scope, captured.BranchBase)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	captured = tui.Options{}
+	if err := runWithDeps(context.Background(), []string{"ui", "--changes", "staged"}, nil, &stdout, &stderr, fakeRun, stubTTY); err != nil {
+		t.Fatalf("ui --changes staged failed: %v", err)
+	}
+	if captured.Scope != snapshot.ScopeUncommitted || captured.ChangesFilter != snapshot.ChangesStaged {
+		t.Fatalf("expected ScopeUncommitted + ChangesStaged, got scope=%s changes=%q", captured.Scope, captured.ChangesFilter)
 	}
 
 	// 2. `rexlens diff main..HEAD` sets DiffRange and export flags.
@@ -245,5 +259,170 @@ func TestReadBoundedDiffStreamSetsTruncatedWhenOverLimit(t *testing.T) {
 	truncSummary, ok, err := readBoundedDiffStreamWithLimit(strings.NewReader(rawPatch), false, int64(len(rawPatch)-1))
 	if err != nil || !ok || !truncSummary.Truncated {
 		t.Fatalf("expected over-limit diff marked Truncated=true, got ok=%v truncated=%v err=%v", ok, truncSummary != nil && truncSummary.Truncated, err)
+	}
+}
+
+func TestRunCommentAddListAndValidation(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := "package pkg\n\nfunc run() int {\n\treturn 42\n}\n"
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "app.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Agent line-anchored annotation auto-extracts snippet, computes ContextHash, and defaults Kind to KindNote.
+	var stdout, stderr bytes.Buffer
+	err := run(context.Background(), []string{
+		"comment", "add",
+		"--repo", repo,
+		"--path", "pkg/app.go",
+		"--line", "3",
+		"--end-line", "5",
+		"--author", "@Agy",
+		"--body", "kept non-blocking return constant intentional",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("comment add failed: %v (stderr=%s)", err, stderr.String())
+	}
+	var created comments.Comment
+	if err := json.Unmarshal(stdout.Bytes(), &created); err != nil {
+		t.Fatalf("unmarshaling comment add JSON: %v\n%s", err, stdout.String())
+	}
+	wantSnippet := "func run() int {\n\treturn 42\n}"
+	if created.Author != "agy" || created.Kind != comments.KindNote || created.Status != comments.StatusOpen ||
+		created.Path != "pkg/app.go" || created.StartLine != 3 || created.EndLine != 5 ||
+		created.Snippet != wantSnippet || created.ContextHash != comments.HashContext(wantSnippet) {
+		t.Fatalf("unexpected created agent comment: %+v", created)
+	}
+
+	// 2. General human comment via positional body defaults Kind to KindIssue.
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{
+		"comment", "add", "--repo", repo, "--author", "human", "remember", "changelog",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("comment add general failed: %v", err)
+	}
+	var humanComment comments.Comment
+	if err := json.Unmarshal(stdout.Bytes(), &humanComment); err != nil {
+		t.Fatalf("unmarshaling general comment JSON: %v", err)
+	}
+	if humanComment.Author != comments.AuthorHuman || humanComment.Kind != comments.KindIssue || humanComment.Body != "remember changelog" {
+		t.Fatalf("unexpected created human comment: %+v", humanComment)
+	}
+
+	// 2b. Positional body containing '-' tokens (e.g. "-1", "->", "--side old") is preserved verbatim,
+	// and explicit --snippet normalizes CRLF/trailing newline so ReconcileStale stays open.
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{
+		"comment", "add", "--repo", repo, "--path", "pkg/app.go", "--line", "3",
+		"--snippet", "func run() int {\r\n",
+		"returns", "-1", "->", "check", "--side", "old",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("comment add with dash positional tokens failed: %v (stderr=%s)", err, stderr.String())
+	}
+	var dashComment comments.Comment
+	if err := json.Unmarshal(stdout.Bytes(), &dashComment); err != nil {
+		t.Fatalf("unmarshaling dash comment JSON: %v", err)
+	}
+	if dashComment.Side != comments.SideNew || dashComment.Body != "returns -1 -> check --side old" || dashComment.Snippet != "func run() int {" {
+		t.Fatalf("unexpected dash/snippet comment: %+v", dashComment)
+	}
+	if rec, staleChanged := comments.ReconcileStale(repo, []comments.Comment{dashComment}); staleChanged || rec[0].Status != comments.StatusOpen {
+		t.Fatalf("expected normalized --snippet comment to stay open on ReconcileStale, changed=%v status=%s", staleChanged, rec[0].Status)
+	}
+
+	// 2c. Binary file snippet extraction returns empty snippet, and non-git --repo fails without creating .git/rexlens.
+	if err := os.WriteFile(filepath.Join(repo, "bin.dat"), []byte{0x89, 'P', 'N', 'G', 0x00, 0x01, '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{
+		"comment", "add", "--repo", repo, "--path", "bin.dat", "--line", "1", "--body", "replace binary",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("comment add on binary file failed: %v", err)
+	}
+	var binComment comments.Comment
+	if err := json.Unmarshal(stdout.Bytes(), &binComment); err != nil {
+		t.Fatalf("unmarshaling binary comment JSON: %v", err)
+	}
+	if binComment.Snippet != "" {
+		t.Fatalf("expected empty snippet for binary file, got %q", binComment.Snippet)
+	}
+
+	nonGit := t.TempDir()
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{"comment", "add", "--repo", nonGit, "--body", "orphan"}, &stdout, &stderr); err == nil {
+		t.Fatalf("expected comment add outside git repo to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(nonGit, ".git")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no .git directory created in non-git dir, statErr=%v", statErr)
+	}
+
+	// 3. comment list filters accurately and returns [] when empty.
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{
+		"comment", "list", "--repo", repo, "--author", "agy", "--status", "open", "--path", "pkg/app.go",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("comment list failed: %v", err)
+	}
+	var listed []comments.Comment
+	if err := json.Unmarshal(stdout.Bytes(), &listed); err != nil {
+		t.Fatalf("unmarshaling comment list JSON: %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != created.ID {
+		t.Fatalf("expected 1 filtered comment, got %+v", listed)
+	}
+
+	stdout.Reset()
+	if err := run(context.Background(), []string{
+		"comment", "list", "--repo", repo, "--status", "resolved",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("comment list resolved failed: %v", err)
+	}
+	if strings.TrimSpace(stdout.String()) != "[]" {
+		t.Fatalf("expected JSON empty array [], got %q", stdout.String())
+	}
+
+	// 4. Help and invalid inputs.
+	stdout.Reset()
+	stderr.Reset()
+	for _, helpArgs := range [][]string{{"comment", "--help"}, {"comment", "add", "--help"}, {"comment", "list", "--help"}} {
+		if err := run(context.Background(), helpArgs, &stdout, &stderr); err != nil {
+			t.Fatalf("expected %v to succeed, got %v", helpArgs, err)
+		}
+	}
+
+	badCases := [][]string{
+		{"comment"},
+		{"comment", "bogus"},
+		{"comment", "add", "--repo", repo, "--path", "../etc/passwd", "--body", "bad"},
+		{"comment", "add", "--repo", repo, "--line", "5", "--body", "missing path"},
+		{"comment", "add", "--repo", repo, "--path", "pkg/app.go", "--line", "5", "--end-line", "2", "--body", "bad range"},
+		{"comment", "add", "--repo", repo, "--side", "left", "--body", "bad side"},
+		{"comment", "add", "--repo", repo, "--kind", "bogus", "--body", "bad kind"},
+		{"comment", "add", "--repo", repo, "--body", "x", "extra"},
+		{"comment", "add", "--repo", repo},
+		{"comment", "list", "--repo", repo, "--status", "bogus"},
+		{"comment", "list", "--repo", repo, "--path", "/abs/path.go"},
+		{"comment", "list", "--repo", repo, "unexpected-pos"},
+	}
+	for _, args := range badCases {
+		stdout.Reset()
+		stderr.Reset()
+		if err := run(context.Background(), args, &stdout, &stderr); err == nil {
+			t.Fatalf("expected error for invalid args %v, got nil", args)
+		}
 	}
 }

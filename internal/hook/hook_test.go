@@ -117,7 +117,7 @@ func TestUninstallAllThreeAgentsPreservesUserSettingsAndCleansEmptyFiles(t *test
 
 	repo := t.TempDir()
 
-	// Seed existing user config + legacy rexeditor entry.
+	// Seed existing user config.
 	claudeCfg := filepath.Join(repo, ".claude", "settings.local.json")
 	if err := os.MkdirAll(filepath.Dir(claudeCfg), 0o755); err != nil {
 		t.Fatal(err)
@@ -137,16 +137,7 @@ func TestUninstallAllThreeAgentsPreservesUserSettingsAndCleansEmptyFiles(t *test
 		}
 	}
 
-	// Inject a legacy "rexeditor" section into .agents/hooks.json to confirm full cleanup.
 	agyCfg := filepath.Join(repo, ".agents", "hooks.json")
-	agyRaw, err := os.ReadFile(agyCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agyText := strings.Replace(string(agyRaw), "{", `{"rexeditor": {"Stop": []}, `, 1)
-	if err := os.WriteFile(agyCfg, []byte(agyText), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	// Dry-run uninstall reports files without modifying them.
 	dryRes, err := Uninstall(InstallOptions{RepoDir: repo, Agent: AgentCodex, DryRun: true})
@@ -184,7 +175,7 @@ func TestUninstallAllThreeAgentsPreservesUserSettingsAndCleansEmptyFiles(t *test
 		t.Fatalf("expected rexlens hook removed from claude config, got:\n%s", string(claudeAfter))
 	}
 
-	// Codex & agy files were rexlens/rexeditor-only and should be removed cleanly.
+	// Codex & agy files were rexlens-only and should be removed cleanly.
 	for _, gone := range []string{codexCfg, agyCfg} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Fatalf("expected empty hook file %s to be deleted, statErr=%v", gone, err)

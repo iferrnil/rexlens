@@ -223,6 +223,58 @@ func formatBracketedPaste(text string) string {
 	return bracketedPasteStart + sanitizePastePayload(text) + bracketedPasteEnd
 }
 
+// sendRexPasteEvent dispatches a native Rex `block.event` paste input event over stdin,
+// allowing the Rex terminal backend to apply the pane's active paste/bracketed-paste semantics.
+func sendRexPasteEvent(ctx context.Context, sessionID, blockID, payload string) error {
+	if sessionID == "" || blockID == "" {
+		return errors.New("no Rex source pane configured")
+	}
+	if err := validateTargetID(sessionID, "Rex session ID"); err != nil {
+		return err
+	}
+	if err := validateTargetID(blockID, "Rex block ID"); err != nil {
+		return err
+	}
+	rexBin, err := resolveRexBin()
+	if err != nil {
+		return fmt.Errorf("rex CLI not found in PATH: %w", err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"session_id": sessionID,
+		"block_id":   blockID,
+		"event": map[string]any{
+			"type": "paste",
+			"payload": map[string]any{
+				"text": payload,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return runCmdWithStderr(ctx, "rex block.event paste", string(body), rexBin, "api", "call", "-s", sessionID, "block.event", "-")
+}
+
+// sendToRexPane prefers Rex's native `block.event` (`type: "paste"`) API and falls back
+// to querying `modes` + legacy `rex send` framing only on older Rex servers.
+func sendToRexPane(ctx context.Context, sessionID, blockID, text string) error {
+	payload := sanitizePastePayload(text)
+	if strings.TrimSpace(payload) == "" {
+		return errors.New("nothing to send")
+	}
+	primaryErr := sendRexPasteEvent(ctx, sessionID, blockID, payload)
+	if primaryErr == nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	bpEnabled, bpKnown := rexPaneBracketedPaste(probeCtx, sessionID, blockID)
+	cancel()
+	if fallbackErr := sendToRexPaneWithMode(ctx, sessionID, blockID, text, !bpKnown || bpEnabled); fallbackErr == nil {
+		return nil
+	}
+	return primaryErr
+}
+
 // sendToRexPaneWithMode writes text into the target Rex terminal block, optionally
 // disabling bracketed paste framing when the target terminal reports mode 2004 off.
 func sendToRexPaneWithMode(ctx context.Context, sessionID, blockID, text string, useBracketedPaste bool) error {

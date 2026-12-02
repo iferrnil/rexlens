@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -240,6 +241,9 @@ func TestComputeBranchDiffSetsBaseLabel(t *testing.T) {
 	if summary.Label != "feat/demo → main (1 commit)" {
 		t.Fatalf("expected Label 'feat/demo → main (1 commit)', got %q", summary.Label)
 	}
+	if summary.Branch != "feat/demo" || summary.BaseName != "main" {
+		t.Fatalf("expected Branch=feat/demo BaseName=main, got Branch=%q BaseName=%q", summary.Branch, summary.BaseName)
+	}
 	if summary.TotalFiles != 1 || summary.Files[0].Path != "feat.go" {
 		t.Fatalf("expected feat.go in branch diff, got %+v", summary.Files)
 	}
@@ -404,6 +408,9 @@ func TestComputeBranchDiffOverrideListRefsRangeAndStdin(t *testing.T) {
 	}
 	if devDiff.Label != "feat/work → develop (1 commit)" {
 		t.Fatalf("unexpected label %q", devDiff.Label)
+	}
+	if devDiff.Branch != "feat/work" || devDiff.BaseName != "develop" {
+		t.Fatalf("expected Branch=feat/work BaseName=develop, got Branch=%q BaseName=%q", devDiff.Branch, devDiff.BaseName)
 	}
 	if len(devDiff.Files) != 1 || devDiff.Files[0].Path != "feat.go" {
 		t.Fatalf("expected only feat.go vs develop, got %+v", devDiff.Files)
@@ -626,5 +633,187 @@ func TestComputeTurnDiffLatestTurnWritesZeroLooseObjects(t *testing.T) {
 	}
 	if sum.TotalFiles != 2 || sum.HeadRef != "WORKTREE" {
 		t.Fatalf("expected 2 changed files against WORKTREE, got files=%d headRef=%q", sum.TotalFiles, sum.HeadRef)
+	}
+}
+
+func TestComputeUncommittedDiffStagedAndUnstagedIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	if NormalizeChangesFilter("") != ChangesAll || NormalizeChangesFilter("bogus") != ChangesAll {
+		t.Fatalf("expected empty/unknown ChangesFilter to normalize to ChangesAll")
+	}
+	if NextChangesFilter(ChangesAll) != ChangesStaged || NextChangesFilter(ChangesStaged) != ChangesUnstaged || NextChangesFilter(ChangesUnstaged) != ChangesAll {
+		t.Fatalf("unexpected NextChangesFilter cycle")
+	}
+	if f, ok := ParseChangesFilter(" STAGED "); !ok || f != ChangesStaged {
+		t.Fatalf("expected ParseChangesFilter(STAGED), got %q ok=%v", f, ok)
+	}
+	if _, ok := ParseChangesFilter("unknown"); ok {
+		t.Fatalf("expected ParseChangesFilter(unknown) false")
+	}
+
+	// Unborn repo with a staged file works cleanly in ChangesStaged.
+	unbornRepo, unbornGit := initTestRepo(t, nil)
+	if err := os.WriteFile(filepath.Join(unbornRepo, "init.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unbornGit("add", "init.go")
+	unbornStaged, err := ComputeUncommittedDiff(ctx, unbornRepo, ChangesStaged)
+	if err != nil {
+		t.Fatalf("ComputeUncommittedDiff(ChangesStaged) on unborn repo failed: %v", err)
+	}
+	if unbornStaged.TotalFiles != 1 || unbornStaged.Files[0].Path != "init.go" || unbornStaged.HeadRef != "INDEX" {
+		t.Fatalf("unexpected unborn staged diff: %+v", unbornStaged)
+	}
+
+	// Repo with mixed staged + unstaged edits in the same file, staged-only file, and untracked file.
+	repo, git := initTestRepo(t, map[string]string{
+		"mix.go": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+	})
+
+	// Stage change to line 2 + new file staged_only.go.
+	if err := os.WriteFile(filepath.Join(repo, "mix.go"), []byte("line1\nstaged2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "staged_only.go"), []byte("package main\n// staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "mix.go", "staged_only.go")
+
+	// Add unstaged change to line 9 and an untracked file.
+	if err := os.WriteFile(filepath.Join(repo, "mix.go"), []byte("line1\nstaged2\nline3\nline4\nline5\nline6\nline7\nline8\nunstaged9\nline10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "untracked.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allSum, err := ComputeUncommittedDiff(ctx, repo, ChangesAll)
+	if err != nil || allSum.TotalFiles != 3 {
+		t.Fatalf("expected ChangesAll with 3 files, got %d (err=%v)", allSum.TotalFiles, err)
+	}
+
+	stagedSum, err := ComputeUncommittedDiff(ctx, repo, ChangesStaged)
+	if err != nil {
+		t.Fatalf("ComputeUncommittedDiff(ChangesStaged) failed: %v", err)
+	}
+	if stagedSum.Label != "staged" || stagedSum.HeadRef != "INDEX" || stagedSum.TotalFiles != 2 {
+		t.Fatalf("unexpected ChangesStaged summary: label=%q head=%q files=%d", stagedSum.Label, stagedSum.HeadRef, stagedSum.TotalFiles)
+	}
+	if slices.Contains(stagedSum.AllFiles, "untracked.go") {
+		t.Fatalf("expected ChangesStaged AllFiles to exclude untracked worktree files, got %v", stagedSum.AllFiles)
+	}
+	var stagedMix string
+	for _, h := range stagedSum.Files[0].Hunks {
+		for _, dl := range h.Lines {
+			stagedMix += dl.Text + "\n"
+		}
+	}
+	if !strings.Contains(stagedMix, "staged2") || strings.Contains(stagedMix, "unstaged9") {
+		t.Fatalf("expected staged diff of mix.go to contain only staged2, got:\n%s", stagedMix)
+	}
+
+	// ReadIndexFilePreview reads the staged index version (line9, not unstaged9).
+	idxLines, isBin, isTrunc, err := ReadIndexFilePreview(ctx, repo, "mix.go")
+	if err != nil || isBin || isTrunc || !slices.Contains(idxLines, "staged2") || slices.Contains(idxLines, "unstaged9") {
+		t.Fatalf("expected ReadIndexFilePreview to read index version only, lines=%v err=%v", idxLines, err)
+	}
+
+	unstagedSum, err := ComputeUncommittedDiff(ctx, repo, ChangesUnstaged)
+	if err != nil {
+		t.Fatalf("ComputeUncommittedDiff(ChangesUnstaged) failed: %v", err)
+	}
+	if unstagedSum.Label != "unstaged" || unstagedSum.BaseRef != "INDEX" || unstagedSum.HeadRef != "WORKTREE" || unstagedSum.TotalFiles != 2 {
+		t.Fatalf("unexpected ChangesUnstaged summary: label=%q base=%q head=%q files=%d", unstagedSum.Label, unstagedSum.BaseRef, unstagedSum.HeadRef, unstagedSum.TotalFiles)
+	}
+	var unstagedMix string
+	for _, h := range unstagedSum.Files[0].Hunks {
+		for _, dl := range h.Lines {
+			unstagedMix += dl.Text + "\n"
+		}
+	}
+	if !strings.Contains(unstagedMix, "unstaged9") || strings.Contains(unstagedMix, "+staged2") {
+		t.Fatalf("expected unstaged diff of mix.go to contain only unstaged9, got:\n%s", unstagedMix)
+	}
+
+	// ComputeFingerprint detects index-only updates (e.g. partial staging / re-staging).
+	fpBefore := ComputeFingerprint(ctx, repo)
+	git("add", "mix.go")
+	fpAfter := ComputeFingerprint(ctx, repo)
+	if fpBefore == fpAfter {
+		t.Fatalf("expected ComputeFingerprint to change after updating .git/index")
+	}
+
+	// Modified symlink (120000) and submodule (160000) without mode change are classified from `index` mode.
+	modeDiff := strings.Join([]string{
+		"diff --git a/link b/link",
+		"index 1111111..2222222 120000",
+		"--- a/link",
+		"+++ b/link",
+		"@@ -1 +1 @@",
+		"-old-target",
+		"+new-target",
+		"diff --git a/sub b/sub",
+		"index 3333333..4444444 160000",
+		"--- a/sub",
+		"+++ b/sub",
+		"@@ -1 +1 @@",
+		"-Subproject commit 3333333",
+		"+Subproject commit 4444444",
+	}, "\n")
+	parsedModes := ParseUnifiedDiff(modeDiff)
+	if len(parsedModes) != 2 || parsedModes[0].Kind != KindSymlink || parsedModes[1].Kind != KindSubmodule {
+		t.Fatalf("expected symlink and submodule kinds parsed from index mode, got %+v", parsedModes)
+	}
+}
+
+func TestRevertHunkPreservesMixedCRLFLFEndings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// 1. Predominantly CRLF file with an untouched LF line at the bottom: reverting top hunk preserves the LF line.
+	origMixed := "a1\r\na2\r\na3\r\na4\r\na5\r\nkeep-lf\n"
+	repo, _ := initTestRepo(t, map[string]string{"mixed.txt": origMixed})
+	edited := "a1-changed\r\na2\r\na3\r\na4\r\na5\r\nkeep-lf\n"
+	if err := os.WriteFile(filepath.Join(repo, "mixed.txt"), []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := ComputeDiff(ctx, repo, ScopeUncommitted)
+	if err != nil || len(sum.Files) != 1 || len(sum.Files[0].Hunks) != 1 {
+		t.Fatalf("unexpected diff for mixed.txt: err=%v files=%+v", err, sum.Files)
+	}
+	if err := RevertHunk(ctx, repo, sum.Files[0], 0); err != nil {
+		t.Fatalf("RevertHunk on mixed CRLF/LF file failed: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(repo, "mixed.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != origMixed {
+		t.Fatalf("expected untouched LF line preserved after RevertHunk:\ngot:  %q\nwant: %q", string(got), origMixed)
+	}
+
+	// 2. Predominantly LF file where an edit introduced a CRLF line: RevertHunk still applies cleanly.
+	origLF := "l1\nl2\nl3\nl4\nl5\n"
+	repo2, _ := initTestRepo(t, map[string]string{"lf.txt": origLF})
+	if err := os.WriteFile(filepath.Join(repo2, "lf.txt"), []byte("l1-crlf\r\nl2\nl3\nl4\nl5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum2, err := ComputeDiff(ctx, repo2, ScopeUncommitted)
+	if err != nil || len(sum2.Files) != 1 || len(sum2.Files[0].Hunks) != 1 {
+		t.Fatalf("unexpected diff for lf.txt: err=%v files=%+v", err, sum2.Files)
+	}
+	if err := RevertHunk(ctx, repo2, sum2.Files[0], 0); err != nil {
+		t.Fatalf("RevertHunk on LF file with CRLF edit failed: %v", err)
+	}
+	got2, err := os.ReadFile(filepath.Join(repo2, "lf.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got2) != origLF {
+		t.Fatalf("expected reverted LF file %q, got %q", origLF, string(got2))
 	}
 }

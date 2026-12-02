@@ -99,7 +99,7 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	return res, nil
 }
 
-// Uninstall removes rexlens (and legacy rexeditor) lifecycle hooks for the requested agent
+// Uninstall removes rexlens lifecycle hooks for the requested agent
 // without altering unrelated user settings or hooks. Under DryRun it only reports planned changes.
 func Uninstall(opts InstallOptions) (InstallResult, error) {
 	spec, err := specForAgent(opts.Agent)
@@ -265,7 +265,7 @@ func hookIsRexlens(h any) bool {
 	if !ok {
 		return false
 	}
-	if (strings.Contains(cmd, "rexlens") || strings.Contains(cmd, "rexeditor")) && strings.Contains(cmd, " hook ") {
+	if strings.Contains(cmd, "rexlens") && strings.Contains(cmd, " hook ") {
 		return true
 	}
 	return strings.Contains(cmd, " hook --agent ") && strings.Contains(cmd, "--event turn-")
@@ -295,7 +295,6 @@ func shellQuote(s string) string {
 
 func mergeAgyHooks(cfgPath, binaryPath string) error {
 	_, err := withLockedJSONConfig(cfgPath, true, false, func(root map[string]any) (bool, error) {
-		delete(root, "rexeditor")
 		quotedBin := shellQuote(binaryPath)
 		// agy runs hook commands with cwd set to the directory containing hooks.json (.agents/),
 		// so --repo .. targets the repository root directly.
@@ -362,13 +361,10 @@ func uninstallClaudeStyleHooks(cfgPath string, dryRun bool) (bool, error) {
 
 func uninstallAgyHooks(cfgPath string, dryRun bool) (bool, error) {
 	return withLockedJSONConfig(cfgPath, false, dryRun, func(root map[string]any) (bool, error) {
-		_, hasNew := root["rexlens"]
-		_, hasLegacy := root["rexeditor"]
-		if !hasNew && !hasLegacy {
+		if _, ok := root["rexlens"]; !ok {
 			return false, nil
 		}
 		delete(root, "rexlens")
-		delete(root, "rexeditor")
 		return true, nil
 	})
 }

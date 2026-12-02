@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -17,19 +16,31 @@ import (
 )
 
 type reviewedSaveGate struct {
-	mu  sync.Mutex
-	seq atomic.Uint64
+	mu         sync.Mutex
+	seqMu      sync.Mutex
+	seqByScope map[snapshot.Scope]uint64
 }
 
-func (g *reviewedSaveGate) nextSeq() uint64 {
+func (g *reviewedSaveGate) nextSeq(scope snapshot.Scope) uint64 {
 	if g == nil {
 		return 0
 	}
-	return g.seq.Add(1)
+	g.seqMu.Lock()
+	defer g.seqMu.Unlock()
+	if g.seqByScope == nil {
+		g.seqByScope = map[snapshot.Scope]uint64{}
+	}
+	g.seqByScope[scope]++
+	return g.seqByScope[scope]
 }
 
-func (g *reviewedSaveGate) isSuperseded(seq uint64) bool {
-	return g != nil && g.seq.Load() > seq
+func (g *reviewedSaveGate) isSuperseded(scope snapshot.Scope, seq uint64) bool {
+	if g == nil {
+		return false
+	}
+	g.seqMu.Lock()
+	defer g.seqMu.Unlock()
+	return g.seqByScope[scope] > seq
 }
 
 type reviewedStorePayload struct {
@@ -85,7 +96,7 @@ func saveReviewedScopeCmd(repoDir string, scope snapshot.Scope, scopeFiles map[s
 		if gate != nil {
 			gate.mu.Lock()
 			defer gate.mu.Unlock()
-			if gate.isSuperseded(seq) {
+			if gate.isSuperseded(scope, seq) {
 				return nil
 			}
 		}
@@ -101,7 +112,7 @@ func saveReviewedScopeCmd(repoDir string, scope snapshot.Scope, scopeFiles map[s
 			return nil
 		}
 		_ = fsatomic.WithLockContext(ctx, path+".lock", func() error {
-			if gate != nil && gate.isSuperseded(seq) {
+			if gate != nil && gate.isSuperseded(scope, seq) {
 				return nil
 			}
 			payload := reviewedStorePayload{Scopes: map[string]map[string]string{}}

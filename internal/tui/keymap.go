@@ -56,20 +56,29 @@ func (k *KeySpec) UnmarshalJSON(data []byte) error {
 // to their configured key specs. A non-nil empty KeySpec explicitly disables an action.
 type KeyBindingsConfig map[string]KeySpec
 
-// MergeKeyBindingsConfig layers override entries on top of base without mutating inputs.
+func canonicalActionKey(raw string) string {
+	if spec, ok := actionLookupByAlias[normalizeActionAlias(raw)]; ok {
+		return spec.name
+	}
+	return raw
+}
+
+// MergeKeyBindingsConfig layers override entries on top of base without mutating inputs,
+// normalizing known action aliases so CLI/Lua overrides always win over config.json.
 func MergeKeyBindingsConfig(base, override KeyBindingsConfig) KeyBindingsConfig {
 	out := make(KeyBindingsConfig, len(base)+len(override))
 	for k, v := range base {
 		if v != nil {
-			out[k] = slices.Clone(v)
+			out[canonicalActionKey(k)] = slices.Clone(v)
 		}
 	}
 	for k, v := range override {
+		ck := canonicalActionKey(k)
 		if v == nil {
-			out[k] = KeySpec{}
+			out[ck] = KeySpec{}
 			continue
 		}
-		out[k] = slices.Clone(v)
+		out[ck] = slices.Clone(v)
 	}
 	return out
 }
@@ -126,6 +135,7 @@ const (
 	actToggleAllFiles
 	actToggleHideReviewed
 	actCycleTreeSort
+	actCycleChangesFilter
 	actToggleSidebar
 	actFlipSidebar
 	actReload
@@ -207,6 +217,7 @@ var actionSpecs = []actionSpec{
 	{actToggleAllFiles, "toggleAllFiles", ctxMain, []string{"a"}},
 	{actToggleHideReviewed, "toggleHideReviewed", ctxMain, []string{"H"}},
 	{actCycleTreeSort, "cycleTreeSort", ctxMain, []string{"O"}},
+	{actCycleChangesFilter, "cycleChangesFilter", ctxMain, []string{"S"}},
 	{actToggleSidebar, "toggleSidebar", ctxMain, []string{"b", "ctrl+b"}},
 	{actFlipSidebar, "flipSidebar", ctxMain, []string{"B"}},
 	{actReload, "reload", ctxMain, []string{"r"}},

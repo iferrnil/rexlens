@@ -783,8 +783,11 @@ func TestToggleFileReviewedAutoAdvancesAndInvalidatesOnEdit(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(view, "✓ 1/2") || !hasReviewedRow {
-		t.Fatalf("expected header badge and sidebar checkmark for a.go, got:\n%s", view)
+	if !strings.Contains(view, "1/2 ✓") || !hasReviewedRow {
+		t.Fatalf("expected sidebar border counter '1/2 ✓' and sidebar checkmark for a.go, got:\n%s", view)
+	}
+	if strings.Contains(ansi.Strip(m.renderHeader()), "1/2 ✓") {
+		t.Fatalf("expected header to omit duplicate reviewed badge when sidebar is visible")
 	}
 
 	// Simulate agy editing a.go again: digest changes so reviewed checkmark invalidates automatically.
@@ -829,9 +832,15 @@ func TestBranchScopeKeyAndReadOnlyRevertGuard(t *testing.T) {
 	m = next.(Model)
 
 	header := ansi.Strip(m.renderHeader())
-	if !strings.Contains(header, "3:Branch") || !strings.Contains(header, "vs main") {
-		t.Fatalf("expected header to render 3:Branch and vs main, got %q", header)
+	sidebar := ansi.Strip(m.renderSidebar(m.contentHeight()))
+	if !strings.Contains(header, "3:Branch") || !strings.Contains(sidebar, "vs main ▾") {
+		t.Fatalf("expected header 3:Branch and sidebar 'vs main ▾', got header=%q sidebar:\n%s", header, sidebar)
 	}
+	m.showSidebar = false
+	if hiddenHdr := ansi.Strip(m.renderHeader()); !strings.Contains(hiddenHdr, "vs main") {
+		t.Fatalf("expected header to show 'vs main' when sidebar hidden, got %q", hiddenHdr)
+	}
+	m.showSidebar = true
 
 	// Both hunk revert and file revert must be blocked as uncommitted-only in Branch scope.
 	next, cmd = m.Update(tea.KeyPressMsg{Text: "x"})
@@ -885,9 +894,9 @@ func TestCommentKindTabCycleSaveAndRender(t *testing.T) {
 	if m.commentKind != comments.KindQuestion {
 		t.Fatalf("expected Tab to cycle to KindQuestion, got %q", m.commentKind)
 	}
-	footer := ansi.Strip(m.renderFooter())
-	if !strings.Contains(footer, "question") || !strings.Contains(footer, "issue") {
-		t.Fatalf("expected footer prompt to display segmented kind selector with question, got %q", footer)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "question") || !strings.Contains(view, "issue") {
+		t.Fatalf("expected comment composer to display segmented kind selector with question, got:\n%s", view)
 	}
 
 	for _, ch := range "why lock here?" {
@@ -940,8 +949,8 @@ func TestGeneralCommentCreationAndOverlay(t *testing.T) {
 	if m.mode != modeComment || !m.commentGeneral {
 		t.Fatalf("expected commentGeneral mode active, got mode=%v general=%v", m.mode, m.commentGeneral)
 	}
-	if !strings.Contains(ansi.Strip(m.renderFooter()), "General") {
-		t.Fatalf("expected footer to show General prompt")
+	if !strings.Contains(ansi.Strip(m.View().Content), "General") {
+		t.Fatalf("expected comment composer modal to show General title")
 	}
 
 	for _, ch := range "split into smaller helpers" {
@@ -1087,29 +1096,35 @@ func TestUXSemanticPolish(t *testing.T) {
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
 
-	// 3. Wide terminal comment footer shows all 4 segmented intent pills.
+	// 3. Floating comment composer modal shows all 4 segmented intent pills.
 	m.mode = modeComment
 	m.commentGeneral = true
 	m.commentKind = comments.KindSuggestion
-	wideFooter := ansi.Strip(m.renderFooter())
+	wideView := ansi.Strip(m.View().Content)
 	for _, pill := range []string{"issue", "question", "suggestion", "nit"} {
-		if !strings.Contains(wideFooter, pill) {
-			t.Fatalf("expected segmented pill %q in wide comment footer, got %q", pill, wideFooter)
+		if !strings.Contains(wideView, pill) {
+			t.Fatalf("expected segmented pill %q in comment modal, got:\n%s", pill, wideView)
 		}
 	}
 	m.mode = modeNone
 	m.commentGeneral = false
 
-	// 5. Reviewed file shows [✓ reviewed] badge in footer.
+	// 5. Reviewed file shows [✓ reviewed] badge in diff top border at normal width, and in footer in compact mode.
 	m.statusMsg = ""
 	fc := snapshot.FileChange{Path: "a.go", Status: "M", Kind: snapshot.KindFile}
 	m.summary.Files = []snapshot.FileChange{fc}
 	m.selectedIdx = 0
 	m.selectedPath = "a.go"
 	m.reviewedFiles["a.go"] = fileChangeDigest(fc)
-	idleFooter := ansi.Strip(m.renderFooter())
-	if !strings.Contains(idleFooter, "[✓ reviewed]") {
-		t.Fatalf("expected [✓ reviewed] badge in footer, got %q", idleFooter)
+	diffPane := ansi.Strip(m.renderDiffPane(m.contentHeight()))
+	if !strings.Contains(diffPane, "[✓ reviewed]") {
+		t.Fatalf("expected [✓ reviewed] badge in diff top border, got:\n%s", diffPane)
+	}
+	m.width = 48
+	m.height = 18
+	compactFooter := ansi.Strip(m.renderFooter())
+	if !strings.Contains(compactFooter, "[✓ reviewed]") {
+		t.Fatalf("expected [✓ reviewed] badge in compact footer, got %q", compactFooter)
 	}
 }
 
@@ -1866,8 +1881,20 @@ func TestScopeAwareCapabilitiesAndDynamicTabs(t *testing.T) {
 	}
 
 	m.visualMode = true
-	if vis := ansi.Strip(m.renderFooter()); !strings.Contains(vis, "s ask agent") || strings.Contains(vis, "c comment") {
-		t.Fatalf("expected read-only VISUAL footer hint without c comment, got %q", vis)
+	if vis := ansi.Strip(m.renderFooter()); strings.Contains(vis, "send to agent") ||
+		strings.Contains(vis, "ask agent") ||
+		strings.Contains(vis, "c comment") ||
+		!strings.Contains(vis, "y copy") ||
+		!strings.Contains(vis, "Y path:line") {
+		t.Fatalf("expected read-only VISUAL footer hint without send/comment actions, got %q", vis)
+	}
+	m.rows = []renderedRow{{line: &snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: 1, Text: "x := 1"}}}
+	m.visualAnchor = 0
+	m.cursorRow = 0
+	next, cmd = m.Update(tea.KeyPressMsg{Text: "s"})
+	m = next.(Model)
+	if cmd != nil || m.sending || !strings.Contains(m.statusMsg, "Read-only") {
+		t.Fatalf("expected 's' blocked in read-only Commits visual mode, cmd=%v sending=%v status=%q", cmd, m.sending, m.statusMsg)
 	}
 	m.visualMode = false
 
@@ -2195,12 +2222,13 @@ func TestMouseClicksDoNotDisruptBottomBarInputs(t *testing.T) {
 		t.Fatalf("expected commentMode preserved across mouse click/drag, mode=%v input=%q drag=%v", m.mode, m.commentInput, m.mouseDragging)
 	}
 
-	// Left-click exits searchMode & filterMode cleanly without starting drag.
+	// Left-click exits searchMode cleanly without starting drag and positions cursor on clicked diff row.
 	m.mode = modeSearch
+	m.cursorRow = 0
 	next, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: m.width - 5, Y: 4})
 	m = next.(Model)
-	if m.mode == modeSearch || m.mouseDragging {
-		t.Fatalf("expected left click to close searchMode without drag, mode=%v drag=%v", m.mode, m.mouseDragging)
+	if m.mode == modeSearch || m.mouseDragging || m.cursorRow != 1 {
+		t.Fatalf("expected left click to close searchMode without drag and move cursor to clicked row 1, mode=%v drag=%v row=%d", m.mode, m.mouseDragging, m.cursorRow)
 	}
 
 	m.mode = modeFilter
@@ -3369,7 +3397,7 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 				m.commitIdx = 0
 			},
 			contains: []string{
-				"historical commit `1234567`",
+				"Review Context: historical commit `1234567`",
 				`修复 'token' 与 'quote' 边界`,
 				"not current working tree",
 			},
@@ -3380,7 +3408,25 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 				m.scope = snapshot.ScopeBranch
 				m.summary.Label = "vs main"
 			},
-			contains: []string{"branch diff vs `main`", "cumulative changes from `main` to current working tree"},
+			contains: []string{
+				"Review Context: `branch-diff` (vs `main`)",
+				"Target: Edit files directly in the current working tree",
+				"reviewed lines may come from earlier commits on this branch",
+			},
+		},
+		{
+			name: "branch-structured-metadata-includes-branch-base-and-merge-base",
+			setup: func(m *Model) {
+				m.scope = snapshot.ScopeBranch
+				m.summary.Branch = "feat/login"
+				m.summary.BaseName = "main"
+				m.summary.BaseRef = "a1b2c3d4e5f67890"
+				m.summary.Label = "feat/login → main (3 commits)"
+			},
+			contains: []string{
+				"Review Context: `branch-diff` (`feat/login` vs `main`, merge-base `a1b2c3d`)",
+				"Target: Edit files directly in the current working tree on branch `feat/login`",
+			},
 		},
 		{
 			name: "turns-historical-vs-latest",
@@ -3392,7 +3438,7 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 				}
 				m.turnIdx = 0
 			},
-			contains: []string{"historical agy turn #1", "not current working tree"},
+			contains: []string{"Review Context: historical `agy turn #1`", "not current working tree"},
 		},
 		{
 			name: "turns-latest",
@@ -3404,7 +3450,10 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 				}
 				m.turnIdx = 1
 			},
-			contains: []string{"latest claude turn #2", "turn start to current working tree"},
+			contains: []string{
+				"Review Context: `claude turn #2` (turn start to current working tree)",
+				"Target: Edit files directly in the current working tree.",
+			},
 		},
 		{
 			name: "range-diff",
@@ -3412,7 +3461,7 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 				m.scope = snapshot.ScopeRange
 				m.summary.Label = "main..feat"
 			},
-			contains: []string{"git diff `main..feat`", "not necessarily current working tree"},
+			contains: []string{"Review Context: `git-diff` (`main..feat`)", "not necessarily the current working tree"},
 		},
 		{
 			name: "stdin-diff",
@@ -3420,7 +3469,7 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 				m.scope = snapshot.ScopeStdin
 				m.summary.Label = "gh pr diff #42"
 			},
-			contains: []string{"piped diff `gh pr diff #42`", "external patch"},
+			contains: []string{"Review Context: `piped-diff` (`gh pr diff #42`)", "external patch"},
 		},
 	}
 
@@ -3436,13 +3485,13 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 			m.cursorRow = 1
 			tc.setup(&m)
 
-			note := m.agentScopeAnnotation()
+			note := m.agentReviewContextBlock()
 			if tc.wantEmpty && note != "" {
-				t.Fatalf("expected empty annotation, got %q", note)
+				t.Fatalf("expected empty context block, got %q", note)
 			}
 			for _, sub := range tc.contains {
 				if !strings.Contains(note, sub) {
-					t.Fatalf("expected annotation %q to contain %q", note, sub)
+					t.Fatalf("expected context block %q to contain %q", note, sub)
 				}
 			}
 
@@ -3454,10 +3503,69 @@ func TestAgentScopeAnnotationsAndMixedDeletedFencing(t *testing.T) {
 			if !strings.Contains(payload, "```diff\n keepLine()\n-removedCall()\n```") {
 				t.Fatalf("expected diff fence with context+deleted prefixes, got:\n%s", payload)
 			}
-			if !tc.wantEmpty && !strings.Contains(payload, note) {
-				t.Fatalf("expected payload header to include %q, got:\n%s", note, payload)
+			if !tc.wantEmpty {
+				wantQuote := comments.FormatBlockquote(note)
+				if !strings.Contains(payload, wantQuote) {
+					t.Fatalf("expected payload header to include blockquote %q, got:\n%s", wantQuote, payload)
+				}
+			} else if strings.Contains(payload, "Review Context:") {
+				t.Fatalf("expected ScopeUncommitted payload without Review Context blockquote, got:\n%s", payload)
 			}
 		})
+	}
+}
+
+func TestBranchCommentPersistsReviewContextAcrossScopes(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	m := newSizedTestModel(t, 120, 24, Options{RepoDir: repo, Scope: snapshot.ScopeBranch}, snapshot.DiffSummary{
+		Scope:    snapshot.ScopeBranch,
+		Branch:   "feat/orders",
+		BaseName: "main",
+		BaseRef:  "deadbeefcafebabe",
+		Label:    "feat/orders → main (2 commits)",
+		Files: []snapshot.FileChange{{
+			Path:   "orders.go",
+			Status: "M",
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,1 +1,1 @@",
+				OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "processOrder()"}},
+			}},
+		}},
+	})
+	m.commentStore = comments.NewMemoryStore()
+
+	target := &snapshot.DiffLine{Kind: snapshot.LineAdd, NewLine: 1, Text: "processOrder()"}
+	cmd := m.saveCommentCmd(target, 1, comments.KindIssue, "processOrder()", "handle zero quantity")
+	if cmd == nil {
+		t.Fatalf("expected saveCommentCmd non-nil")
+	}
+	msg := cmd()
+	done, ok := msg.(actionDoneMsg)
+	if !ok || done.err != nil {
+		t.Fatalf("expected actionDoneMsg without error, got %#v", msg)
+	}
+
+	saved, err := m.commentStore.Load()
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("expected 1 saved comment, got %+v (err=%v)", saved, err)
+	}
+	if !strings.Contains(saved[0].ReviewContext, "`branch-diff` (`feat/orders` vs `main`, merge-base `deadbee`)") {
+		t.Fatalf("expected persisted ReviewContext on branch comment, got %q", saved[0].ReviewContext)
+	}
+
+	// Even if switched back to 1:Changes before sending, FormatSelectedMarkdownWithContext preserves the branch context.
+	m.scope = snapshot.ScopeUncommitted
+	m.summary.Branch = ""
+	m.summary.BaseName = ""
+	m.summary.BaseRef = ""
+	m.summary.Label = ""
+	md := comments.FormatSelectedMarkdownWithContext(saved, m.agentReviewContextBlock())
+	if !strings.Contains(md, "> Review Context: `branch-diff` (`feat/orders` vs `main`, merge-base `deadbee`)") ||
+		!strings.Contains(md, "> Target: Edit files directly in the current working tree on branch `feat/orders`") {
+		t.Fatalf("expected branch ReviewContext preserved when formatting from Changes scope, got:\n%s", md)
 	}
 }
 
@@ -3743,5 +3851,138 @@ func TestStartupFocusAndWatchEventDoNotClobberInitialLoad(t *testing.T) {
 	}
 	if m.treeCursor < 0 || m.treeCursor >= len(m.treeRows) || m.treeRows[m.treeCursor].path != "pkg/app.go" {
 		t.Fatalf("expected initial non-silent load to sync treeCursor to selected file pkg/app.go, cursor=%d rows=%+v", m.treeCursor, m.treeRows)
+	}
+}
+
+func TestInlineCommentFooterAndTwoStepDeleteConfirm(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "app.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,1 +1,1 @@",
+				OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []snapshot.DiffLine{{Kind: snapshot.LineAdd, NewLine: 1, Text: "return ok"}},
+			}},
+		}},
+	}
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	m.fullContext = false
+	m.comments = []comments.Comment{
+		{ID: "c-inline", Path: "app.go", Side: comments.SideNew, StartLine: 1, Status: comments.StatusOpen, Body: "inline note"},
+	}
+	m.recomputeDerivedCaches()
+	m.rebuildDiffRows()
+
+	commentRow := -1
+	for i, r := range m.rows {
+		if r.isComment && r.commentID == "c-inline" {
+			commentRow = i
+			break
+		}
+	}
+	if commentRow < 0 {
+		t.Fatalf("expected inline comment row in diff rows")
+	}
+	m.activePane = focusDiff
+	m.cursorRow = commentRow
+	m.statusMsg = ""
+
+	footer := ansi.Strip(m.renderFooter())
+	for _, want := range []string{"e edit", "t toggle", "D del", "m comments"} {
+		if !strings.Contains(footer, want) {
+			t.Fatalf("expected inline comment footer to contain %q, got %q", want, footer)
+		}
+	}
+
+	// First D arms confirmation, Esc cancels, second D dispatches delete.
+	next, cmd := m.Update(tea.KeyPressMsg{Text: "D"})
+	m = next.(Model)
+	if cmd != nil || m.inlineDeleteConfirmID != "c-inline" || !strings.Contains(m.statusMsg, "Press D again to delete comment") {
+		t.Fatalf("expected first D to arm inlineDeleteConfirmID without cmd, cmd=%v id=%q status=%q", cmd, m.inlineDeleteConfirmID, m.statusMsg)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if m.inlineDeleteConfirmID != "" || m.statusMsg != "" {
+		t.Fatalf("expected Esc to cancel inlineDeleteConfirmID, id=%q status=%q", m.inlineDeleteConfirmID, m.statusMsg)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "D"})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyPressMsg{Text: "D"})
+	m = next.(Model)
+	if cmd == nil || m.inlineDeleteConfirmID != "" {
+		t.Fatalf("expected second D to dispatch delete cmd and clear confirm, cmd=%v id=%q", cmd, m.inlineDeleteConfirmID)
+	}
+}
+
+func TestCollapsedLockfileClickToExpand(t *testing.T) {
+	t.Parallel()
+
+	hunkLines := make([]snapshot.DiffLine, 0, 90)
+	for i := range 90 {
+		hunkLines = append(hunkLines, snapshot.DiffLine{
+			Kind:    snapshot.LineAdd,
+			NewLine: i + 1,
+			Text:    fmt.Sprintf("pkg%d v1.0.0", i),
+		})
+	}
+	m := newSizedTestModel(t, 120, 30, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:      "go.sum",
+			Status:    "M",
+			Kind:      snapshot.KindFile,
+			Additions: 90,
+			Hunks:     []snapshot.Hunk{{Header: "@@ -1,0 +1,90 @@", Lines: hunkLines}},
+		}},
+	})
+	m.fullContext = false
+	m.rebuildDiffRows()
+
+	if len(m.rows) != 1 || !m.isCollapsedGeneratedNotice() {
+		t.Fatalf("expected collapsed go.sum placeholder row")
+	}
+	clickX := m.sidebarWidth() + 6
+	next, _ := m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: clickX, Y: 3})
+	m = next.(Model)
+	if !m.expandedGenerated["go.sum"] || len(m.rows) < 90 || m.mouseDragging {
+		t.Fatalf("expected clicking collapsed notice to expand go.sum diff without dragging, expanded=%v rows=%d drag=%v",
+			m.expandedGenerated["go.sum"], len(m.rows), m.mouseDragging)
+	}
+}
+
+func TestHeaderOpenBadgeClickOpensCommentsModal(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files:      []snapshot.FileChange{{Path: "a.go", Status: "M", Kind: snapshot.KindFile}},
+	}
+	m := newSizedTestModel(t, 120, 28, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	m.comments = []comments.Comment{
+		{ID: "c1", Path: "a.go", StartLine: 1, Status: comments.StatusOpen, Body: "check"},
+	}
+	m.recomputeDerivedCaches()
+
+	hdrLine := ansi.Strip(m.renderHeader())
+	if nl := strings.IndexByte(hdrLine, '\n'); nl >= 0 {
+		hdrLine = hdrLine[:nl]
+	}
+	idx := strings.Index(hdrLine, "• 1 open")
+	if idx < 0 {
+		t.Fatalf("expected '• 1 open' badge in header, got %q", hdrLine)
+	}
+	badgeX := ansi.StringWidth(hdrLine[:idx]) + 2
+	next, _ := m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: badgeX, Y: 0})
+	m = next.(Model)
+	if m.mode != modeCommentsList {
+		t.Fatalf("expected clicking '• 1 open' header badge at x=%d to open modeCommentsList, got mode=%v", badgeX, m.mode)
 	}
 }

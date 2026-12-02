@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -509,5 +510,337 @@ func TestWrappedSiblingChunkCacheAndCommentIndex(t *testing.T) {
 	m.rebuildDiffRows()
 	if len(m.rows) < 2 || m.rows[0].line != m.rows[1].line {
 		t.Fatalf("expected unchanged wrapped preview chunks to share *DiffLine pointer, len=%d", len(m.rows))
+	}
+}
+
+func TestDiffTopBorderAndCompactFooterFallback(t *testing.T) {
+	t.Parallel()
+
+	fc := snapshot.FileChange{
+		Path:   "internal/pkg/中文文件_test.go",
+		Status: "M",
+		Kind:   snapshot.KindFile,
+		Hunks: []snapshot.Hunk{{
+			Header:   "@@ -1,1 +1,1 @@",
+			OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+			Lines: []snapshot.DiffLine{
+				{Kind: snapshot.LineAdd, NewLine: 42, Text: `const tok = "ghp_abcdefghijklmnopqrstuvwxyz1234"`},
+			},
+		}},
+	}
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files:      []snapshot.FileChange{fc},
+	}
+
+	for _, w := range []int{80, 100, 120, 160} {
+		m := newSizedTestModel(t, w, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+		m.fullContext = false
+		m.reviewedFiles[fc.Path] = fileChangeDigest(fc)
+		m.recomputeDerivedCaches()
+		m.rebuildDiffRows()
+		m.cursorRow = 1
+		m.statusMsg = "Saved comment — footer replaced temporarily"
+
+		pane := ansi.Strip(m.renderDiffPane(m.contentHeight()))
+		lines := strings.Split(pane, "\n")
+		if gotW := ansi.StringWidth(lines[0]); gotW != m.diffWidth() {
+			t.Fatalf("width=%d: expected diff top border width %d, got %d (%q)", w, m.diffWidth(), gotW, lines[0])
+		}
+		if !strings.Contains(lines[0], "中文文件_test.go") || !strings.Contains(lines[0], "L42") {
+			t.Fatalf("width=%d: expected path and line indicator in diff top border, got %q", w, lines[0])
+		}
+		if w >= 120 && (!strings.Contains(lines[0], "[✓ reviewed]") || !strings.Contains(lines[0], "[! ")) {
+			t.Fatalf("width=%d: expected reviewed and risk badges in diff top border even when statusMsg set, got %q", w, lines[0])
+		}
+	}
+
+	// Compact mode preserves reviewed/risk badges in footer since top border box is omitted.
+	compact := newSizedTestModel(t, 66, 18, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	compact.reviewedFiles[fc.Path] = fileChangeDigest(fc)
+	compact.recomputeDerivedCaches()
+	compact.statusMsg = ""
+	footer := ansi.Strip(compact.renderFooter())
+	if !strings.Contains(footer, "[✓ reviewed]") || !strings.Contains(footer, "[! ") {
+		t.Fatalf("expected compact footer fallback to preserve reviewed and risk badges, got %q", footer)
+	}
+}
+
+func TestEmptyScopeViewGuidance(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		scope    snapshot.Scope
+		mustHave []string
+	}{
+		{name: "uncommitted", scope: snapshot.ScopeUncommitted, mustHave: []string{"Working tree clean", "2:Commits", "3:Branch", "a full repo"}},
+		{name: "branch", scope: snapshot.ScopeBranch, mustHave: []string{"No differences against base branch", ": pick base", "1:Changes"}},
+		{name: "commit", scope: snapshot.ScopeCommit, mustHave: []string{"No changed files in this commit", ",/. step commit"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: tc.scope}, snapshot.DiffSummary{Scope: tc.scope})
+			view := ansi.Strip(m.renderBaseBody(m.contentHeight(), m.contentHeight()+2))
+			if strings.Contains(view, "scope uncommitted") {
+				t.Fatalf("unexpected raw enum name in empty state: %q", view)
+			}
+			for _, sub := range tc.mustHave {
+				if !strings.Contains(view, sub) {
+					t.Fatalf("%s: expected %q in empty view:\n%s", tc.name, sub, view)
+				}
+			}
+		})
+	}
+}
+
+func TestHeaderDeduplicationAndSplitBadge(t *testing.T) {
+	t.Parallel()
+
+	summary := snapshot.DiffSummary{
+		Scope:          snapshot.ScopeUncommitted,
+		TotalFiles:     2,
+		TotalAdditions: 5,
+		TotalDeletions: 1,
+		Files: []snapshot.FileChange{
+			{Path: "a.go", Status: "M", Kind: snapshot.KindFile, Hunks: []snapshot.Hunk{{Header: "@@ -1 +1 @@"}}},
+			{Path: "b.go", Status: "M", Kind: snapshot.KindFile},
+		},
+	}
+	m := newSizedTestModel(t, 140, 28, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	hdr := ansi.Strip(m.renderHeader())
+	if strings.Contains(hdr, "2 files") || strings.Contains(hdr, "[unified]") {
+		t.Fatalf("expected header with visible sidebar to omit redundant file count and [unified], got %q", hdr)
+	}
+
+	m.splitMode = true
+	splitHdr := ansi.Strip(m.renderHeader())
+	if !strings.Contains(splitHdr, "[split]") {
+		t.Fatalf("expected header to show [split] when split view is active, got %q", splitHdr)
+	}
+
+	m.showSidebar = false
+	hiddenHdr := ansi.Strip(m.renderHeader())
+	if !strings.Contains(hiddenHdr, "2 files") {
+		t.Fatalf("expected header to restore '2 files' when sidebar is hidden, got %q", hiddenHdr)
+	}
+}
+
+func TestRenderInlineAgentCommentBadge(t *testing.T) {
+	t.Parallel()
+
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
+	agentRows := m.renderInlineCommentLines(comments.Comment{
+		ID:        "a1",
+		Status:    comments.StatusOpen,
+		Kind:      comments.KindNote,
+		Author:    "agy",
+		StartLine: 14,
+		EndLine:   14,
+		Body:      "intentionally kept nil guard",
+	}, 90)
+	agentOut := ansi.Strip(strings.Join(agentRows, "\n"))
+	if !strings.Contains(agentOut, "[@agy]") || !strings.Contains(agentOut, "[note]") {
+		t.Fatalf("expected [@agy] and [note] in inline agent comment, got:\n%s", agentOut)
+	}
+
+	humanRows := m.renderInlineCommentLines(comments.Comment{
+		ID:        "h1",
+		Status:    comments.StatusOpen,
+		Kind:      comments.KindIssue,
+		Author:    "human",
+		StartLine: 15,
+		EndLine:   15,
+		Body:      "rename helper",
+	}, 90)
+	humanOut := ansi.Strip(strings.Join(humanRows, "\n"))
+	if strings.Contains(humanOut, "@") || !strings.Contains(humanOut, "[issue]") {
+		t.Fatalf("expected human inline comment to omit @ badge, got:\n%s", humanOut)
+	}
+}
+
+func TestChangesFilterHeaderBadgeSidebarTitleEmptyViewAndResume(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	m := newSizedTestModel(t, 120, 26, Options{
+		RepoDir:       repo,
+		Scope:         snapshot.ScopeUncommitted,
+		ChangesFilter: snapshot.ChangesStaged,
+	}, snapshot.DiffSummary{
+		Scope: snapshot.ScopeUncommitted,
+		Label: "staged",
+		Files: []snapshot.FileChange{{Path: "a.go", Status: "M", Kind: snapshot.KindFile}},
+	})
+	m.resumeExe = "/usr/local/bin/rexlens"
+	m.resumeDir = repo
+
+	hdr := ansi.Strip(m.renderHeader())
+	if !strings.Contains(hdr, "• staged") {
+		t.Fatalf("expected header to render '• staged' badge, got %q", hdr)
+	}
+	_, rightTitle := m.sidebarBorderTitles()
+	if !strings.Contains(rightTitle, "staged") {
+		t.Fatalf("expected sidebar right title to show 'staged', got %q", rightTitle)
+	}
+	resume := m.buildProgramResume()
+	if resume == nil || !slices.Contains(resume.Args, "--changes") || !slices.Contains(resume.Args, "staged") {
+		t.Fatalf("expected ProgramResume args to include '--changes staged', got %+v", resume)
+	}
+
+	// Clicking the '• staged' header badge cycles to unstaged.
+	line1 := strings.Split(hdr, "\n")[0]
+	idx := strings.Index(line1, "• staged")
+	badgeX := ansi.StringWidth(line1[:idx]) + 2
+	next, cmd := m.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: badgeX, Y: 0})
+	nm := next.(Model)
+	if nm.changesFilter != snapshot.ChangesUnstaged || cmd == nil {
+		t.Fatalf("expected clicking '• staged' badge to switch to unstaged and trigger reload, filter=%q cmd=%v", nm.changesFilter, cmd)
+	}
+
+	// Empty state messaging adapts for staged/unstaged filters even under default tree-mode=all.
+	nm.showAllFiles = true
+	nm.summary = snapshot.DiffSummary{Scope: snapshot.ScopeUncommitted, Label: "unstaged", AllFiles: []string{"tracked.go"}}
+	nm.rebuildTree()
+	nm.loading = false
+	baseBody := ansi.Strip(nm.renderBaseBody(nm.contentHeight(), nm.contentHeight()+2))
+	if !strings.Contains(baseBody, "No unstaged changes") || !strings.Contains(baseBody, "show all changes") {
+		t.Fatalf("expected unstaged empty guidance reachable under default tree-mode=all, got:\n%s", baseBody)
+	}
+}
+
+func TestMultilineSanitizeCompactFooterNarrowInlineWrapAndHunkSearchRestore(t *testing.T) {
+	t.Parallel()
+
+	// 1. sanitizeSingleLine folds newlines to spaces instead of gluing words together.
+	if got := sanitizeSingleLine("fix race\nadd test"); got != "fix race add test" {
+		t.Fatalf("expected newline folded to space, got %q", got)
+	}
+
+	// 2. Compact mode comment composer never emits multi-line footer even on Shift+Enter or existing multi-line text.
+	compactM := newSizedTestModel(t, 60, 18, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
+	compactM.mode = modeComment
+	compactM.commentGeneral = true
+	compactM.commentInput = "first\nsecond"
+	compactM.commentCursor = len([]rune(compactM.commentInput))
+	next, _ := compactM.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModShift})
+	compactM = next.(Model)
+	foot, _, _ := compactM.renderFooterWithCursor()
+	if strings.Contains(foot, "\n") {
+		t.Fatalf("expected compact footer strictly single-line, got %q", foot)
+	}
+
+	// 3. Narrow inline comment with long agent badge wraps body on rows 1..2 without clipping, and CJK wraps across lines.
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{})
+	narrowRows := m.renderInlineCommentLines(comments.Comment{
+		ID:        "a-narrow",
+		Status:    comments.StatusResolved,
+		Kind:      comments.KindSuggestion,
+		Author:    "claude-sonnet-4",
+		StartLine: 10,
+		EndLine:   20,
+		Body:      "这是一段没有空格的中文说明用来验证窄屏和中文自动折行不会丢失后面的关键内容",
+	}, 46)
+	narrowOut := ansi.Strip(strings.Join(narrowRows, "\n"))
+	if len(narrowRows) < 2 || !strings.Contains(narrowOut, "[@claude-sonnet-4]") || !strings.Contains(narrowOut, "验证窄屏") {
+		t.Fatalf("expected narrow agent CJK comment to wrap onto continuation lines, rows=%d:\n%s", len(narrowRows), narrowOut)
+	}
+
+	// 4. Live '/' search opened on a hunk header (r.line == nil) restores row on Esc and on Backspace to empty.
+	summary := snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files: []snapshot.FileChange{{
+			Path:   "h.go",
+			Status: "M",
+			Kind:   snapshot.KindFile,
+			Hunks: []snapshot.Hunk{{
+				Header:   "@@ -1,2 +1,2 @@",
+				OldStart: 1, OldCount: 2, NewStart: 1, NewCount: 2,
+				Lines: []snapshot.DiffLine{
+					{Kind: snapshot.LineContext, OldLine: 1, NewLine: 1, Text: "package h"},
+					{Kind: snapshot.LineAdd, NewLine: 2, Text: "needle target"},
+				},
+			}},
+		}},
+	}
+	sm := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, summary)
+	sm.fullContext = false
+	sm.rebuildDiffRows()
+	sm.cursorRow = 0 // hunk header row (r.line == nil)
+	next, _ = sm.Update(tea.KeyPressMsg{Text: "/"})
+	sm = next.(Model)
+	for _, ch := range "needle" {
+		next, _ = sm.Update(tea.KeyPressMsg{Text: string(ch)})
+		sm = next.(Model)
+	}
+	if sm.cursorRow == 0 {
+		t.Fatalf("expected live search to jump away from hunk header row 0")
+	}
+	next, _ = sm.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	sm = next.(Model)
+	if sm.cursorRow != 0 {
+		t.Fatalf("expected Esc from hunk-header search to restore row 0, got %d", sm.cursorRow)
+	}
+
+	// 5. Mouse click clears armed 2-step confirmations; buildProgramResume inserts '--' before leading-dash reviewFile;
+	// renderKindSelector highlights KindNote; header renders active changesFilter even with stale summary.Label;
+	// isCollapsedGeneratedNotice rejects Truncated lockfiles.
+	sm.quitConfirm = true
+	sm.inlineDeleteConfirmID = "c1"
+	sm.revertConfirmPath = "h.go"
+	sm.revertConfirmHunk = "h.go:0"
+	sm.statusMsg = "Press q again to quit"
+	next, _ = sm.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 2, Y: 5})
+	sm = next.(Model)
+	if sm.quitConfirm || sm.inlineDeleteConfirmID != "" || sm.revertConfirmPath != "" || sm.revertConfirmHunk != "" || sm.statusMsg != "" {
+		t.Fatalf("expected mouse click to clear all armed confirmations and stale statusMsg=%q", sm.statusMsg)
+	}
+
+	// Ctrl+O on an unavailable historical/deleted file refuses jump with clear status instead of broken view.
+	sm.jumpStack = []jumpPoint{{path: "deleted-in-worktree.go", line: 10}}
+	next, _ = sm.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	sm = next.(Model)
+	if sm.selectedPath == "deleted-in-worktree.go" || !strings.Contains(sm.statusMsg, "Cannot jump back") {
+		t.Fatalf("expected Ctrl+O to refuse unavailable file, selected=%q status=%q", sm.selectedPath, sm.statusMsg)
+	}
+
+	// Async preview reload after silent/preserved diffLoadedMsg keeps cursor anchor instead of jumping to first hunk.
+	sm.hasPendingPreviewAnchor = true
+	sm.pendingPreviewAnchor = cursorAnchor{path: sm.selectedPath, hasLine: true, newLine: 2, relOffset: 1}
+	key := sm.previewCacheKey(sm.selectedPath)
+	next, _ = sm.Update(filePreviewLoadedMsg{seq: sm.loadSeq, key: key, lines: []string{"package h", "needle target"}})
+	sm = next.(Model)
+	if sm.hasPendingPreviewAnchor || sm.cursorRow < 0 || sm.cursorRow >= len(sm.rows) || sm.rows[sm.cursorRow].line == nil || sm.rows[sm.cursorRow].line.NewLine != 2 {
+		t.Fatalf("expected handleFilePreviewLoaded to restore pendingPreviewAnchor at line 2, cursorRow=%d", sm.cursorRow)
+	}
+
+	revM := newModel(Options{RepoDir: t.TempDir(), ReviewFile: "-notes.md"})
+	revM.resumeExe = "rexlens"
+	revM.resumeDir = revM.repoDir
+	if r := revM.buildProgramResume(); r == nil || !slices.Contains(r.Args, "--") || r.Args[len(r.Args)-1] != "-notes.md" {
+		t.Fatalf("expected '--' separator before leading-dash reviewFile in ProgramResume, got %+v", r)
+	}
+
+	if pills := ansi.Strip(sm.renderKindSelector(comments.KindNote, true)); !strings.Contains(pills, "note") {
+		t.Fatalf("expected renderKindSelector to include 'note' pill when editing KindNote, got %q", pills)
+	}
+
+	sm.scope = snapshot.ScopeUncommitted
+	sm.changesFilter = snapshot.ChangesStaged
+	sm.summary.Label = "stale-commit-hash"
+	if hdr := ansi.Strip(sm.renderHeader()); !strings.Contains(hdr, "• staged") || strings.Contains(hdr, "stale-commit-hash") {
+		t.Fatalf("expected header to render '• staged' rather than stale summary.Label, got %q", hdr)
+	}
+
+	truncLock := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{
+		Scope:      snapshot.ScopeUncommitted,
+		TotalFiles: 1,
+		Files:      []snapshot.FileChange{{Path: "package-lock.json", Status: "M", Kind: snapshot.KindFile, Truncated: true, Additions: 200}},
+	})
+	if truncLock.isCollapsedGeneratedNotice() {
+		t.Fatalf("expected Truncated lockfile not to match isCollapsedGeneratedNotice()")
 	}
 }

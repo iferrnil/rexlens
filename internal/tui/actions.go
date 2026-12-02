@@ -269,22 +269,12 @@ func (m Model) commentsStore() *comments.Store {
 	return comments.NewStore(m.repoDir)
 }
 
-func openComments(list []comments.Comment) []comments.Comment {
-	open := make([]comments.Comment, 0, len(list))
-	for _, c := range list {
-		if c.Status == comments.StatusOpen {
-			open = append(open, c)
-		}
-	}
-	return open
-}
-
 func (m Model) copyOpenCommentsMarkdown() (tea.Model, tea.Cmd) {
-	return m.copyCommentsMarkdown(openComments(m.comments), "open")
+	return m.copyCommentsMarkdown(comments.OpenHumanComments(m.comments), "open")
 }
 
 func (m Model) copyCommentsMarkdown(targets []comments.Comment, label string) (tea.Model, tea.Cmd) {
-	md := comments.FormatSelectedMarkdown(targets)
+	md := comments.FormatSelectedMarkdownWithContext(targets, m.agentReviewContextBlock())
 	if md == "" {
 		m.statusMsg = fmt.Sprintf("No %s comments to copy", label)
 		return m, nil
@@ -293,9 +283,16 @@ func (m Model) copyCommentsMarkdown(targets []comments.Comment, label string) (t
 }
 
 func (m Model) sendOpenCommentsToPane() (tea.Model, tea.Cmd) {
-	open := openComments(m.comments)
+	open := comments.OpenHumanComments(m.comments)
 	if len(open) == 0 {
-		if len(m.comments) > 0 {
+		if agentOpen := m.openAgentCommentCount(); agentOpen > 0 {
+			m.statusMsg = fmt.Sprintf(
+				"No human open comments (%d agent note(s) skipped — press %s to select or %s to send current)",
+				agentOpen,
+				m.keymap.Primary(actCommentsSelect),
+				m.keymap.Primary(actCommentsSendOne),
+			)
+		} else if len(m.comments) > 0 {
 			m.statusMsg = fmt.Sprintf(
 				"No unsent open comments (press %s to re-open, %s to select, or %s to send current)",
 				m.keymap.Primary(actCommentsToggleStatus),
@@ -373,9 +370,66 @@ func cleanAgentMeta(raw string) string {
 	return strings.ReplaceAll(s, "`", "'")
 }
 
-func (m Model) agentScopeAnnotation() string {
-	if m.reviewFile != "" || m.scope == snapshot.ScopeUncommitted {
+func isHexRef(s string) bool {
+	if len(s) < 7 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func (m Model) agentBranchDescriptor() (branch, base, baseHash string) {
+	branch = cleanAgentMeta(m.summary.Branch)
+	base = cleanAgentMeta(m.summary.BaseName)
+	if base == "" {
+		base = cleanAgentMeta(m.branchBase)
+	}
+	label := cleanAgentMeta(m.summary.Label)
+	if left, right, ok := strings.Cut(label, " → "); ok {
+		if branch == "" {
+			branch = strings.TrimSpace(left)
+		}
+		if base == "" {
+			rhs := strings.TrimSpace(right)
+			if paren := strings.Index(rhs, " ("); paren > 0 {
+				rhs = strings.TrimSpace(rhs[:paren])
+			}
+			base = rhs
+		}
+	} else if base == "" && strings.HasPrefix(label, "vs ") {
+		base = strings.TrimSpace(strings.TrimPrefix(label, "vs "))
+	}
+	if base == "" {
+		base = cleanAgentMeta(m.summary.BaseRef)
+	}
+	ref := cleanAgentMeta(m.summary.BaseRef)
+	if isHexRef(ref) {
+		short := ref[:7]
+		if short != base && !strings.HasPrefix(base, short) {
+			baseHash = short
+		}
+	}
+	return branch, base, baseHash
+}
+
+func (m Model) agentReviewContextBlock() string {
+	if m.reviewFile != "" {
 		return ""
+	}
+	if m.scope == snapshot.ScopeUncommitted {
+		switch m.changesFilter {
+		case snapshot.ChangesStaged:
+			return "Review Context: `staged` (HEAD vs Git index)\nTarget: Edit files directly in the current working tree (re-stage if needed)."
+		case snapshot.ChangesUnstaged:
+			return "Review Context: `unstaged` (Git index vs working tree)\nTarget: Edit files directly in the current working tree."
+		default:
+			return ""
+		}
 	}
 	switch m.scope {
 	case snapshot.ScopeCommit:
@@ -396,24 +450,32 @@ func (m Model) agentScopeAnnotation() string {
 		}
 		switch {
 		case shortHash != "" && subject != "":
-			return fmt.Sprintf("[historical commit `%s`: \"%s\"; lines are from this commit, not current working tree]", shortHash, subject)
+			return fmt.Sprintf("Review Context: historical commit `%s` (%q) — lines are from this commit, not current working tree.", shortHash, subject)
 		case shortHash != "":
-			return fmt.Sprintf("[historical commit `%s`; lines are from this commit, not current working tree]", shortHash)
+			return fmt.Sprintf("Review Context: historical commit `%s` — lines are from this commit, not current working tree.", shortHash)
 		default:
-			return "[historical commit snapshot; lines are from this commit, not current working tree]"
+			return "Review Context: historical commit snapshot — lines are from this commit, not current working tree."
 		}
 	case snapshot.ScopeBranch:
-		base := strings.TrimSpace(strings.TrimPrefix(cleanAgentMeta(m.summary.Label), "vs "))
-		if base == "" {
-			base = cleanAgentMeta(m.branchBase)
+		branch, base, baseHash := m.agentBranchDescriptor()
+		var line1 string
+		switch {
+		case branch != "" && base != "" && baseHash != "":
+			line1 = fmt.Sprintf("Review Context: `branch-diff` (`%s` vs `%s`, merge-base `%s`)", branch, base, baseHash)
+		case branch != "" && base != "":
+			line1 = fmt.Sprintf("Review Context: `branch-diff` (`%s` vs `%s`)", branch, base)
+		case base != "" && baseHash != "":
+			line1 = fmt.Sprintf("Review Context: `branch-diff` (vs `%s`, merge-base `%s`)", base, baseHash)
+		case base != "":
+			line1 = fmt.Sprintf("Review Context: `branch-diff` (vs `%s`)", base)
+		default:
+			line1 = "Review Context: `branch-diff`"
 		}
-		if base == "" {
-			base = cleanAgentMeta(m.summary.BaseRef)
+		line2 := "Target: Edit files directly in the current working tree (reviewed lines may come from earlier commits on this branch, not only unstaged changes)."
+		if branch != "" {
+			line2 = fmt.Sprintf("Target: Edit files directly in the current working tree on branch `%s` (reviewed lines may come from earlier commits on this branch, not only unstaged changes).", branch)
 		}
-		if base != "" {
-			return fmt.Sprintf("[branch diff vs `%s`; cumulative changes from `%s` to current working tree]", base, base)
-		}
-		return "[branch diff; cumulative changes vs base branch to current working tree]"
+		return line1 + "\n" + line2
 	case snapshot.ScopeLastTurn:
 		turnDesc := "agent turn"
 		if m.turnIdx >= 0 && m.turnIdx < len(m.turns) {
@@ -425,27 +487,31 @@ func (m Model) agentScopeAnnotation() string {
 			turnDesc = fmt.Sprintf("%s turn #%d", agent, tr.Index)
 		}
 		if m.isReadOnlyScope() {
-			return fmt.Sprintf("[historical %s; snapshot from that turn, not current working tree]", turnDesc)
+			return fmt.Sprintf("Review Context: historical `%s` — snapshot from that turn, not current working tree.", turnDesc)
 		}
-		return fmt.Sprintf("[latest %s; changes from turn start to current working tree]", turnDesc)
+		return fmt.Sprintf("Review Context: `%s` (turn start to current working tree)\nTarget: Edit files directly in the current working tree.", turnDesc)
 	case snapshot.ScopeRange:
 		spec := cleanAgentMeta(m.summary.Label)
 		if spec == "" {
 			spec = cleanAgentMeta(m.diffRange)
 		}
 		if spec != "" {
-			return fmt.Sprintf("[git diff `%s`; lines are from this diff range, not necessarily current working tree]", spec)
+			return fmt.Sprintf("Review Context: `git-diff` (`%s`) — lines are from this diff range, not necessarily the current working tree.", spec)
 		}
-		return "[git diff range; lines are not necessarily current working tree]"
+		return "Review Context: `git-diff` — lines are from this diff range, not necessarily the current working tree."
 	case snapshot.ScopeStdin:
 		label := cleanAgentMeta(m.summary.Label)
 		if label != "" && label != "stdin" {
-			return fmt.Sprintf("[piped diff `%s`; external patch, not necessarily current working tree]", label)
+			return fmt.Sprintf("Review Context: `piped-diff` (`%s`) — external patch, not necessarily the current working tree.", label)
 		}
-		return "[piped diff from stdin; external patch, not necessarily current working tree]"
+		return "Review Context: `piped-diff` — external patch, not necessarily the current working tree."
 	default:
 		return ""
 	}
+}
+
+func (m Model) commentReviewContextTag() string {
+	return m.agentReviewContextBlock()
 }
 
 func (m Model) formatSelectedCodeForAgent() (string, int) {
@@ -533,14 +599,12 @@ func (m Model) formatSelectedCodeForAgent() (string, int) {
 	}
 	fence := comments.SafeCodeFence(strings.Join(bodyLines, "\n"))
 	var sb strings.Builder
-	ctxNote := m.agentScopeAnnotation()
-	switch {
-	case loc != "" && ctxNote != "":
-		fmt.Fprintf(&sb, "`%s` — %s\n", loc, ctxNote)
-	case loc != "":
+	if quote := comments.FormatBlockquote(m.agentReviewContextBlock()); quote != "" {
+		sb.WriteString(quote)
+		sb.WriteString("\n\n")
+	}
+	if loc != "" {
 		fmt.Fprintf(&sb, "`%s`\n", loc)
-	case ctxNote != "":
-		fmt.Fprintf(&sb, "%s\n", ctxNote)
 	}
 	sb.WriteString(fence)
 	sb.WriteString(lang)
@@ -568,7 +632,7 @@ type pasteDeliveryRequest struct {
 }
 
 func sendFallbackMsg(clipErr error, fallbackStatus string, primaryErr error) actionDoneMsg {
-	if clipErr == nil {
+	if clipErr == nil || supportsOSC52Clipboard() {
 		return actionDoneMsg{status: fallbackStatus, fromSend: true}
 	}
 	return actionDoneMsg{err: primaryErr, fromSend: true}
@@ -586,8 +650,6 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 		var (
 			shellName  string
 			idle       bool
-			bpEnabled  = true
-			bpKnown    bool
 			progState  string
 			progApp    string
 			progStatus bool
@@ -595,7 +657,6 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 		probeCtx, probeCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		var wg sync.WaitGroup
 		wg.Go(func() { shellName, idle = isRexPaneIdleShell(probeCtx, sessionID, blockID) })
-		wg.Go(func() { bpEnabled, bpKnown = rexPaneBracketedPaste(probeCtx, sessionID, blockID) })
 		wg.Go(func() { progState, progApp, progStatus = rexPaneProgramStatus(probeCtx, sessionID, blockID) })
 		wg.Wait()
 		probeCancel()
@@ -608,8 +669,7 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 			)
 		}
 
-		useBP := !bpKnown || bpEnabled
-		if err := sendToRexPaneWithMode(ctx, sessionID, blockID, req.text, useBP); err != nil {
+		if err := sendToRexPane(ctx, sessionID, blockID, req.text); err != nil {
 			return sendFallbackMsg(
 				clipErr,
 				fmt.Sprintf("Rex send failed (%v) — copied %s to clipboard instead", err, req.itemDesc),
@@ -622,8 +682,17 @@ func deliverTextToSourcePane(ctx context.Context, req pasteDeliveryRequest) tea.
 			if progApp != "" {
 				paneDesc = progApp + " pane"
 			}
+			if req.afterPaste != nil {
+				status := fmt.Sprintf("Pasted %s into busy %s (working) — marked sent; press Enter there when ready", req.itemDesc, paneDesc)
+				res := req.afterPaste(status)
+				if done, ok := res.(actionDoneMsg); ok {
+					done.keepOverlay = true
+					return done
+				}
+				return res
+			}
 			return actionDoneMsg{
-				status:      fmt.Sprintf("Pasted %s into busy %s (working) — wait or press Enter (kept open)", req.itemDesc, paneDesc),
+				status:      fmt.Sprintf("Pasted %s into busy %s (working) — press Enter there when ready", req.itemDesc, paneDesc),
 				fromSend:    true,
 				keepOverlay: true,
 			}
@@ -687,6 +756,10 @@ func (m Model) startPaneDelivery(text, itemDesc string, afterPaste func(status s
 }
 
 func (m Model) sendSelectedCodeToPane() (tea.Model, tea.Cmd) {
+	if !m.canSendToAgent() {
+		m.statusMsg = "Read-only snapshot — press y to copy code instead"
+		return m, nil
+	}
 	if m.sending {
 		m.statusMsg = "Already sending to source pane..."
 		return m, nil
@@ -705,7 +778,7 @@ func (m Model) sendCommentsToPane(targets []comments.Comment, label string) (tea
 		m.statusMsg = "Already sending to source pane..."
 		return m, nil
 	}
-	md := comments.FormatSelectedMarkdown(targets)
+	md := comments.FormatSelectedMarkdownWithContext(targets, m.agentReviewContextBlock())
 	if md == "" {
 		m.statusMsg = fmt.Sprintf("No %s comments to send", label)
 		return m, nil
@@ -745,13 +818,16 @@ func markCommentsSent(store *comments.Store, sentIDs []string, status string) te
 }
 
 func (m Model) appendCommentCmd(item comments.Comment, status string) tea.Cmd {
+	if item.ReviewContext == "" {
+		item.ReviewContext = m.commentReviewContextTag()
+	}
 	store := m.commentsStore()
 	return func() tea.Msg {
 		now := time.Now().UTC()
 		item.ID = fmt.Sprintf("c-%d", now.UnixNano())
 		item.Kind = comments.NormalizeKind(item.Kind)
 		item.Status = comments.StatusOpen
-		item.Author = "human"
+		item.Author = comments.AuthorHuman
 		item.CreatedAt = now
 		item.UpdatedAt = now
 		if err := store.Update(func(existing []comments.Comment) ([]comments.Comment, bool, error) {
@@ -878,6 +954,12 @@ func (m Model) deleteCurrentComment() (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
+	if m.inlineDeleteConfirmID != id {
+		m.inlineDeleteConfirmID = id
+		m.statusMsg = fmt.Sprintf("Press %s again to delete comment, Esc to cancel", m.keymap.Primary(actDeleteComment))
+		return m, nil
+	}
+	m.inlineDeleteConfirmID = ""
 	return m, m.deleteCommentByID(id)
 }
 
@@ -942,6 +1024,10 @@ func (m *Model) validateRevertAllowed() bool {
 	}
 	if m.scope == snapshot.ScopeBranch {
 		m.statusMsg = fmt.Sprintf("Revert applies to uncommitted changes only — switch to %s:Changes", changesKey)
+		return false
+	}
+	if m.scope == snapshot.ScopeUncommitted && m.changesFilter != snapshot.ChangesAll {
+		m.statusMsg = fmt.Sprintf("Staged/unstaged view is read-only — press %s for All changes to revert", m.keymap.Primary(actCycleChangesFilter))
 		return false
 	}
 	if !m.canRevert() {
@@ -1300,7 +1386,7 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 		}
 		m.statusMsg = fmt.Sprintf("Unmarked %s reviewed (%d/%d)", filepath.Base(f.Path), m.reviewedCount(), len(m.summary.Files))
 		if saveEligible {
-			seq := m.reviewedSaveGate.nextSeq()
+			seq := m.reviewedSaveGate.nextSeq(m.scope)
 			return m, saveReviewedScopeCmd(m.repoDir, m.scope, m.reviewedFiles, m.reviewedSaveGate, seq)
 		}
 		return m, nil
@@ -1310,7 +1396,7 @@ func (m Model) toggleCurrentFileReviewed() (tea.Model, tea.Cmd) {
 	m.recomputeDerivedCaches()
 	var saveCmd tea.Cmd
 	if saveEligible {
-		seq := m.reviewedSaveGate.nextSeq()
+		seq := m.reviewedSaveGate.nextSeq(m.scope)
 		saveCmd = saveReviewedScopeCmd(m.repoDir, m.scope, m.reviewedFiles, m.reviewedSaveGate, seq)
 	}
 	total := len(m.summary.Files)

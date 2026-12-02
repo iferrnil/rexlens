@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lang/rexlens/internal/comments"
 	"github.com/lang/rexlens/internal/hook"
 	"github.com/lang/rexlens/internal/snapshot"
 	"github.com/lang/rexlens/internal/tui"
@@ -64,6 +65,8 @@ func runWithDeps(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return runHook(ctx, rest, stdout, stderr)
 	case "install":
 		return runInstall(ctx, rest, stdout, stderr)
+	case "comment":
+		return runComment(ctx, rest, stdout, stderr)
 	default:
 		if strings.HasPrefix(subcmd, "-") {
 			return runImplicit(args)
@@ -379,6 +382,7 @@ func (c *commonTUIFlags) prepareOptions(fs *flag.FlagSet, stdout, stderr io.Writ
 func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchUI uiRunner, openTTY ttyOpener) error {
 	fs := newFlagSet("ui", stderr)
 	scope := fs.String("scope", string(snapshot.ScopeUncommitted), "diff scope: last-turn|uncommitted|branch|commit")
+	changes := fs.String("changes", string(snapshot.ChangesAll), "filter for 1:Changes scope: all|staged|unstaged")
 	baseRef := fs.String("base", "", "override base git ref for branch diff (e.g. develop, origin/main)")
 	treeMode := fs.String("tree-mode", "all", "file tree content: all|changed")
 	common := bindCommonTUIFlags(fs, true, true)
@@ -391,9 +395,13 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 	}
 
 	scopeExplicit := false
+	changesExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "scope" {
+		switch f.Name {
+		case "scope":
 			scopeExplicit = true
+		case "changes":
+			changesExplicit = true
 		}
 	})
 	if strings.TrimSpace(*baseRef) != "" && !scopeExplicit {
@@ -404,6 +412,13 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 	case snapshot.ScopeLastTurn, snapshot.ScopeUncommitted, snapshot.ScopeBranch, snapshot.ScopeCommit:
 	default:
 		return fmt.Errorf("invalid --scope %q (expected: last-turn|uncommitted|branch|commit)", *scope)
+	}
+	parsedChanges, ok := snapshot.ParseChangesFilter(*changes)
+	if !ok {
+		return fmt.Errorf("invalid --changes %q (expected: all|staged|unstaged)", *changes)
+	}
+	if changesExplicit && parsedChanges != snapshot.ChangesAll && snapshot.Scope(*scope) != snapshot.ScopeUncommitted {
+		return errors.New("invalid --changes: only supported with --scope uncommitted")
 	}
 	if err := common.validate(stdout); err != nil {
 		return err
@@ -421,6 +436,7 @@ func runUI(ctx context.Context, args []string, stdout, stderr io.Writer, launchU
 	defer closeTTY()
 
 	opts.Scope = snapshot.Scope(*scope)
+	opts.ChangesFilter = parsedChanges
 	opts.BranchBase = strings.TrimSpace(*baseRef)
 	opts.TreeMode = *treeMode
 	return launchUI(ctx, opts)
@@ -632,6 +648,235 @@ func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	return writeJSON(stdout, results)
 }
 
+func runComment(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		printCommentUsage(stderr)
+		return errors.New("comment requires a subcommand: add or list")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "help", "-h", "--help":
+		printCommentUsage(stdout)
+		return nil
+	case "add":
+		return runCommentAdd(ctx, rest, stdout, stderr)
+	case "list":
+		return runCommentList(ctx, rest, stdout, stderr)
+	default:
+		printCommentUsage(stderr)
+		return fmt.Errorf("unknown comment subcommand: %q (use add or list)", sub)
+	}
+}
+
+func runCommentAdd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("comment add", stderr)
+	repoDir := fs.String("repo", ".", "path to git repository")
+	pathFlag := fs.String("path", "", "repository-relative file path (omit for general comment)")
+	lineFlag := fs.Int("line", 0, "1-based start line number (requires --path)")
+	endLineFlag := fs.Int("end-line", 0, "1-based end line number (defaults to --line)")
+	sideFlag := fs.String("side", string(comments.SideNew), "diff side: new|old")
+	authorFlag := fs.String("author", "agent", "comment author id (e.g. agy, claude, codex, human)")
+	kindFlag := fs.String("kind", "", "comment kind: note|issue|question|suggestion|nit (defaults to note for agents, issue for human)")
+	bodyFlag := fs.String("body", "", "comment body text (or pass as positional args)")
+	snippetFlag := fs.String("snippet", "", "optional code snippet override for anchoring")
+
+	// Use strict flag parsing so positional body text containing '-' tokens (e.g. "-1", "->", "--flag")
+	// is never mistaken for CLI flags.
+	if help, err := parseSubcmdFlags(fs, args, false); help || err != nil {
+		return err
+	}
+
+	if *bodyFlag != "" && fs.NArg() > 0 {
+		return errors.New("cannot combine --body with positional comment text")
+	}
+	body := strings.TrimSpace(*bodyFlag)
+	if body == "" {
+		body = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	if body == "" {
+		return errors.New("comment body is required (pass --body or positional text)")
+	}
+
+	side, ok := comments.ParseSide(*sideFlag)
+	if !ok {
+		return fmt.Errorf("invalid --side %q: expected new or old", *sideFlag)
+	}
+	author := comments.NormalizeAuthor(*authorFlag)
+
+	kind := comments.KindIssue
+	if comments.IsAgentAuthor(author) {
+		kind = comments.KindNote
+	}
+	if strings.TrimSpace(*kindFlag) != "" {
+		parsedKind, kindOK := comments.ParseKind(*kindFlag)
+		if !kindOK {
+			return fmt.Errorf("invalid --kind %q: expected issue, question, suggestion, nit, or note", *kindFlag)
+		}
+		kind = parsedKind
+	}
+
+	startLine := *lineFlag
+	endLine := *endLineFlag
+	if startLine < 0 || endLine < 0 {
+		return errors.New("--line and --end-line must be non-negative")
+	}
+	if endLine > 0 && startLine == 0 {
+		return errors.New("--end-line requires --line > 0")
+	}
+	if startLine > 0 && endLine == 0 {
+		endLine = startLine
+	}
+	if endLine < startLine {
+		return fmt.Errorf("invalid line range: --end-line (%d) must be >= --line (%d)", endLine, startLine)
+	}
+
+	relPath := ""
+	if trimmedPath := strings.TrimSpace(*pathFlag); trimmedPath == "" {
+		if startLine > 0 || endLine > 0 {
+			return errors.New("--line requires --path")
+		}
+	} else {
+		local, err := snapshot.ValidateRelPath(trimmedPath)
+		if err != nil {
+			return fmt.Errorf("invalid --path %q: %w", trimmedPath, err)
+		}
+		relPath = filepath.ToSlash(local)
+	}
+
+	resolvedRepo := snapshot.ResolveRepoRoot(ctx, *repoDir)
+	if strings.TrimSpace(os.Getenv("GIT_DIR")) == "" {
+		if _, statErr := os.Stat(filepath.Join(resolvedRepo, ".git")); statErr != nil {
+			return fmt.Errorf("%q is not a git repository", *repoDir)
+		}
+	}
+	snippet := strings.TrimSuffix(strings.ReplaceAll(strings.ReplaceAll(*snippetFlag, "\r\n", "\n"), "\r", "\n"), "\n")
+	if snippet == "" && relPath != "" && startLine > 0 && side == comments.SideNew {
+		snippet = extractRepoSnippet(resolvedRepo, relPath, startLine, endLine)
+	}
+	contextHash := ""
+	if snippet != "" {
+		contextHash = comments.HashContext(snippet)
+	}
+
+	var created comments.Comment
+	store := comments.NewStore(resolvedRepo)
+	if err := store.Update(func(existing []comments.Comment) ([]comments.Comment, bool, error) {
+		now := time.Now().UTC()
+		baseID := fmt.Sprintf("c-%d", now.UnixNano())
+		id := baseID
+		used := make(map[string]bool, len(existing))
+		for _, c := range existing {
+			used[c.ID] = true
+		}
+		for suffix := 2; used[id]; suffix++ {
+			id = fmt.Sprintf("%s-%d", baseID, suffix)
+		}
+		created = comments.Comment{
+			ID:          id,
+			Path:        relPath,
+			Side:        side,
+			StartLine:   startLine,
+			EndLine:     endLine,
+			Kind:        kind,
+			Snippet:     snippet,
+			ContextHash: contextHash,
+			Body:        body,
+			Status:      comments.StatusOpen,
+			Author:      author,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		return append(existing, created), true, nil
+	}); err != nil {
+		return err
+	}
+
+	return writeJSON(stdout, created)
+}
+
+func extractRepoSnippet(repoDir, relPath string, startLine, endLine int) string {
+	const maxSnippetFileBytes = 2 * 1024 * 1024
+	data, truncated, err := snapshot.ReadRepoFileLimited(repoDir, relPath, maxSnippetFileBytes)
+	if err != nil || truncated || len(data) == 0 {
+		return ""
+	}
+	if bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0 {
+		return ""
+	}
+	text := strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	lines := strings.Split(text, "\n")
+	if startLine < 1 || endLine < startLine || endLine > len(lines) {
+		return ""
+	}
+	return strings.Join(lines[startLine-1:endLine], "\n")
+}
+
+func runCommentList(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("comment list", stderr)
+	repoDir := fs.String("repo", ".", "path to git repository")
+	statusFlag := fs.String("status", "", "filter by status: open|sent|resolved|stale")
+	authorFlag := fs.String("author", "", "filter by normalized author id")
+	pathFlag := fs.String("path", "", "filter by repository-relative file path")
+
+	if help, err := parseSubcmdFlags(fs, args, true); help || err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional argument(s) for comment list: %s", strings.Join(fs.Args(), " "))
+	}
+
+	var filterStatus comments.Status
+	if strings.TrimSpace(*statusFlag) != "" {
+		st, ok := comments.ParseStatus(*statusFlag)
+		if !ok {
+			return fmt.Errorf("invalid --status %q: expected open, sent, resolved, or stale", *statusFlag)
+		}
+		filterStatus = st
+	}
+
+	filterAuthor := ""
+	if strings.TrimSpace(*authorFlag) != "" {
+		filterAuthor = comments.NormalizeAuthor(*authorFlag)
+	}
+
+	filterPath := ""
+	if strings.TrimSpace(*pathFlag) != "" {
+		local, err := snapshot.ValidateRelPath(strings.TrimSpace(*pathFlag))
+		if err != nil {
+			return fmt.Errorf("invalid --path %q: %w", *pathFlag, err)
+		}
+		filterPath = filepath.ToSlash(local)
+	}
+
+	resolvedRepo := snapshot.ResolveRepoRoot(ctx, *repoDir)
+	all, err := comments.NewStore(resolvedRepo).Load()
+	if err != nil {
+		return err
+	}
+
+	filtered := make([]comments.Comment, 0, len(all))
+	for _, c := range all {
+		if filterStatus != "" && c.Status != filterStatus {
+			continue
+		}
+		if filterAuthor != "" && c.AuthorLabel() != filterAuthor {
+			continue
+		}
+		if filterPath != "" && c.Path != filterPath {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	return writeJSON(stdout, filtered)
+}
+
+func printCommentUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "Usage:")
+	_, _ = fmt.Fprintln(w, "  rexlens comment add   [--repo PATH] [--path RELPATH] [--line N] [--end-line M] [--side new|old] [--author NAME] [--kind note|issue|question|suggestion|nit] [--snippet CODE] (--body TEXT | TEXT...)")
+	_, _ = fmt.Fprintln(w, "  rexlens comment list  [--repo PATH] [--status open|sent|resolved|stale] [--author NAME] [--path RELPATH]")
+}
+
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -645,10 +890,11 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "rexlens - Rex translucent Diff viewer & Agent review sidebar")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Usage:")
-	_, _ = fmt.Fprintln(w, "  rexlens [ui]     [--scope last-turn|uncommitted|branch|commit] [--base REF] [--tree left|right] [--tree-mode all|changed] [--stdout-comments] [--export-format markdown|json] [--export-file PATH] [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexlens [ui]     [--scope last-turn|uncommitted|branch|commit] [--changes all|staged|unstaged] [--base REF] [--tree left|right] [--tree-mode all|changed] [--stdout-comments] [--export-format markdown|json] [--export-file PATH] [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexlens diff     [<range> | <base> <head> | -] [--stdout-comments] [--export-format markdown|json] [--export-file PATH] [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexlens review   <file> [--stdout-comments] [--export-format markdown|json] [--export-file PATH]")
 	_, _ = fmt.Fprintln(w, "  rexlens hook     --agent agy|claude|codex --event turn-start|turn-end [--repo PATH]")
 	_, _ = fmt.Fprintln(w, "  rexlens install  --agent agy|claude|codex|all [--dry-run] [--uninstall] [--bin PATH] [--repo PATH]")
+	_, _ = fmt.Fprintln(w, "  rexlens comment  add|list [--repo PATH] ...")
 	_, _ = fmt.Fprintln(w, "  rexlens version")
 }

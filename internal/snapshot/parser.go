@@ -269,6 +269,15 @@ func (p *diffParser) parseHeaderLine(line string) {
 		if k := kindFromGitMode(rest); k != "" {
 			p.cur.Kind = k
 		}
+	} else if rest, ok := strings.CutPrefix(line, "index "); ok {
+		if _, mode, hasMode := strings.Cut(rest, " "); hasMode {
+			if k := kindFromGitMode(mode); k != "" {
+				p.cur.Kind = k
+				if p.cur.OldKind == "" {
+					p.cur.OldKind = k
+				}
+			}
+		}
 	} else if rest, ok := strings.CutPrefix(line, "rename from "); ok {
 		p.cur.OldPath = unquoteGitPath(rest)
 		p.cur.Status = "R"

@@ -173,6 +173,143 @@ func sliceTextWindow(text string, cursor, maxWidth int) (string, int) {
 	return sb.String(), cursorCol
 }
 
+func insertNewlineAtCursor(text *string, cursor *int) {
+	runes := []rune(*text)
+	pos := min(max(*cursor, 0), len(runes))
+	*text = string(slices.Insert(runes, pos, '\n'))
+	*cursor = pos + 1
+}
+
+// insertMultilineTextAtCursor inserts pasted text into a multi-line buffer,
+// normalizing CRLF/CR to LF, stripping ANSI escapes and control characters,
+// and expanding tabs to 4 spaces.
+func insertMultilineTextAtCursor(text *string, cursor *int, raw string) bool {
+	if raw == "" {
+		return false
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	stripped := ansi.Strip(normalized)
+	var sb strings.Builder
+	sb.Grow(len(stripped))
+	for _, r := range stripped {
+		switch {
+		case r == '\n':
+			sb.WriteByte('\n')
+		case r == '\t':
+			sb.WriteString("    ")
+		case r == '\uFEFF' || r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return insertSanitizedAtCursor(text, cursor, sb.String())
+}
+
+// moveCursorVertical moves a rune cursor up (delta < 0) or down (delta > 0)
+// across '\n'-delimited logical lines while preserving column offset when possible.
+func moveCursorVertical(text string, cursor, delta int) int {
+	runes := []rune(text)
+	pos := min(max(cursor, 0), len(runes))
+	if delta == 0 {
+		return pos
+	}
+	type lineSpan struct {
+		start  int
+		length int
+	}
+	spans := make([]lineSpan, 0, 4)
+	lineStart := 0
+	for i, r := range runes {
+		if r == '\n' {
+			spans = append(spans, lineSpan{start: lineStart, length: i - lineStart})
+			lineStart = i + 1
+		}
+	}
+	spans = append(spans, lineSpan{start: lineStart, length: len(runes) - lineStart})
+
+	curLine := len(spans) - 1
+	curCol := 0
+	for i, sp := range spans {
+		if pos >= sp.start && pos <= sp.start+sp.length {
+			curLine = i
+			curCol = pos - sp.start
+			break
+		}
+	}
+	targetLine := min(max(curLine+delta, 0), len(spans)-1)
+	if targetLine == curLine {
+		return pos
+	}
+	target := spans[targetLine]
+	return target.start + min(curCol, target.length)
+}
+
+// wrapTextWithCursor soft-wraps text into lines up to width display columns (preserving
+// explicit newlines) and returns the visible slice of up to maxLines keeping the cursor
+// visible, along with 0-based (curRow, curCol) within the returned lines.
+func wrapTextWithCursor(text string, cursor, width, maxLines int) (lines []string, curRow, curCol int) {
+	width = max(4, width)
+	maxLines = max(1, maxLines)
+	runes := []rune(text)
+	pos := min(max(cursor, 0), len(runes))
+
+	allLines := make([]string, 0, 4)
+	var lineBuf []rune
+	lineW := 0
+	absRow, absCol := 0, 0
+
+	for i := 0; i <= len(runes); i++ {
+		if i == len(runes) {
+			if i == pos {
+				absRow = len(allLines)
+				absCol = lineW
+			}
+			allLines = append(allLines, string(lineBuf))
+			break
+		}
+		r := runes[i]
+		if r == '\n' {
+			if i == pos {
+				absRow = len(allLines)
+				absCol = lineW
+			}
+			allLines = append(allLines, string(lineBuf))
+			lineBuf = lineBuf[:0]
+			lineW = 0
+			continue
+		}
+		if r == '\r' || r < ' ' || r == 0x7f {
+			if i == pos {
+				absRow = len(allLines)
+				absCol = lineW
+			}
+			continue
+		}
+		rw := ansi.StringWidth(string(r))
+		if lineW > 0 && lineW+rw > width {
+			allLines = append(allLines, string(lineBuf))
+			lineBuf = lineBuf[:0]
+			lineW = 0
+		}
+		if i == pos {
+			absRow = len(allLines)
+			absCol = lineW
+		}
+		lineBuf = append(lineBuf, r)
+		lineW += rw
+	}
+
+	startRow := 0
+	if absRow >= maxLines {
+		startRow = absRow - maxLines + 1
+	}
+	endRow := min(len(allLines), startRow+maxLines)
+	visible := allLines[startRow:endRow]
+	return visible, absRow - startRow, min(absCol, width)
+}
+
 func newBarCursor(x, y int) *tea.Cursor {
 	cur := tea.NewCursor(max(0, x), max(0, y))
 	cur.Shape = tea.CursorBar

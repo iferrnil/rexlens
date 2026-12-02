@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // copyToClipboard writes text to the OS clipboard using native commands within ctx.
@@ -18,6 +19,7 @@ func copyToClipboard(ctx context.Context, text string) error {
 	}
 
 	var cmd *exec.Cmd
+	captureStderr := true
 	switch runtime.GOOS {
 	case "darwin":
 		cmd = exec.CommandContext(ctx, "pbcopy")
@@ -26,13 +28,19 @@ func copyToClipboard(ctx context.Context, text string) error {
 		if cmd == nil {
 			return errors.New("clipboard tool not found (install wl-copy, xclip, or xsel)")
 		}
+		// Linux clipboard utilities (xclip/wl-copy) fork a background selection holder that
+		// inherits stdio pipes; leaving Stderr nil avoids blocking cmd.Wait() on pipe EOF.
+		captureStderr = false
 	default:
 		return fmt.Errorf("clipboard copy unsupported on %s", runtime.GOOS)
 	}
 
 	cmd.Stdin = strings.NewReader(text)
+	cmd.WaitDelay = 500 * time.Millisecond
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	if captureStderr {
+		cmd.Stderr = &stderr
+	}
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {

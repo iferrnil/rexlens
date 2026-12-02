@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -94,8 +95,9 @@ type renderedRow struct {
 type Options struct {
 	RepoDir              string
 	Scope                snapshot.Scope
-	BranchBase           string // optional explicit base ref for ScopeBranch (e.g. "develop", "origin/main")
-	DiffRange            string // optional git diff range for `rexlens diff <range>`
+	ChangesFilter        snapshot.ChangesFilter // optional filter for ScopeUncommitted: all|staged|unstaged
+	BranchBase           string                 // optional explicit base ref for ScopeBranch (e.g. "develop", "origin/main")
+	DiffRange            string                 // optional git diff range for `rexlens diff <range>`
 	StdinSummary         *snapshot.DiffSummary
 	TreeSide             TreeSide
 	TreeMode             string            // "all" | "changed"
@@ -134,10 +136,14 @@ type repoState struct {
 	reviewFile           string
 	commentStore         *comments.Store
 	scope                snapshot.Scope
+	changesFilter        snapshot.ChangesFilter
 	branchBase           string
 	diffRange            string
 	exportFormat         string
 	aborted              bool
+	quitting             bool
+	resumeExe            string
+	resumeDir            string
 	summary              snapshot.DiffSummary
 	comments             []comments.Comment
 	turns                []snapshot.TurnRecord
@@ -197,56 +203,60 @@ type treeState struct {
 }
 
 type viewportState struct {
-	statusMsg       string
-	width           int
-	height          int
-	focused         bool
-	activePane      focusArea
-	fullContext     bool
-	wrapLines       bool
-	splitMode       bool
-	hScroll         int
-	diffScroll      int
-	cursorRow       int
-	rows            []renderedRow
-	rowsGen         uint64
-	previewCache    *filePreviewCache
-	rowCache        *viewportRowCache
-	themeCfg        ThemeConfig
-	theme           Theme
-	lastBgProbe     time.Time
-	hl              *syntaxHighlighter
-	keymap          Keymap
-	visualMode      bool
-	visualAnchor    int
-	splitSelectLeft bool
-	mouseDragging   bool
-	pendingJumpPath string
-	pendingJumpLine int
-	jumpStack       []jumpPoint
+	statusMsg               string
+	width                   int
+	height                  int
+	focused                 bool
+	activePane              focusArea
+	fullContext             bool
+	wrapLines               bool
+	splitMode               bool
+	hScroll                 int
+	diffScroll              int
+	cursorRow               int
+	rows                    []renderedRow
+	rowsGen                 uint64
+	previewCache            *filePreviewCache
+	rowCache                *viewportRowCache
+	themeCfg                ThemeConfig
+	theme                   Theme
+	lastBgProbe             time.Time
+	hl                      *syntaxHighlighter
+	keymap                  Keymap
+	visualMode              bool
+	visualAnchor            int
+	splitSelectLeft         bool
+	mouseDragging           bool
+	pendingJumpPath         string
+	pendingJumpLine         int
+	pendingPreviewAnchor    cursorAnchor
+	hasPendingPreviewAnchor bool
+	jumpStack               []jumpPoint
 }
 
 type searchState struct {
-	searchQuery        string
-	searchCursor       int
-	searchMatches      []int
-	searchMatchIdx     int
-	grepSeq            uint64
-	grepLoading        bool
-	grepTruncated      bool
-	grepErr            string
-	grepSearchedQuery  string
-	grepInputFocused   bool
-	grepQuery          string
-	grepCursorPos      int
-	grepHits           []SearchHit
-	grepCursor         int
-	filterPersistent   bool
-	filterQuery        string
-	filterCursor       int
-	filterPrevPane     focusArea
-	filterPrevSidebar  bool
-	filterHasPrevState bool
+	searchQuery          string
+	searchCursor         int
+	searchMatches        []int
+	searchMatchIdx       int
+	searchSavedAnchor    cursorAnchor
+	searchHasSavedAnchor bool
+	grepSeq              uint64
+	grepLoading          bool
+	grepTruncated        bool
+	grepErr              string
+	grepSearchedQuery    string
+	grepInputFocused     bool
+	grepQuery            string
+	grepCursorPos        int
+	grepHits             []SearchHit
+	grepCursor           int
+	filterPersistent     bool
+	filterQuery          string
+	filterCursor         int
+	filterPrevPane       focusArea
+	filterPrevSidebar    bool
+	filterHasPrevState   bool
 }
 
 type overlayState struct {
@@ -268,6 +278,7 @@ type overlayState struct {
 	quitConfirm             bool
 	revertConfirmPath       string
 	revertConfirmHunk       string
+	inlineDeleteConfirmID   string
 }
 
 type commentDraftState struct {
@@ -372,7 +383,7 @@ func exportOpenComments(m Model, format string, out io.Writer, filePath string) 
 		allComments = m.comments
 	}
 
-	open := openComments(allComments)
+	open := comments.OpenHumanComments(allComments)
 	exportedIDs := make(map[string]bool, len(open))
 	for _, c := range open {
 		exportedIDs[c.ID] = true
@@ -388,7 +399,7 @@ func exportOpenComments(m Model, format string, out io.Writer, filePath string) 
 		data = append(data, '\n')
 		payload = data
 	default:
-		if md := comments.FormatSelectedMarkdown(open); md != "" {
+		if md := comments.FormatSelectedMarkdownWithContext(open, m.agentReviewContextBlock()); md != "" {
 			payload = []byte(md)
 		}
 	}
@@ -462,6 +473,17 @@ func newModelWithWatcher(opts Options, watcher *watch.Watcher) Model {
 		initialStatus = "Keybinding warning: " + warnings[0]
 	}
 	activeReviewed := map[string]string{}
+	resumeExe := "rexlens"
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		resumeExe = exe
+	}
+	resumeDir := ""
+	if strings.TrimSpace(opts.RepoDir) != "" {
+		resumeDir = opts.RepoDir
+		if abs, err := filepath.Abs(opts.RepoDir); err == nil && strings.TrimSpace(abs) != "" {
+			resumeDir = abs
+		}
+	}
 	m := Model{
 		repoState: repoState{
 			repoDir:            opts.RepoDir,
@@ -471,9 +493,12 @@ func newModelWithWatcher(opts Options, watcher *watch.Watcher) Model {
 			reviewFile:         opts.ReviewFile,
 			commentStore:       store,
 			scope:              scope,
+			changesFilter:      snapshot.NormalizeChangesFilter(opts.ChangesFilter),
 			branchBase:         strings.TrimSpace(opts.BranchBase),
 			diffRange:          strings.TrimSpace(opts.DiffRange),
 			exportFormat:       strings.TrimSpace(opts.ExportCommentsFormat),
+			resumeExe:          resumeExe,
+			resumeDir:          resumeDir,
 			comments:           []comments.Comment{},
 			turns:              []snapshot.TurnRecord{},
 			turnIdx:            -1,
@@ -581,6 +606,8 @@ func (m Model) hasModalOpen() bool {
 	switch m.mode {
 	case modeHelp, modeCommentsList, modeGrep, modePalette, modeBranchPicker:
 		return true
+	case modeComment:
+		return !m.isCompact()
 	}
 	return false
 }
@@ -614,7 +641,12 @@ func (m *Model) cancelFilterMode() {
 }
 
 func (m *Model) openQuickOpen() {
+	if m.isCompact() {
+		m.statusMsg = "Quick Open requires a larger terminal"
+		return
+	}
 	m.clearVisualSelection()
+	prevVis := m.sidebarVisible()
 	m.filterPrevPane = m.activePane
 	m.filterPrevSidebar = m.showSidebar
 	m.filterHasPrevState = true
@@ -623,6 +655,11 @@ func (m *Model) openQuickOpen() {
 	m.filterCursor = utf8.RuneCountInString(m.filterQuery)
 	m.showSidebar = true
 	m.activePane = focusFiles
+	if !prevVis && m.sidebarVisible() {
+		anchor := m.captureCursorAnchor()
+		m.rebuildDiffRows()
+		m.restoreCursorAnchor(anchor)
+	}
 }
 
 // Update handles keyboard, mouse, resize, focus, live watch, and async review messages.
@@ -760,7 +797,19 @@ func (m Model) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) clearPendingConfirmations() {
+	had := m.quitConfirm || m.revertConfirmPath != "" || m.revertConfirmHunk != "" || m.inlineDeleteConfirmID != ""
+	m.quitConfirm = false
+	m.revertConfirmPath = ""
+	m.revertConfirmHunk = ""
+	m.inlineDeleteConfirmID = ""
+	if had {
+		m.statusMsg = ""
+	}
+}
+
 func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	m.clearPendingConfirmations()
 	switch msg.Button {
 	case tea.MouseWheelLeft:
 		if !m.hasModalOpen() && (!m.wrapLines || m.isSplitActive()) && !m.isPointInSidebar(msg.X) && m.hScroll > 0 {
@@ -782,9 +831,16 @@ func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		delta = -3
 	}
 	switch m.mode {
+	case modeComment:
+		return m, nil
 	case modeHelp:
 		m.scrollHelp(delta)
 	case modeCommentsList:
+		if m.commentsDeleteConfirmID != "" || m.commentsPruneConfirm {
+			m.commentsDeleteConfirmID = ""
+			m.commentsPruneConfirm = false
+			m.statusMsg = ""
+		}
 		m.commentsCursor = clampIndex(m.commentsCursor+delta/3, len(m.filteredComments()))
 	case modeGrep:
 		m.grepInputFocused = false
@@ -803,9 +859,41 @@ func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) sidebarRowAtY(y, h int) (row int, onBanner bool, ok bool) {
+	bannerLines := 0
+	if m.sidebarHasBanner(h) {
+		bannerLines = 1
+	}
+	if bannerLines == 1 && y == 3 {
+		return -1, true, false
+	}
+	sidebarTop := 3 + bannerLines
+	rowCap := max(1, h-bannerLines)
+	if y >= sidebarTop && y < sidebarTop+rowCap {
+		row = y - sidebarTop + m.fileScroll
+		if row >= 0 && row < len(m.treeRows) {
+			return row, false, true
+		}
+	}
+	return -1, false, false
+}
+
 func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	m.clearPendingConfirmations()
 	if m.mode == modeComment {
 		m.mouseDragging = false
+		if msg.Button == tea.MouseLeft && !m.isCompact() && (m.commentTarget != nil || m.commentEditID != "" || m.commentGeneral) {
+			rect := m.modalBoxRect(modalComment, m.contentHeight())
+			if k, ok := m.commentKindAtX(rect, msg.X, msg.Y); ok {
+				m.commentKind = k
+				return m, nil
+			}
+			if m.isOutsideModal(rect, msg.X, msg.Y) && strings.TrimSpace(m.commentInput) == "" {
+				m.resetCommentComposer()
+				m.statusMsg = "Comment cancelled"
+				return m, nil
+			}
+		}
 		return m, nil
 	}
 	topOffset := 3
@@ -834,6 +922,7 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if msg.Button != tea.MouseLeft {
 		return m, nil
 	}
+	exitedSearch := false
 	switch m.mode {
 	case modeHelp:
 		m.mouseDragging = false
@@ -844,43 +933,49 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case modeSearch:
+		exitedSearch = true
 		m.mode = modeNone
+		m.searchHasSavedAnchor = false
 		m.mouseDragging = false
 		m.rebuildDiffRows()
-		return m, nil
 	case modeFilter:
 		m.mouseDragging = false
+		if m.isPointInSidebar(msg.X) {
+			if row, _, ok := m.sidebarRowAtY(msg.Y, h); ok {
+				return m, m.commitFilterRow(row)
+			}
+		}
 		m.cancelFilterMode()
 		return m, nil
 	case modeCommentsList, modeGrep, modePalette, modeBranchPicker:
 		m.mouseDragging = false
 		return m.handleOverlayClick(msg.X, msg.Y)
 	}
-	if msg.Y == 0 && m.reviewFile == "" && !m.isStaticDiffMode() {
-		if sc, ok := m.scopeTabAtX(msg.X); ok {
-			m.clearVisualSelection()
-			return m.switchScope(sc)
+	if msg.Y == 0 {
+		if m.reviewFile == "" && !m.isStaticDiffMode() {
+			if sc, ok := m.scopeTabAtX(msg.X); ok {
+				m.clearVisualSelection()
+				return m.switchScope(sc)
+			}
+		}
+		if m.headerOpenBadgeAtX(msg.X) {
+			return m.dispatchMainAction(actCommentsPanel)
+		}
+		if m.headerChangesBadgeAtX(msg.X) {
+			return m.dispatchMainAction(actCycleChangesFilter)
 		}
 	}
 	if m.isPointInSidebar(msg.X) {
 		m.clearVisualSelection()
-		bannerLines := 0
-		if m.sidebarHasBanner(h) {
-			bannerLines = 1
-		}
-		if bannerLines == 1 && msg.Y == 3 && m.scope == snapshot.ScopeBranch {
+		row, onBanner, ok := m.sidebarRowAtY(msg.Y, h)
+		if onBanner && m.scope == snapshot.ScopeBranch {
 			return m.executePaletteAction("select-branch-base")
 		}
-		sidebarTop := 3 + bannerLines
-		rowCap := max(1, h-bannerLines)
-		if msg.Y >= sidebarTop && msg.Y < sidebarTop+rowCap {
-			row := msg.Y - sidebarTop + m.fileScroll
-			if row >= 0 && row < len(m.treeRows) {
-				m.activePane = focusFiles
-				m.treeCursor = row
-				if cmd := m.activateTreeRow(row); cmd != nil {
-					return m, cmd
-				}
+		if ok {
+			m.activePane = focusFiles
+			m.treeCursor = row
+			if cmd := m.activateTreeRow(row); cmd != nil {
+				return m, cmd
 			}
 		}
 		return m, nil
@@ -891,11 +986,16 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			m.activePane = focusDiff
 			m.cursorRow = row
 			m.clearVisualSelection()
-			m.visualAnchor = row
+			if row == 0 && m.isCollapsedGeneratedNotice() {
+				return m, m.expandCollapsedGenerated()
+			}
 			if m.isSplitActive() {
 				m.splitSelectLeft = m.isPointInSplitLeft(msg.X)
 			}
-			m.mouseDragging = true
+			if !exitedSearch {
+				m.visualAnchor = row
+				m.mouseDragging = true
+			}
 			m.clampCursor()
 		}
 	}
@@ -932,7 +1032,11 @@ func (m Model) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
 func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
 	case modeComment:
-		insertTextAtCursor(&m.commentInput, &m.commentCursor, msg.Content)
+		if m.isCompact() {
+			insertTextAtCursor(&m.commentInput, &m.commentCursor, msg.Content)
+		} else {
+			insertMultilineTextAtCursor(&m.commentInput, &m.commentCursor, msg.Content)
+		}
 	case modeFilter:
 		if insertTextAtCursor(&m.filterQuery, &m.filterCursor, msg.Content) {
 			m.treeCursor = 0
@@ -940,7 +1044,14 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 			m.rebuildTree()
 		}
 	case modeSearch:
-		insertTextAtCursor(&m.searchQuery, &m.searchCursor, msg.Content)
+		if insertTextAtCursor(&m.searchQuery, &m.searchCursor, msg.Content) {
+			m.computeSearchMatches()
+			if len(m.searchMatches) > 0 {
+				m.previewSearchMatch(0)
+			} else {
+				m.searchMatchIdx = 0
+			}
+		}
 	case modeGrep:
 		if m.grepInputFocused {
 			insertTextAtCursor(&m.grepQuery, &m.grepCursorPos, msg.Content)
@@ -972,7 +1083,7 @@ func (m Model) isReadOnlyScope() bool {
 }
 
 func (m Model) canToggleAllFiles() bool {
-	return m.reviewFile == "" && m.scope == snapshot.ScopeUncommitted
+	return m.reviewFile == "" && m.scope == snapshot.ScopeUncommitted && m.changesFilter == snapshot.ChangesAll
 }
 
 func (m Model) effectiveShowAllFiles() bool {
@@ -991,12 +1102,16 @@ func (m Model) canComment() bool {
 	return m.reviewFile != "" || !m.isReadOnlyScope()
 }
 
+func (m Model) canSendToAgent() bool {
+	return m.canComment()
+}
+
 func (m Model) canRevert() bool {
 	if m.reviewFile != "" || m.isStaticDiffMode() {
 		return false
 	}
 	if m.scope == snapshot.ScopeUncommitted {
-		return true
+		return m.changesFilter == snapshot.ChangesAll
 	}
 	return m.scope == snapshot.ScopeLastTurn && !m.isReadOnlyScope()
 }
@@ -1024,12 +1139,19 @@ func (m Model) canUseSidebar() bool {
 	return m.reviewFile == ""
 }
 
+func (m Model) quitCmd(aborted bool) (tea.Model, tea.Cmd) {
+	m.quitting = true
+	if aborted {
+		m.aborted = true
+	}
+	return m, tea.Quit
+}
+
 func (m Model) handleHelpKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch {
 	case key == "ctrl+c":
-		m.aborted = true
-		return m, tea.Quit
+		return m.quitCmd(true)
 	case key == "esc" || m.keymap.Matches(actHelp, key) || m.keymap.Matches(actQuit, key):
 		m.mode = modeNone
 		m.helpScroll = 0
@@ -1049,7 +1171,23 @@ func (m Model) handleHelpKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) clearRevertConfirm(field *string, act KeyAction, key string) bool {
+func (m Model) isCollapsedGeneratedNotice() bool {
+	if m.selectedIdx < 0 || m.selectedIdx >= len(m.summary.Files) {
+		return false
+	}
+	f := m.summary.Files[m.selectedIdx]
+	return !f.Binary && !f.Truncated && isLargeGeneratedFile(f) && !m.expandedGenerated[f.Path] && len(m.rows) == 1 && m.rows[0].line == nil
+}
+
+func (m *Model) expandCollapsedGenerated() tea.Cmd {
+	m.expandedGenerated[m.selectedPath] = true
+	m.mouseDragging = false
+	m.rebuildDiffRows()
+	m.clampCursor()
+	return m.ensureActiveFilePreviewCmd()
+}
+
+func (m *Model) clearActionConfirm(field *string, act KeyAction, key string) bool {
 	if *field == "" || m.keymap.Matches(act, key) {
 		return false
 	}
@@ -1063,11 +1201,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.quitConfirm {
 		if key == "ctrl+c" {
-			m.aborted = true
-			return m, tea.Quit
+			return m.quitCmd(true)
 		}
 		if m.keymap.Matches(actQuit, key) {
-			return m, tea.Quit
+			return m.quitCmd(false)
 		}
 		m.quitConfirm = false
 		m.statusMsg = ""
@@ -1076,15 +1213,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	if m.clearRevertConfirm(&m.revertConfirmPath, actRevertFile, key) ||
-		m.clearRevertConfirm(&m.revertConfirmHunk, actRevertHunk, key) {
+	if m.clearActionConfirm(&m.revertConfirmPath, actRevertFile, key) ||
+		m.clearActionConfirm(&m.revertConfirmHunk, actRevertHunk, key) ||
+		m.clearActionConfirm(&m.inlineDeleteConfirmID, actDeleteComment, key) {
 		return m, nil
 	}
 
 	switch key {
 	case "ctrl+c":
-		m.aborted = true
-		return m, tea.Quit
+		return m.quitCmd(true)
 	case "esc":
 		if m.visualMode {
 			m.clearVisualSelection()
@@ -1127,11 +1264,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.selectedPath != "" && snapshot.IsGeneratedOrLockfile(m.selectedPath) && !m.expandedGenerated[m.selectedPath] && len(m.rows) == 1 && m.rows[0].line == nil {
-			m.expandedGenerated[m.selectedPath] = true
-			m.rebuildDiffRows()
-			m.clampCursor()
-			return m, m.ensureActiveFilePreviewCmd()
+		if m.isCollapsedGeneratedNotice() {
+			return m, m.expandCollapsedGenerated()
 		} else if m.searchQuery != "" && len(m.searchMatches) > 0 {
 			m.jumpSearchMatch(1)
 		}
@@ -1180,14 +1314,14 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 	switch act {
 	case actQuit:
 		if m.exportFormat != "" {
-			return m, tea.Quit
+			return m.quitCmd(false)
 		}
-		if openCnt := m.openCommentCount(); openCnt > 0 {
+		if openCnt := m.openHumanCommentCount(); openCnt > 0 {
 			m.quitConfirm = true
 			m.statusMsg = fmt.Sprintf("%d open comment(s) pending — press %s again to quit, Esc to stay", openCnt, m.keymap.Primary(actQuit))
 			return m, nil
 		}
-		return m, tea.Quit
+		return m.quitCmd(false)
 	case actCommandPalette:
 		m.clearVisualSelection()
 		m.mode = modePalette
@@ -1217,6 +1351,10 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 		}
 		prev := m.jumpStack[len(m.jumpStack)-1]
 		m.jumpStack = m.jumpStack[:len(m.jumpStack)-1]
+		if !m.canOpenJumpTarget(prev.path) {
+			m.statusMsg = fmt.Sprintf("Cannot jump back: %s is unavailable in current view", filepath.Base(prev.path))
+			return m, nil
+		}
 		cmd := m.openFileAtLine(prev.path, prev.line)
 		m.statusMsg = fmt.Sprintf("Jumped back to %s:%d", filepath.Base(prev.path), prev.line)
 		return m, cmd
@@ -1240,6 +1378,10 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case actVisualSend:
+		if !m.canSendToAgent() {
+			m.statusMsg = "Read-only snapshot — press y to copy code instead"
+			return m, nil
+		}
 		return m.sendSelectedCodeToPane()
 	case actToggleWrap:
 		if m.isSplitActive() {
@@ -1278,9 +1420,7 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 			m.filterCursor = utf8.RuneCountInString(m.filterQuery)
 			return m, nil
 		}
-		m.mode = modeSearch
-		m.searchCursor = utf8.RuneCountInString(m.searchQuery)
-		m.activePane = focusDiff
+		m.openDiffSearch()
 		return m, nil
 	case actSwitchPane:
 		if m.sidebarVisible() {
@@ -1437,6 +1577,19 @@ func (m Model) dispatchMainAction(act KeyAction) (tea.Model, tea.Cmd) {
 		default:
 			return m.switchScope(snapshot.ScopeUncommitted)
 		}
+	case actCycleChangesFilter:
+		if !m.requireMultiFile() {
+			return m, nil
+		}
+		if m.isStaticDiffMode() {
+			m.statusMsg = "Scope locked in diff/stdin mode"
+			return m, nil
+		}
+		if m.scope != snapshot.ScopeUncommitted {
+			m.statusMsg = fmt.Sprintf("Staged/unstaged filter applies to %s:Changes", m.keymap.Primary(actScopeChanges))
+			return m, nil
+		}
+		return m.setChangesFilter(snapshot.NextChangesFilter(m.changesFilter))
 	case actPrevHistory, actNextHistory:
 		delta := 1
 		if act == actPrevHistory {

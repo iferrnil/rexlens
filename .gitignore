@@ -24,6 +24,7 @@ go.work.sum
 *.swo
 *~
 .DS_Store
+.agents/
 
 # Env & temp
 .env

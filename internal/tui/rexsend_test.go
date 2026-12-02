@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/lang/rexlens/internal/comments"
 	"github.com/lang/rexlens/internal/snapshot"
 )
 
@@ -85,6 +87,11 @@ cmd="$1"
 shift
 case "$cmd" in
   api)
+    case "$*" in
+      *block.event*)
+        exit 1
+        ;;
+    esac
     printf '{"windows":[{"layers":[{"kind":"tiled","blocks":[{"block_id":"blk-agent"}]}]}]}\n'
     ;;
   block)
@@ -185,14 +192,22 @@ func TestViewProgramStatusNativeBubbleTea(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m = next.(Model)
 
-	if v := m.View(); v.ProgramStatus != nil {
-		t.Fatalf("expected nil ProgramStatus while idle, got %+v", v.ProgramStatus)
+	// Initial loading=true reports native working status + indeterminate progress bar.
+	if v := m.View(); v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateWorking ||
+		v.ProgressBar == nil || v.ProgressBar.State != tea.ProgressBarIndeterminate {
+		t.Fatalf("expected working ProgramStatus and indeterminate ProgressBar while loading, got status=%+v progress=%+v", v.ProgramStatus, v.ProgressBar)
+	}
+
+	m.loading = false
+	if v := m.View(); v.ProgramStatus != nil || v.ProgressBar != nil {
+		t.Fatalf("expected nil ProgramStatus and ProgressBar while idle, got status=%+v progress=%+v", v.ProgramStatus, v.ProgressBar)
 	}
 
 	m.sending = true
 	v := m.View()
-	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateWorking || v.ProgramStatus.App != "rexlens" {
-		t.Fatalf("expected native working ProgramStatus while sending, got %+v", v.ProgramStatus)
+	if v.ProgramStatus == nil || v.ProgramStatus.State != tea.ProgramStateWorking || v.ProgramStatus.App != "rexlens" ||
+		v.ProgressBar == nil || v.ProgressBar.State != tea.ProgressBarIndeterminate {
+		t.Fatalf("expected native working ProgramStatus and ProgressBar while sending, got status=%+v progress=%+v", v.ProgramStatus, v.ProgressBar)
 	}
 }
 
@@ -437,7 +452,7 @@ exit 0
 		t.Fatalf("expected non-busy send to invoke minimize/focus API call, stat err: %v", statErr)
 	}
 
-	// Busy working agent: keepOverlay=true, afterPaste skipped, and panel NOT minimized/blurred.
+	// Busy working agent: keepOverlay=true, afterPaste runs to mark sent, and panel NOT minimized/blurred.
 	_ = os.Remove(minimizeFlag)
 	if err := os.WriteFile(stateFlag, []byte("working"), 0o644); err != nil {
 		t.Fatal(err)
@@ -445,8 +460,8 @@ exit 0
 	calledAfterPaste = false
 	msg = deliverTextToSourcePane(t.Context(), req)
 	done, ok = msg.(actionDoneMsg)
-	if !ok || !done.keepOverlay || calledAfterPaste || !strings.Contains(done.status, "kept open") {
-		t.Fatalf("expected busy agent to set keepOverlay and skip afterPaste, got %+v (calledAfterPaste=%v)", msg, calledAfterPaste)
+	if !ok || !done.keepOverlay || !calledAfterPaste || !strings.Contains(done.status, "marked sent") {
+		t.Fatalf("expected busy agent to set keepOverlay and invoke afterPaste, got %+v (calledAfterPaste=%v)", msg, calledAfterPaste)
 	}
 	if data, statErr := os.ReadFile(minimizeFlag); statErr == nil {
 		t.Fatalf("expected busy agent send NOT to minimize/focus away from rexlens, got API calls: %s", string(data))
@@ -665,5 +680,184 @@ exit 0
 	}
 	if !strings.Contains(string(raw), "delete-buffer -b rexlens-") {
 		t.Fatalf("unexpected delete-buffer args: %q", string(raw))
+	}
+}
+
+func TestSendToRexPaneNativeBlockEventSkipsModesProbe(t *testing.T) {
+	binDir := t.TempDir()
+	callsLog := filepath.Join(t.TempDir(), "calls.log")
+	eventBody := filepath.Join(t.TempDir(), "event.json")
+	rexScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+cmd="$1"
+shift
+case "$cmd" in
+  api)
+    case "$*" in
+      *block.event*)
+        cat > %q
+        printf '{}\n'
+        exit 0
+        ;;
+      *)
+        printf '{"windows":[{"layers":[{"kind":"tiled","blocks":[{"block_id":"blk-agent"}]}]}]}\n'
+        ;;
+    esac
+    ;;
+  block)
+    method="$6"
+    case "$method" in
+      process)
+        printf '{"foreground":{"name":"claude"}}\n'
+        ;;
+      program_status)
+        printf '{"records":[{"state":"waiting","app":"claude-code"}]}\n'
+        ;;
+    esac
+    ;;
+esac
+`, callsLog, eventBody)
+	if err := os.WriteFile(filepath.Join(binDir, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BIN_DIR", "")
+	t.Setenv("REX_SESSION", "")
+	t.Setenv("REX_BLOCK", "")
+
+	msg := deliverTextToSourcePane(t.Context(), pasteDeliveryRequest{
+		repoDir:         t.TempDir(),
+		fallbackSession: "sess-1",
+		fallbackBlock:   "blk-agent",
+		text:            "fix this bug\nline 2",
+		itemDesc:        "1 comment",
+	})
+	done, ok := msg.(actionDoneMsg)
+	if !ok || done.err != nil {
+		t.Fatalf("expected success actionDoneMsg, got %+v", msg)
+	}
+
+	rawEvent, err := os.ReadFile(eventBody)
+	if err != nil {
+		t.Fatalf("expected block.event payload captured: %v", err)
+	}
+	var parsed struct {
+		SessionID string `json:"session_id"`
+		BlockID   string `json:"block_id"`
+		Event     struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Text string `json:"text"`
+			} `json:"payload"`
+		} `json:"event"`
+	}
+	if err := json.Unmarshal(rawEvent, &parsed); err != nil {
+		t.Fatalf("invalid block.event json %q: %v", string(rawEvent), err)
+	}
+	if parsed.SessionID != "sess-1" || parsed.BlockID != "blk-agent" ||
+		parsed.Event.Type != "paste" || parsed.Event.Payload.Text != "fix this bug\nline 2" {
+		t.Fatalf("unexpected block.event payload: %+v", parsed)
+	}
+
+	calls, err := os.ReadFile(callsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callText := string(calls)
+	if strings.Contains(callText, "modes") || strings.Contains(callText, "\nsend ") || strings.HasPrefix(callText, "send ") {
+		t.Fatalf("expected native block.event hot path to skip modes probe and legacy rex send, calls:\n%s", callText)
+	}
+}
+
+func TestViewProgramResumeProgressBarAndWindowTitle(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newModel(Options{
+		RepoDir:    repo,
+		Scope:      snapshot.ScopeBranch,
+		BranchBase: "origin/main",
+		TreeSide:   TreeRight,
+		TreeMode:   "changed",
+		Icons:      "nerd",
+		Theme:      ThemeConfig{DiffTheme: "nord"},
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	m = next.(Model)
+	m.loading = false
+
+	fc1 := snapshot.FileChange{Path: "a.go", Status: "M", Kind: snapshot.KindFile}
+	fc2 := snapshot.FileChange{Path: "b.go", Status: "A", Kind: snapshot.KindFile}
+	m.summary = snapshot.DiffSummary{
+		Scope:      snapshot.ScopeBranch,
+		TotalFiles: 2,
+		Files:      []snapshot.FileChange{fc1, fc2},
+	}
+	m.reviewedFiles["a.go"] = fileChangeDigest(fc1)
+	m.comments = []comments.Comment{
+		{ID: "c1", Path: "a.go", StartLine: 1, Status: comments.StatusOpen, Body: "one"},
+		{ID: "c2", Path: "b.go", StartLine: 2, Status: comments.StatusOpen, Body: "two"},
+		{ID: "c3", Path: "b.go", StartLine: 3, Status: comments.StatusSent, Body: "three"},
+	}
+	m.recomputeDerivedCaches()
+
+	// grepLoading emits working ProgramStatus + indeterminate ProgressBar.
+	m.grepLoading = true
+	gv := m.View()
+	if gv.ProgramStatus == nil || gv.ProgramStatus.State != tea.ProgramStateWorking ||
+		gv.ProgressBar == nil || gv.ProgressBar.State != tea.ProgressBarIndeterminate {
+		t.Fatalf("expected grepLoading status and indeterminate bar, got status=%+v bar=%+v", gv.ProgramStatus, gv.ProgressBar)
+	}
+	m.grepLoading = false
+
+	v := m.View()
+	if v.ProgressBar == nil || v.ProgressBar.State != tea.ProgressBarDefault || v.ProgressBar.Value != 50 {
+		t.Fatalf("expected ProgressBarDefault=50 for 1/2 reviewed files, got %+v", v.ProgressBar)
+	}
+	if !strings.HasSuffix(v.WindowTitle, " (2 open)") {
+		t.Fatalf("expected WindowTitle with '(2 open)', got %q", v.WindowTitle)
+	}
+	if v.ProgramResume == nil || v.ProgramResume.Dir != absRepo {
+		t.Fatalf("expected ProgramResume.Dir=%q, got %+v", absRepo, v.ProgramResume)
+	}
+	for _, wantArg := range []string{"ui", "--repo", absRepo, "--scope", "branch", "--base", "origin/main", "--tree", "right", "--tree-mode", "changed", "--icons", "nerd", "--diff-theme", "nord"} {
+		if !slices.Contains(v.ProgramResume.Args, wantArg) {
+			t.Fatalf("expected ProgramResume.Args to contain %q, got %v", wantArg, v.ProgramResume.Args)
+		}
+	}
+
+	// Read-only scope omits open comment count from WindowTitle.
+	m.scope = snapshot.ScopeCommit
+	if cv := m.View(); strings.Contains(cv.WindowTitle, "open") {
+		t.Fatalf("expected read-only ScopeCommit WindowTitle to omit open count, got %q", cv.WindowTitle)
+	}
+	m.scope = snapshot.ScopeBranch
+
+	// Quitting clears ProgramResume, ProgramStatus, and ProgressBar.
+	next, _ = m.Update(tea.KeyPressMsg{Text: "q"})
+	m = next.(Model)
+	if !m.quitConfirm {
+		t.Fatalf("expected first q with open comments to arm quitConfirm")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Text: "q"})
+	m = next.(Model)
+	qv := m.View()
+	if !m.quitting || qv.ProgramResume != nil || qv.ProgramStatus != nil || qv.ProgressBar != nil {
+		t.Fatalf("expected clean quit to clear ProgramResume/ProgramStatus/ProgressBar, quitting=%v resume=%+v status=%+v bar=%+v",
+			m.quitting, qv.ProgramResume, qv.ProgramStatus, qv.ProgressBar)
+	}
+
+	// Static stdin and export modes never register ProgramResume.
+	stdinM := newModel(Options{StdinSummary: &snapshot.DiffSummary{Scope: snapshot.ScopeStdin}})
+	if sv := stdinM.View(); sv.ProgramResume != nil {
+		t.Fatalf("expected nil ProgramResume in ScopeStdin, got %+v", sv.ProgramResume)
+	}
+	expM := newModel(Options{RepoDir: repo, ExportCommentsFormat: "markdown"})
+	if ev := expM.View(); ev.ProgramResume != nil {
+		t.Fatalf("expected nil ProgramResume in export mode, got %+v", ev.ProgramResume)
 	}
 }

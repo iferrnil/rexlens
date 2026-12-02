@@ -543,6 +543,9 @@ func (m Model) sidebarBorderTitles() (string, string) {
 	}
 
 	var mods []string
+	if m.scope == snapshot.ScopeUncommitted && m.changesFilter != snapshot.ChangesAll {
+		mods = append(mods, string(m.changesFilter))
+	}
 	if strings.TrimSpace(m.filterQuery) != "" {
 		mods = append(mods, "filter")
 	}
@@ -574,7 +577,7 @@ func (m Model) renderSidebarTopBorder(innerW int, borderColor color.Color) strin
 		titleFg = m.theme.TextPrimary
 	}
 
-	hasFilter := strings.Contains(rightTitle, "filter")
+	hasFilter := strings.Contains(rightTitle, "filter") || (m.scope == snapshot.ScopeUncommitted && m.changesFilter != snapshot.ChangesAll)
 	rightFg := m.theme.TextMuted
 	if hasFilter {
 		rightFg = m.theme.Accent
@@ -625,10 +628,18 @@ func (m Model) renderSidebar(h int) string {
 	lines := make([]string, 0, h)
 	bannerLines := 0
 	if m.sidebarHasBanner(h) {
-		bannerText := " ⎇ " + ansi.Truncate(sanitizeSingleLine(m.summary.Label), max(4, innerW-4), "…")
+		suffix := ""
+		reserve := 4
+		if m.scope == snapshot.ScopeBranch {
+			suffix = " ▾"
+			reserve = 6
+		}
+		bannerText := " ⎇ " + ansi.Truncate(sanitizeSingleLine(m.summary.Label), max(1, innerW-reserve), "…") + suffix
 		banner := renderStyledSeg(bannerText, m.theme.Accent, nil, true, false)
 		if vis := ansi.StringWidth(banner); vis < innerW {
 			banner += strings.Repeat(" ", innerW-vis)
+		} else if vis > innerW {
+			banner = ansi.Truncate(banner, innerW, "…")
 		}
 		lines = append(lines, banner)
 		bannerLines = 1

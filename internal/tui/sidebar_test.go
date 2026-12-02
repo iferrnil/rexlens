@@ -53,6 +53,9 @@ func TestSidebarExactGeometryAndZeroWrapping(t *testing.T) {
 				t.Fatalf("width=%d line %d: expected visual width %d, got %d (%q)", w, idx, wantW, gw, line)
 			}
 		}
+		if len(lines) > 1 && !strings.Contains(lines[1], "▾") {
+			t.Fatalf("width=%d: expected 3:Branch sidebar banner to include clickable '▾' hint, got %q", w, lines[1])
+		}
 	}
 }
 

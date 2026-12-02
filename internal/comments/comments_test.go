@@ -255,6 +255,35 @@ func TestGeneralCommentMemoryStoreAndSnippetTruncation(t *testing.T) {
 		!strings.Contains(oldMD, "2. [question] `del.go:old L12-15 (deleted)`: multi-line old") {
 		t.Fatalf("expected SideOld markdown to mark old deleted lines, got:\n%s", oldMD)
 	}
+
+	// Explicit reviewContext renders as a blockquote right below the header.
+	branchCtx := "Review Context: `branch-diff` (`feat/auth` vs `main`, merge-base `1234567`)\nTarget: Edit files directly in the current working tree on branch `feat/auth`."
+	ctxMD := FormatSelectedMarkdownWithContext([]Comment{
+		{ID: "b1", Path: "auth.go", Side: SideNew, StartLine: 10, EndLine: 12, Kind: KindIssue, Body: "validate token expiry"},
+	}, branchCtx)
+	if !strings.Contains(ctxMD, "> Review Context: `branch-diff` (`feat/auth` vs `main`, merge-base `1234567`)") ||
+		!strings.Contains(ctxMD, "> Target: Edit files directly in the current working tree on branch `feat/auth`.") ||
+		!strings.Contains(ctxMD, "1. [issue] `auth.go:10-12`: validate token expiry") {
+		t.Fatalf("unexpected FormatSelectedMarkdownWithContext output:\n%s", ctxMD)
+	}
+
+	// Inherited ReviewContext when all tagged items share the same context, and inline tags when mixed.
+	inheritedMD := FormatSelectedMarkdown([]Comment{
+		{ID: "i1", Path: "a.go", Side: SideNew, StartLine: 1, EndLine: 1, Kind: KindIssue, ReviewContext: branchCtx, Body: "first"},
+		{ID: "i2", Path: "b.go", Side: SideNew, StartLine: 2, EndLine: 2, Kind: KindSuggestion, Body: "second"},
+	})
+	if !strings.Contains(inheritedMD, "> Review Context: `branch-diff` (`feat/auth` vs `main`, merge-base `1234567`)") {
+		t.Fatalf("expected shared ReviewContext promoted to blockquote, got:\n%s", inheritedMD)
+	}
+	mixedMD := FormatSelectedMarkdown([]Comment{
+		{ID: "m1", Path: "a.go", Side: SideNew, StartLine: 1, EndLine: 1, Kind: KindIssue, ReviewContext: "Review Context: `branch-diff` (`feat/a` vs `main`)", Body: "one"},
+		{ID: "m2", Path: "b.go", Side: SideNew, StartLine: 2, EndLine: 2, Kind: KindIssue, ReviewContext: "Review Context: `branch-diff` (`feat/b` vs `develop`)", Body: "two"},
+	})
+	if strings.Contains(mixedMD, "\n> Review Context:") ||
+		!strings.Contains(mixedMD, "1. [issue] (`branch-diff` (`feat/a` vs `main`)) `a.go:1`: one") ||
+		!strings.Contains(mixedMD, "2. [issue] (`branch-diff` (`feat/b` vs `develop`)) `b.go:2`: two") {
+		t.Fatalf("expected mixed ReviewContext annotated per item, got:\n%s", mixedMD)
+	}
 }
 
 func TestReconcileStaleAutoRelocatesUniqueShiftAndMarksAmbiguousStale(t *testing.T) {
@@ -325,5 +354,89 @@ func TestReconcileStaleAutoRelocatesUniqueShiftAndMarksAmbiguousStale(t *testing
 	}
 	if reconciled[1].Status != StatusStale {
 		t.Fatalf("expected ambiguous duplicate snippet marked stale, got %+v", reconciled[1])
+	}
+}
+
+func TestAuthorNormalizationAgentNoteAndMarkdownFiltering(t *testing.T) {
+	t.Parallel()
+
+	if got := NormalizeAuthor(""); got != AuthorHuman {
+		t.Fatalf("empty author normalized to %q, want %q", got, AuthorHuman)
+	}
+	if got := NormalizeAuthor("  @Agy\nAgent \t"); got != "agyagent" {
+		t.Fatalf("unexpected control-stripped normalized author: %q", got)
+	}
+	if got := NormalizeAuthor(" @Claude Code "); got != "claude-code" {
+		t.Fatalf("unexpected space-collapsed author: %q", got)
+	}
+	if len([]rune(NormalizeAuthor(strings.Repeat("x", 50)))) != 32 {
+		t.Fatalf("expected normalized author capped to 32 runes")
+	}
+	if IsAgentAuthor("human") || IsAgentAuthor(" @HUMAN ") || !IsAgentAuthor("agy") {
+		t.Fatalf("IsAgentAuthor classification mismatch")
+	}
+
+	if k, ok := ParseKind(" NOTE "); !ok || k != KindNote {
+		t.Fatalf("expected ParseKind(NOTE) = KindNote, got %q ok=%v", k, ok)
+	}
+	if NormalizeKind(KindNote) != KindNote {
+		t.Fatalf("expected NormalizeKind(KindNote) = KindNote")
+	}
+	if _, ok := ParseKind("bogus"); ok {
+		t.Fatalf("expected ParseKind(bogus) false")
+	}
+	if st, ok := ParseStatus("RESOLVED"); !ok || st != StatusResolved {
+		t.Fatalf("expected ParseStatus(RESOLVED), got %q ok=%v", st, ok)
+	}
+	if side, ok := ParseSide("OLD"); !ok || side != SideOld {
+		t.Fatalf("expected ParseSide(OLD), got %q ok=%v", side, ok)
+	}
+
+	items := []Comment{
+		{ID: "h1", Path: "app.go", Side: SideNew, StartLine: 10, EndLine: 10, Kind: KindIssue, Author: "", Status: StatusOpen, Body: "human review"},
+		{ID: "a1", Path: "app.go", Side: SideNew, StartLine: 12, EndLine: 12, Kind: KindNote, Author: "agy", Status: StatusOpen, Body: "agent explanation"},
+	}
+
+	openHuman := OpenHumanComments(items)
+	if len(openHuman) != 1 || openHuman[0].ID != "h1" {
+		t.Fatalf("expected OpenHumanComments to exclude agent note, got %+v", openHuman)
+	}
+
+	batchMD := FormatMarkdown(items)
+	if !strings.Contains(batchMD, "1. [issue] `app.go:10`: human review") || strings.Contains(batchMD, "agent explanation") {
+		t.Fatalf("expected FormatMarkdown to exclude open agent note, got:\n%s", batchMD)
+	}
+
+	selMD := FormatSelectedMarkdown([]Comment{items[1]})
+	if !strings.Contains(selMD, "1. [@agy] [note] `app.go:12`: agent explanation") {
+		t.Fatalf("expected FormatSelectedMarkdown to prefix agent author badge, got:\n%s", selMD)
+	}
+
+	// Multi-line comment body indents continuation lines cleanly in Markdown lists.
+	multiMD := FormatSelectedMarkdown([]Comment{
+		{ID: "ml", Path: "app.go", Side: SideNew, StartLine: 4, EndLine: 4, Kind: KindIssue, Body: "fix race\nadd regression test"},
+	})
+	if !strings.Contains(multiMD, "1. [issue] `app.go:4`: fix race\n   add regression test\n") {
+		t.Fatalf("expected indented multi-line body in Markdown, got:\n%s", multiMD)
+	}
+
+	// Explicit topContext preserves a comment's own differing ReviewContext inline.
+	crossMD := FormatSelectedMarkdownWithContext([]Comment{
+		{ID: "br", Path: "a.go", Side: SideNew, StartLine: 1, EndLine: 1, Kind: KindIssue, ReviewContext: "Review Context: `branch-diff` (`feat/x` vs `main`)", Body: "from branch"},
+	}, "Review Context: `staged` (HEAD vs Git index)")
+	if !strings.Contains(crossMD, "> Review Context: `staged`") || !strings.Contains(crossMD, "(`branch-diff` (`feat/x` vs `main`))") {
+		t.Fatalf("expected differing comment ReviewContext preserved inline under explicit topContext, got:\n%s", crossMD)
+	}
+
+	// File-level comment (StartLine == 0) with a snippet is never falsely marked stale.
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reconciled, changed := ReconcileStale(repo, []Comment{
+		{ID: "f1", Path: "app.go", Side: SideNew, StartLine: 0, EndLine: 0, Snippet: "package app", ContextHash: HashContext("package app"), Status: StatusOpen},
+	})
+	if changed || reconciled[0].Status != StatusOpen {
+		t.Fatalf("expected file-level comment to stay open, changed=%v status=%s", changed, reconciled[0].Status)
 	}
 }

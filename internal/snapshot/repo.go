@@ -120,6 +120,9 @@ func ComputeFingerprint(ctx context.Context, repoDir string) string {
 		}
 	}
 
+	if info, err := os.Stat(filepath.Join(rc.gitDir, "index")); err == nil {
+		fmt.Fprintf(&meta, "|index:%d:%d", info.Size(), info.ModTime().UnixNano())
+	}
 	for _, name := range []string{"turns.json", "comments.json"} {
 		if info, err := os.Stat(filepath.Join(rc.stateDir, name)); err == nil {
 			fmt.Fprintf(&meta, "|%s:%d:%d", name, info.Size(), info.ModTime().UnixNano())
@@ -202,8 +205,8 @@ func resolveHeadOrEmpty(ctx context.Context, repoDir string) string {
 	return strings.TrimSpace(out)
 }
 
-func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
-	curBranch := currentBranch(ctx, repoDir, "HEAD")
+func resolveBranchBase(ctx context.Context, repoDir string) (baseRef, baseName, curBranch, label string) {
+	curBranch = currentBranch(ctx, repoDir, "HEAD")
 
 	defaultRemoteRef := ""
 	defShort := ""
@@ -245,8 +248,6 @@ func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
 		candidates = append(candidates, c)
 	}
 
-	baseRef := ""
-	baseName := ""
 	for _, candidate := range candidates {
 		if err := validateGitRef(candidate); err != nil {
 			continue
@@ -270,7 +271,7 @@ func resolveBranchBase(ctx context.Context, repoDir string) (string, string) {
 		ahead = commitsAhead(ctx, repoDir, baseRef)
 	}
 
-	return baseRef, formatBranchLabel(curBranch, baseName, ahead)
+	return baseRef, baseName, curBranch, formatBranchLabel(curBranch, baseName, ahead)
 }
 
 func resolveCommitRef(ctx context.Context, repoDir, ref string) (string, error) {
@@ -288,15 +289,15 @@ func resolveCommitRef(ctx context.Context, repoDir, ref string) (string, error) 
 	return resolved, nil
 }
 
-func resolveExplicitBranchBase(ctx context.Context, repoDir, baseName string) (string, string, error) {
+func resolveExplicitBranchBase(ctx context.Context, repoDir, baseName string) (baseRef, resolvedBaseName, curBranch, label string, err error) {
 	resolvedCommit, err := resolveCommitRef(ctx, repoDir, baseName)
 	if err != nil {
-		return "", "", err
+		return "", "", "", "", err
 	}
 
-	curBranch := currentBranch(ctx, repoDir, "HEAD")
+	curBranch = currentBranch(ctx, repoDir, "HEAD")
 
-	baseRef := resolvedCommit
+	baseRef = resolvedCommit
 	if mbOut, mbErr := runGit(ctx, repoDir, nil, "merge-base", "--end-of-options", "HEAD", baseName); mbErr == nil {
 		if mb := strings.TrimSpace(mbOut); mb != "" {
 			baseRef = mb
@@ -305,7 +306,7 @@ func resolveExplicitBranchBase(ctx context.Context, repoDir, baseName string) (s
 
 	ahead := commitsAhead(ctx, repoDir, baseRef)
 
-	return baseRef, formatBranchLabel(curBranch, baseName, ahead), nil
+	return baseRef, baseName, curBranch, formatBranchLabel(curBranch, baseName, ahead), nil
 }
 
 func formatBranchLabel(curBranch, baseName string, ahead int) string {

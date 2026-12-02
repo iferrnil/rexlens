@@ -298,7 +298,7 @@ func TestModelCustomKeybindingsEndToEnd(t *testing.T) {
 		t.Fatalf("expected custom commentsCopy key 'C' to trigger clipboard command")
 	}
 	overlay := m.renderCommentsOverlay(30)
-	if !strings.Contains(overlay, "W send all open") || !strings.Contains(overlay, "C copy") {
+	if !strings.Contains(overlay, "W send open") || !strings.Contains(overlay, "C copy") {
 		t.Fatalf("expected comments overlay hint to reflect custom keys W and C, got:\n%s", overlay)
 	}
 
@@ -336,5 +336,15 @@ func TestKeySpecSpaceAndSplitAliasAndStolenKeyPruning(t *testing.T) {
 	}
 	if km.Primary(actToggleFullContext) != "—" || km.Matches(actToggleFullContext, "f") {
 		t.Fatalf("expected stolen key 'f' removed from toggleFullContext, got primary=%q", km.Primary(actToggleFullContext))
+	}
+
+	// Alias normalization in MergeKeyBindingsConfig ensures override beats base across snake_case vs camelCase.
+	merged := MergeKeyBindingsConfig(
+		KeyBindingsConfig{"quick_open": {"ctrl+k"}},
+		KeyBindingsConfig{"quickOpen": {"ctrl+f"}},
+	)
+	kmMerged := NewKeymap(merged)
+	if !kmMerged.Matches(actQuickOpen, "ctrl+f") || kmMerged.Matches(actQuickOpen, "ctrl+k") {
+		t.Fatalf("expected camelCase override to beat snake_case base, primary=%q", kmMerged.Primary(actQuickOpen))
 	}
 }

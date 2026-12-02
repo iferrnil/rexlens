@@ -44,19 +44,15 @@ func RevertHunk(ctx context.Context, repoDir string, file FileChange, hunkIdx in
 
 	patch := buildSingleHunkPatch(file, file.Hunks[hunkIdx])
 
-	isCRLF := isPredominantlyCRLF(original)
-	workContent := original
-	if isCRLF {
-		workContent = bytes.ReplaceAll(original, []byte("\r\n"), []byte("\n"))
-	}
-
+	// Always normalize CRLF to LF before git apply --reverse so mixed CRLF/LF files
+	// match the LF-normalized parsed diff, then restore exact original line endings
+	// on untouched lines outside the reverted hunk.
+	workContent := bytes.ReplaceAll(original, []byte("\r\n"), []byte("\n"))
 	patched, err := applyReversePatchInTemp(ctx, file.Path, workContent, patch)
 	if err != nil {
 		return fmt.Errorf("reverting hunk %d of %q: %w", hunkIdx, file.Path, err)
 	}
-	if isCRLF {
-		patched = bytes.ReplaceAll(patched, []byte("\n"), []byte("\r\n"))
-	}
+	patched = restoreLineEndings(original, patched, file.Hunks[hunkIdx])
 
 	if err := fsatomic.WriteFile(fsatomic.WriteRequest{
 		Path:         targetPath,
@@ -77,6 +73,89 @@ func isPredominantlyCRLF(data []byte) bool {
 	totalLF := bytes.Count(data, []byte("\n"))
 	loneLF := totalLF - crlfCount
 	return crlfCount >= loneLF
+}
+
+func splitLineEndings(data []byte) [][]byte {
+	if len(data) == 0 {
+		return nil
+	}
+	var endings [][]byte
+	start := 0
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\n' {
+			if i > start && data[i-1] == '\r' {
+				endings = append(endings, []byte("\r\n"))
+			} else {
+				endings = append(endings, []byte("\n"))
+			}
+			start = i + 1
+		}
+	}
+	if start < len(data) {
+		endings = append(endings, nil)
+	}
+	return endings
+}
+
+// restoreLineEndings preserves the exact original CRLF/LF ending of every untouched line
+// before and after hunk, while using the file's dominant ending for reverted lines inside hunk.
+func restoreLineEndings(original, patchedLF []byte, hunk Hunk) []byte {
+	if !bytes.Contains(original, []byte("\r\n")) {
+		return patchedLF
+	}
+	origEndings := splitLineEndings(original)
+	patchedLines := bytes.SplitAfter(patchedLF, []byte("\n"))
+	if len(patchedLines) > 0 && len(patchedLines[len(patchedLines)-1]) == 0 {
+		patchedLines = patchedLines[:len(patchedLines)-1]
+	}
+
+	prefixCount := max(0, hunk.NewStart-1)
+	if prefixCount > len(origEndings) {
+		prefixCount = len(origEndings)
+	}
+	if prefixCount > len(patchedLines) {
+		prefixCount = len(patchedLines)
+	}
+
+	hunkOrigEnd := min(len(origEndings), prefixCount+max(0, hunk.NewCount))
+	suffixCount := len(origEndings) - hunkOrigEnd
+	if suffixCount > len(patchedLines)-prefixCount {
+		suffixCount = max(0, len(patchedLines)-prefixCount)
+	}
+
+	defaultCRLF := isPredominantlyCRLF(original)
+	var out bytes.Buffer
+	out.Grow(len(patchedLF) + len(patchedLines))
+	for i, line := range patchedLines {
+		hasLF := bytes.HasSuffix(line, []byte("\n"))
+		body := bytes.TrimSuffix(line, []byte("\n"))
+		out.Write(body)
+		if !hasLF {
+			continue
+		}
+		switch {
+		case i < prefixCount:
+			if bytes.Equal(origEndings[i], []byte("\r\n")) {
+				out.WriteString("\r\n")
+			} else {
+				out.WriteByte('\n')
+			}
+		case i >= len(patchedLines)-suffixCount:
+			origIdx := len(origEndings) - (len(patchedLines) - i)
+			if origIdx >= 0 && origIdx < len(origEndings) && bytes.Equal(origEndings[origIdx], []byte("\r\n")) {
+				out.WriteString("\r\n")
+			} else {
+				out.WriteByte('\n')
+			}
+		default:
+			if defaultCRLF {
+				out.WriteString("\r\n")
+			} else {
+				out.WriteByte('\n')
+			}
+		}
+	}
+	return out.Bytes()
 }
 
 // RevertFile restores a file to its BaseRef state via fsatomic.WriteFile,

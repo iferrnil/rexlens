@@ -350,4 +350,145 @@ func TestReviewedSaveGatePreventsOutOfOrderOverwrite(t *testing.T) {
 	if len(loaded[snapshot.ScopeUncommitted]) != 0 {
 		t.Fatalf("expected stale seq=1 write to be skipped so final unmarked state persists, got %+v", loaded)
 	}
+
+	// Cross-scope saves use independent per-scope sequences so ScopeBranch never cancels ScopeUncommitted.
+	next, cmdA := m.toggleCurrentFileReviewed()
+	m = next.(Model)
+	m.scope = snapshot.ScopeBranch
+	m.summary.Scope = snapshot.ScopeBranch
+	m.reviewedFiles = m.ensureScopeReviewedMap(snapshot.ScopeBranch)
+	m.recomputeDerivedCaches()
+	next, cmdB := m.toggleCurrentFileReviewed()
+	m = next.(Model)
+	_ = cmdB()
+	_ = cmdA()
+	crossLoaded := loadReviewedByScope(t.Context(), repo)
+	if len(crossLoaded[snapshot.ScopeUncommitted]) != 1 || len(crossLoaded[snapshot.ScopeBranch]) != 1 {
+		t.Fatalf("expected both uncommitted and branch reviewed states persisted, got %+v", crossLoaded)
+	}
+}
+
+func TestAgentNotesExcludedFromDefaultSendExportAndQuit(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := comments.NewStore(repo)
+	now := time.Now().UTC()
+	initial := []comments.Comment{
+		{
+			ID: "a-open", Path: "main.go", Side: comments.SideNew, StartLine: 5, EndLine: 5,
+			Kind: comments.KindNote, Author: "agy", Body: "leftover agent note", Status: comments.StatusOpen,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "h-open", Path: "main.go", Side: comments.SideNew, StartLine: 12, EndLine: 12,
+			Kind: comments.KindIssue, Author: "human", Body: "fix nil check", Status: comments.StatusOpen,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	if err := store.Save(initial); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Agent-only open notes do not trigger quitConfirm and are skipped by sendOpenCommentsToPane.
+	agentOnly := newModel(Options{RepoDir: repo, Scope: snapshot.ScopeUncommitted})
+	agentOnly.comments = []comments.Comment{initial[0]}
+	agentOnly.recomputeDerivedCaches()
+
+	sentM, cmd := agentOnly.sendOpenCommentsToPane()
+	sm := sentM.(Model)
+	if cmd != nil || !strings.Contains(sm.statusMsg, "agent note(s) skipped") {
+		t.Fatalf("expected agent-only sendOpenCommentsToPane to skip with guidance, cmd=%v status=%q", cmd, sm.statusMsg)
+	}
+	copyM, copyCmd := agentOnly.copyOpenCommentsMarkdown()
+	if copyCmd != nil || copyM.(Model).statusMsg != "No open comments to copy" {
+		t.Fatalf("expected agent-only copyOpenCommentsMarkdown to report no open comments, status=%q", copyM.(Model).statusMsg)
+	}
+
+	quitM, quitCmd := agentOnly.Update(tea.KeyPressMsg{Text: "q"})
+	qm := quitM.(Model)
+	if qm.quitConfirm || !qm.quitting || quitCmd == nil {
+		t.Fatalf("expected 'q' with only agent notes to quit immediately without quitConfirm, confirm=%v quitting=%v cmd=%v", qm.quitConfirm, qm.quitting, quitCmd)
+	}
+
+	// 2. Explicit send of an agent note works when selected via Space or send one (S).
+	agentOnly.sourceSession = "sess-1"
+	agentOnly.sourceBlock = "blk-1"
+	selM, selCmd := agentOnly.sendCommentsToPane([]comments.Comment{initial[0]}, "selected")
+	if selCmd == nil || !selM.(Model).sending {
+		t.Fatalf("expected explicit sendCommentsToPane on agent note to send, cmd=%v sending=%v", selCmd, selM.(Model).sending)
+	}
+
+	// 3. exportOpenComments exports only human open comments and leaves agent open notes StatusOpen.
+	mixed := newModel(Options{RepoDir: repo, Scope: snapshot.ScopeUncommitted})
+	mixed.comments = initial
+	mixed.recomputeDerivedCaches()
+
+	var mdBuf bytes.Buffer
+	if err := exportOpenComments(mixed, "markdown", &mdBuf, ""); err != nil {
+		t.Fatalf("exportOpenComments(markdown) failed: %v", err)
+	}
+	out := mdBuf.String()
+	if !strings.Contains(out, "fix nil check") || strings.Contains(out, "leftover agent note") {
+		t.Fatalf("expected exported markdown to include only human open comment, got:\n%s", out)
+	}
+
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded[0].Status != comments.StatusOpen || reloaded[1].Status != comments.StatusSent {
+		t.Fatalf("expected agent note to remain open and human comment marked sent, got agent=%s human=%s", reloaded[0].Status, reloaded[1].Status)
+	}
+}
+
+func TestChangesFilterCyclesGuardsRevertAndEmitsAgentContext(t *testing.T) {
+	t.Parallel()
+
+	m := newSizedTestModel(t, 120, 26, Options{RepoDir: t.TempDir(), Scope: snapshot.ScopeUncommitted}, snapshot.DiffSummary{
+		Scope: snapshot.ScopeUncommitted,
+		Files: []snapshot.FileChange{{Path: "app.go", Status: "M", Kind: snapshot.KindFile}},
+	})
+	if m.changesFilter != snapshot.ChangesAll || !m.canRevert() || m.agentReviewContextBlock() != "" {
+		t.Fatalf("expected default ChangesAll revertable with empty context, filter=%q revert=%v", m.changesFilter, m.canRevert())
+	}
+
+	// Pressing 'S' cycles all -> staged -> unstaged -> all.
+	next, cmd := m.Update(tea.KeyPressMsg{Text: "S"})
+	m = next.(Model)
+	if cmd == nil || m.changesFilter != snapshot.ChangesStaged || m.canRevert() {
+		t.Fatalf("expected S to switch to ChangesStaged with canRevert=false, filter=%q revert=%v", m.changesFilter, m.canRevert())
+	}
+	if m.validateRevertAllowed() || !strings.Contains(m.statusMsg, "Staged/unstaged view is read-only") {
+		t.Fatalf("expected validateRevertAllowed blocked with guidance, status=%q", m.statusMsg)
+	}
+	if ctx := m.agentReviewContextBlock(); !strings.Contains(ctx, "`staged` (HEAD vs Git index)") {
+		t.Fatalf("expected staged agentReviewContextBlock, got %q", ctx)
+	}
+
+	next, _ = m.Update(tea.KeyPressMsg{Text: "S"})
+	m = next.(Model)
+	if m.changesFilter != snapshot.ChangesUnstaged || m.canRevert() {
+		t.Fatalf("expected second S to switch to ChangesUnstaged, filter=%q", m.changesFilter)
+	}
+	if ctx := m.agentReviewContextBlock(); !strings.Contains(ctx, "`unstaged` (Git index vs working tree)") {
+		t.Fatalf("expected unstaged agentReviewContextBlock, got %q", ctx)
+	}
+
+	next, _ = m.Update(tea.KeyPressMsg{Text: "S"})
+	m = next.(Model)
+	if m.changesFilter != snapshot.ChangesAll || !m.canRevert() {
+		t.Fatalf("expected third S to cycle back to ChangesAll, filter=%q", m.changesFilter)
+	}
+
+	// Switching via palette action changes-staged from ScopeBranch lands directly in ScopeUncommitted + ChangesStaged.
+	m.scope = snapshot.ScopeBranch
+	bm, bmCmd := m.executePaletteAction("changes-staged")
+	bModel := bm.(Model)
+	if bmCmd == nil || bModel.scope != snapshot.ScopeUncommitted || bModel.changesFilter != snapshot.ChangesStaged {
+		t.Fatalf("expected changes-staged palette action from 3:Branch to switch to 1:Changes staged, scope=%s filter=%q", bModel.scope, bModel.changesFilter)
+	}
 }

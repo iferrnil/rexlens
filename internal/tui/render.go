@@ -24,6 +24,26 @@ func (m Model) openCommentCount() int {
 	return count
 }
 
+func (m Model) openHumanCommentCount() int {
+	count := 0
+	for _, c := range m.comments {
+		if c.Status == comments.StatusOpen && !c.IsAgent() {
+			count++
+		}
+	}
+	return count
+}
+
+func (m Model) openAgentCommentCount() int {
+	count := 0
+	for _, c := range m.comments {
+		if c.Status == comments.StatusOpen && c.IsAgent() {
+			count++
+		}
+	}
+	return count
+}
+
 func (m Model) fileOpenCommentCount(path string) int {
 	if m.openCommentsByFile != nil {
 		return m.openCommentsByFile[path]
@@ -364,7 +384,7 @@ func (m *Model) rebuildDiffRows() {
 		}
 		if isLargeGeneratedFile(file) && !m.expandedGenerated[file.Path] {
 			m.appendNoticeRow(
-				fmt.Sprintf("  Generated/lockfile diff collapsed (+%d -%d across %d hunk(s)) — press Enter to expand", file.Additions, file.Deletions, len(file.Hunks)),
+				fmt.Sprintf("  Generated/lockfile diff collapsed (+%d -%d across %d hunk(s)) — press Enter to expand (or click)", file.Additions, file.Deletions, len(file.Hunks)),
 				m.theme.TextMuted,
 			)
 			return
@@ -810,9 +830,21 @@ func (m Model) commentKindColor(k comments.Kind) color.Color {
 		return m.theme.Accent
 	case comments.KindNit:
 		return m.theme.TextMuted
+	case comments.KindNote:
+		return m.theme.StatusAdd
 	default:
 		return m.theme.StatusDel
 	}
+}
+
+func (m Model) renderCommentAuthorBadge(c comments.Comment) string {
+	if !c.IsAgent() {
+		return ""
+	}
+	return lipgloss.NewStyle().
+		Foreground(m.theme.Accent).
+		Bold(true).
+		Render("[@" + sanitizeSingleLine(c.AuthorLabel()) + "]")
 }
 
 func (m Model) commentStatusColor(status comments.Status) color.Color {
@@ -832,7 +864,16 @@ func wrapClampedLines(text string, width, maxLines int) []string {
 	if maxLines <= 0 {
 		return nil
 	}
-	parts := strings.Split(ansi.Wordwrap(text, width, ""), "\n")
+	width = max(4, width)
+	wordWrapped := strings.Split(ansi.Wordwrap(text, width, ""), "\n")
+	parts := make([]string, 0, len(wordWrapped))
+	for _, line := range wordWrapped {
+		if ansi.StringWidth(line) > width {
+			parts = append(parts, strings.Split(ansi.Wrap(line, width, ""), "\n")...)
+		} else {
+			parts = append(parts, line)
+		}
+	}
 	if len(parts) > maxLines {
 		tail := strings.Join(parts[maxLines-1:], " ")
 		parts = append(parts[:maxLines-1], ansi.Truncate(tail, width, "…"))
@@ -841,6 +882,10 @@ func wrapClampedLines(text string, width, maxLines int) []string {
 }
 
 func (m Model) renderInlineCommentLines(c comments.Comment, width int) []string {
+	authorBadge := ""
+	if ab := m.renderCommentAuthorBadge(c); ab != "" {
+		authorBadge = ab + " "
+	}
 	badge := lipgloss.NewStyle().Foreground(m.commentStatusColor(c.Status)).Bold(true).Render("[" + string(c.Status) + "]")
 	k := comments.NormalizeKind(c.Kind)
 	kindBadge := " " + lipgloss.NewStyle().Foreground(m.commentKindColor(k)).Bold(true).Render("["+string(k)+"]")
@@ -848,15 +893,29 @@ func (m Model) renderInlineCommentLines(c comments.Comment, width int) []string 
 	if c.EndLine > c.StartLine {
 		rangeBadge = lipgloss.NewStyle().Foreground(m.theme.Accent).Render(fmt.Sprintf(" L%d-%d", c.StartLine, c.EndLine))
 	}
-	prefix := "↳ " + badge + kindBadge + rangeBadge + " "
+	prefix := "↳ " + authorBadge + badge + kindBadge + rangeBadge + " "
 	maxBoxW := max(10, width-4)
 	innerW := max(8, maxBoxW-2)
-	bodyW := max(8, innerW-ansi.StringWidth(prefix))
+	prefixW := ansi.StringWidth(prefix)
 	sanBody := sanitizeSingleLine(c.Body)
 
 	boxStyle := lipgloss.NewStyle().Background(m.theme.AccentBg).Padding(0, 1)
 	bodyStyle := lipgloss.NewStyle().Foreground(m.theme.TextPrimary)
 
+	// When badges consume nearly the whole width, place badges on row 0 and wrap body on rows 1..2
+	// so body text is never silently clipped off row 0.
+	if sanBody != "" && prefixW+8 > innerW {
+		headBox := boxStyle.Render(strings.TrimRight(prefix, " "))
+		out := []string{"   " + ansi.Truncate(headBox, maxBoxW, "…")}
+		bodyParts := wrapClampedLines(sanBody, max(4, innerW-2), 2)
+		for _, part := range bodyParts {
+			box := boxStyle.Render("  " + bodyStyle.Render(part))
+			out = append(out, "   "+ansi.Truncate(box, maxBoxW, "…"))
+		}
+		return out
+	}
+
+	bodyW := max(8, innerW-prefixW)
 	if sanBody == "" || ansi.StringWidth(sanBody) <= bodyW {
 		box := boxStyle.Render(prefix + bodyStyle.Render(sanBody))
 		return []string{"   " + ansi.Truncate(box, maxBoxW, "…")}
@@ -875,6 +934,64 @@ func (m Model) renderInlineCommentLines(c comments.Comment, width int) []string 
 	return out
 }
 
+func (m Model) buildProgramResume() *tea.ProgramResume {
+	if m.quitting || m.scope == snapshot.ScopeStdin || m.exportFormat != "" || m.resumeDir == "" {
+		return nil
+	}
+	exe := m.resumeExe
+	if exe == "" {
+		exe = "rexlens"
+	}
+	dir := m.resumeDir
+
+	var args []string
+	switch {
+	case m.reviewFile != "":
+		args = []string{exe, "review"}
+		if m.themeCfg.DiffTheme != "" {
+			args = append(args, "--diff-theme", m.themeCfg.DiffTheme)
+		}
+		args = append(args, "--", m.reviewFile)
+	case m.scope == snapshot.ScopeRange && m.diffRange != "":
+		args = []string{exe, "diff", "--repo", dir, "--tree", string(m.treeSide)}
+		if m.iconMode != "" {
+			args = append(args, "--icons", m.iconMode)
+		}
+		if m.themeCfg.DiffTheme != "" {
+			args = append(args, "--diff-theme", m.themeCfg.DiffTheme)
+		}
+		args = append(args, "--", m.diffRange)
+	default:
+		treeMode := "changed"
+		if m.showAllFiles {
+			treeMode = "all"
+		}
+		args = []string{
+			exe, "ui",
+			"--repo", dir,
+			"--scope", string(m.scope),
+			"--tree", string(m.treeSide),
+			"--tree-mode", treeMode,
+		}
+		if m.scope == snapshot.ScopeUncommitted && m.changesFilter != snapshot.ChangesAll {
+			args = append(args, "--changes", string(m.changesFilter))
+		}
+		if m.scope == snapshot.ScopeBranch && m.branchBase != "" {
+			args = append(args, "--base", m.branchBase)
+		}
+		if m.iconMode != "" {
+			args = append(args, "--icons", m.iconMode)
+		}
+		if m.themeCfg.DiffTheme != "" {
+			args = append(args, "--diff-theme", m.themeCfg.DiffTheme)
+		}
+	}
+	return &tea.ProgramResume{
+		Args: args,
+		Dir:  dir,
+	}
+}
+
 // View renders the translucent Bubble Tea v2 view.
 func (m Model) View() tea.View {
 	if m.width == 0 || m.height == 0 {
@@ -882,6 +999,7 @@ func (m Model) View() tea.View {
 		v.AltScreen = true
 		v.MouseMode = tea.MouseModeCellMotion
 		v.ReportFocus = true
+		v.ProgramResume = m.buildProgramResume()
 		return v
 	}
 
@@ -904,16 +1022,46 @@ func (m Model) View() tea.View {
 			v.Cursor = bodyCursor
 		}
 	}
+	title := "rexlens"
 	if name := sanitizeSingleLine(filepath.Base(m.repoDir)); name != "" && name != "." && name != "/" {
-		v.WindowTitle = "rexlens · " + name
-	} else {
-		v.WindowTitle = "rexlens"
+		title = "rexlens · " + name
 	}
-	if m.sending {
-		v.ProgramStatus = &tea.ProgramStatus{
-			State:   tea.ProgramStateWorking,
-			App:     "rexlens",
-			Message: "Sending review to agent",
+	if m.canComment() {
+		if openCnt := m.openCommentCount(); openCnt > 0 {
+			title += fmt.Sprintf(" (%d open)", openCnt)
+		}
+	}
+	v.WindowTitle = title
+
+	v.ProgramResume = m.buildProgramResume()
+	if !m.quitting {
+		switch {
+		case m.sending:
+			v.ProgramStatus = &tea.ProgramStatus{
+				State:   tea.ProgramStateWorking,
+				App:     "rexlens",
+				Message: "Sending review to agent",
+			}
+			v.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+		case m.loading:
+			v.ProgramStatus = &tea.ProgramStatus{
+				State:   tea.ProgramStateWorking,
+				App:     "rexlens",
+				Message: "Loading git diff",
+			}
+			v.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+		case m.grepLoading:
+			v.ProgramStatus = &tea.ProgramStatus{
+				State:   tea.ProgramStateWorking,
+				App:     "rexlens",
+				Message: "Searching repository",
+			}
+			v.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+		case m.canReviewMark() && len(m.summary.Files) > 0:
+			if rev := m.reviewedCount(); rev > 0 {
+				pct := min(100, max(1, (rev*100)/len(m.summary.Files)))
+				v.ProgressBar = tea.NewProgressBar(tea.ProgressBarDefault, pct)
+			}
 		}
 	}
 	return v
@@ -956,16 +1104,56 @@ func (m Model) scopeTabAtX(x int) (snapshot.Scope, bool) {
 	return "", false
 }
 
+func (m Model) headerSegmentAtX(seg string, x int) bool {
+	if seg == "" {
+		return false
+	}
+	line1 := ansi.Strip(m.renderHeader())
+	if nl := strings.IndexByte(line1, '\n'); nl >= 0 {
+		line1 = line1[:nl]
+	}
+	idx := strings.Index(line1, seg)
+	if idx < 0 {
+		return false
+	}
+	startX := ansi.StringWidth(line1[:idx])
+	endX := startX + ansi.StringWidth(seg)
+	return x >= startX && x < endX
+}
+
+func (m Model) headerOpenBadgeAtX(x int) bool {
+	if !m.canComment() {
+		return false
+	}
+	openCnt := m.openCommentCount()
+	if openCnt <= 0 {
+		return false
+	}
+	return m.headerSegmentAtX(fmt.Sprintf("• %d open", openCnt), x)
+}
+
+func (m Model) headerChangesBadgeAtX(x int) bool {
+	if m.reviewFile != "" || m.scope != snapshot.ScopeUncommitted || m.changesFilter == snapshot.ChangesAll {
+		return false
+	}
+	return m.headerSegmentAtX("• "+string(m.changesFilter), x)
+}
+
 func (m Model) renderHeaderMeta(prefixWidth int, isStatic bool) string {
-	baseCount := fmt.Sprintf("%d files", m.summary.TotalFiles)
+	sidebarShown := !isStatic && m.sidebarVisible()
+
+	var baseCount string
+	if !sidebarShown {
+		baseCount = fmt.Sprintf("%d files", m.summary.TotalFiles)
+	}
 
 	var readOnlyOrOpen string
 	if !isStatic && m.isReadOnlyScope() {
-		readOnlyOrOpen = "  " + lipgloss.NewStyle().
+		readOnlyOrOpen = lipgloss.NewStyle().
 			Foreground(m.theme.TextMuted).
 			Render("[read-only]")
 	} else if openCnt := m.openCommentCount(); openCnt > 0 {
-		readOnlyOrOpen = "  " + lipgloss.NewStyle().
+		readOnlyOrOpen = lipgloss.NewStyle().
 			Foreground(m.theme.StatusMod).
 			Bold(true).
 			Render(fmt.Sprintf("• %d open", openCnt))
@@ -973,7 +1161,7 @@ func (m Model) renderHeaderMeta(prefixWidth int, isStatic bool) string {
 
 	var riskSeg string
 	if m.riskFileCount > 0 {
-		riskSeg = "  " + lipgloss.NewStyle().
+		riskSeg = lipgloss.NewStyle().
 			Foreground(m.theme.StatusDel).
 			Bold(true).
 			Render(fmt.Sprintf("• ! %d", m.riskFileCount))
@@ -981,22 +1169,22 @@ func (m Model) renderHeaderMeta(prefixWidth int, isStatic bool) string {
 
 	var exportSeg string
 	if m.exportFormat != "" {
-		exportSeg = "  " + lipgloss.NewStyle().
+		exportSeg = lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
 			Bold(true).
-			Render("• export:"+m.exportFormat)
+			Render("• export:" + m.exportFormat)
 	}
 
 	var colSeg string
 	if (!m.wrapLines || m.isSplitActive()) && m.hScroll > 0 {
-		colSeg = "  " + lipgloss.NewStyle().
+		colSeg = lipgloss.NewStyle().
 			Foreground(m.theme.HunkHeader).
 			Render(fmt.Sprintf("• col +%d", m.hScroll))
 	}
 
 	var truncSeg string
 	if m.summary.Truncated {
-		truncSeg = "  " + lipgloss.NewStyle().
+		truncSeg = lipgloss.NewStyle().
 			Foreground(m.theme.StatusMod).
 			Bold(true).
 			Render("• truncated")
@@ -1004,25 +1192,39 @@ func (m Model) renderHeaderMeta(prefixWidth int, isStatic bool) string {
 
 	var updatedSeg string
 	if !isStatic && m.pendingUpdate {
-		updatedSeg = "  " + lipgloss.NewStyle().
+		updatedSeg = lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
 			Bold(true).
 			Render(fmt.Sprintf("• updated (%s)", m.keymap.Primary(actReload)))
 	}
 
-	used := prefixWidth + ansi.StringWidth(baseCount) +
-		ansi.StringWidth(readOnlyOrOpen) +
-		ansi.StringWidth(riskSeg) +
-		ansi.StringWidth(exportSeg) +
-		ansi.StringWidth(colSeg) +
-		ansi.StringWidth(truncSeg) +
-		ansi.StringWidth(updatedSeg)
+	used := prefixWidth
+	reserve := func(seg string) {
+		if seg == "" {
+			return
+		}
+		if used > prefixWidth {
+			used += 2
+		}
+		used += ansi.StringWidth(seg)
+	}
+	reserve(baseCount)
+	reserve(readOnlyOrOpen)
+	reserve(riskSeg)
+	reserve(exportSeg)
+	reserve(colSeg)
+	reserve(truncSeg)
+	reserve(updatedSeg)
 
 	fits := func(seg string) string {
 		if seg == "" {
 			return ""
 		}
-		w := ansi.StringWidth(seg)
+		sep := 0
+		if used > prefixWidth {
+			sep = 2
+		}
+		w := ansi.StringWidth(seg) + sep
 		if m.width > 0 && used+w > m.width {
 			return ""
 		}
@@ -1031,24 +1233,20 @@ func (m Model) renderHeaderMeta(prefixWidth int, isStatic bool) string {
 	}
 
 	var modeSeg string
-	if !isStatic && m.width >= 88 {
-		modeLabel := "unified"
-		if m.isSplitActive() {
-			modeLabel = "split"
-		}
-		modeSeg = fits(lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("[" + modeLabel + "]  "))
+	if !isStatic && m.isSplitActive() {
+		modeSeg = fits(lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("[split]"))
 	}
 
 	diffSeg := fits(fmt.Sprintf(
-		"  %s %s",
+		"%s %s",
 		lipgloss.NewStyle().Foreground(m.theme.StatusAdd).Render(fmt.Sprintf("+%d", m.summary.TotalAdditions)),
 		lipgloss.NewStyle().Foreground(m.theme.StatusDel).Render(fmt.Sprintf("-%d", m.summary.TotalDeletions)),
 	))
 
 	var revSeg string
-	if isStatic || (!m.isReadOnlyScope() && m.canReviewMark()) {
+	if !sidebarShown && (isStatic || (!m.isReadOnlyScope() && m.canReviewMark())) {
 		if rev := m.reviewedCount(); rev > 0 {
-			revSeg = fits("  " + lipgloss.NewStyle().
+			revSeg = fits(lipgloss.NewStyle().
 				Foreground(m.theme.StatusAdd).
 				Bold(true).
 				Render(fmt.Sprintf("• ✓ %d/%d", rev, len(m.summary.Files))))
@@ -1056,13 +1254,39 @@ func (m Model) renderHeaderMeta(prefixWidth int, isStatic bool) string {
 	}
 
 	var labelSeg string
-	if (isStatic || m.scope == snapshot.ScopeBranch) && m.summary.Label != "" {
-		labelSeg = fits("  " + lipgloss.NewStyle().
+	showBranchLabel := m.scope == snapshot.ScopeBranch && (!sidebarShown || !m.sidebarHasBanner(m.contentHeight()))
+	showChangesLabel := m.scope == snapshot.ScopeUncommitted && m.changesFilter != snapshot.ChangesAll
+	if showChangesLabel {
+		labelSeg = fits(lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
-			Render("• "+sanitizeSingleLine(m.summary.Label)))
+			Bold(true).
+			Render("• " + string(m.changesFilter)))
+	} else if (isStatic || showBranchLabel) && m.summary.Label != "" {
+		labelSeg = fits(lipgloss.NewStyle().
+			Foreground(m.theme.Accent).
+			Render("• " + sanitizeSingleLine(m.summary.Label)))
 	}
 
-	return modeSeg + baseCount + diffSeg + readOnlyOrOpen + revSeg + riskSeg + labelSeg + exportSeg + colSeg + truncSeg + updatedSeg
+	candidates := []string{
+		modeSeg,
+		baseCount,
+		diffSeg,
+		readOnlyOrOpen,
+		revSeg,
+		riskSeg,
+		labelSeg,
+		exportSeg,
+		colSeg,
+		truncSeg,
+		updatedSeg,
+	}
+	parts := make([]string, 0, len(candidates))
+	for _, s := range candidates {
+		if s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "  ")
 }
 
 func (m Model) renderHeader() string {
@@ -1135,6 +1359,68 @@ func (m Model) renderHeader() string {
 	return finish(prefix + "  " + m.renderHeaderMeta(ansi.StringWidth(prefix)+2, false))
 }
 
+func (m Model) emptyScopeView(boxH int) string {
+	var title, hints string
+	switch m.scope {
+	case snapshot.ScopeUncommitted:
+		switch m.changesFilter {
+		case snapshot.ChangesStaged:
+			title = "  No staged changes"
+			hints = joinEnabledHints(
+				footerHintPart{m.keymap.IsEnabled(actCycleChangesFilter), m.keymap.Primary(actCycleChangesFilter) + " switch to unstaged/all"},
+				footerHintPart{m.keymap.IsEnabled(actScopeCommits), m.keymap.Primary(actScopeCommits) + ":Commits"},
+				footerHintPart{m.keymap.IsEnabled(actScopeBranch), m.keymap.Primary(actScopeBranch) + ":Branch"},
+			)
+		case snapshot.ChangesUnstaged:
+			title = "  No unstaged changes"
+			hints = joinEnabledHints(
+				footerHintPart{m.keymap.IsEnabled(actCycleChangesFilter), m.keymap.Primary(actCycleChangesFilter) + " show all changes"},
+				footerHintPart{m.keymap.IsEnabled(actScopeCommits), m.keymap.Primary(actScopeCommits) + ":Commits"},
+				footerHintPart{m.keymap.IsEnabled(actScopeBranch), m.keymap.Primary(actScopeBranch) + ":Branch"},
+			)
+		default:
+			title = "  Working tree clean — no uncommitted changes"
+			hints = joinEnabledHints(
+				footerHintPart{m.keymap.IsEnabled(actScopeCommits), m.keymap.Primary(actScopeCommits) + ":Commits"},
+				footerHintPart{m.keymap.IsEnabled(actScopeBranch), m.keymap.Primary(actScopeBranch) + ":Branch"},
+				footerHintPart{m.canToggleAllFiles() && m.keymap.IsEnabled(actToggleAllFiles), m.keymap.Primary(actToggleAllFiles) + " full repo"},
+			)
+		}
+	case snapshot.ScopeBranch:
+		title = "  No differences against base branch"
+		hints = joinEnabledHints(
+			footerHintPart{m.keymap.IsEnabled(actCommandPalette), m.keymap.Primary(actCommandPalette) + " pick base"},
+			footerHintPart{m.keymap.IsEnabled(actScopeChanges), m.keymap.Primary(actScopeChanges) + ":Changes"},
+			footerHintPart{m.keymap.IsEnabled(actScopeCommits), m.keymap.Primary(actScopeCommits) + ":Commits"},
+		)
+	case snapshot.ScopeCommit:
+		title = "  No changed files in this commit"
+		histHint := m.keymap.PairSlash(actPrevHistory, actNextHistory)
+		hints = joinEnabledHints(
+			footerHintPart{m.keymap.IsEnabled(actPrevHistory) || m.keymap.IsEnabled(actNextHistory), histHint + " step commit"},
+			footerHintPart{m.keymap.IsEnabled(actScopeChanges), m.keymap.Primary(actScopeChanges) + ":Changes"},
+		)
+	case snapshot.ScopeLastTurn:
+		title = "  No file changes in this turn"
+		histHint := m.keymap.PairSlash(actPrevHistory, actNextHistory)
+		hints = joinEnabledHints(
+			footerHintPart{m.keymap.IsEnabled(actPrevHistory) || m.keymap.IsEnabled(actNextHistory), histHint + " step turn"},
+			footerHintPart{m.keymap.IsEnabled(actScopeChanges), m.keymap.Primary(actScopeChanges) + ":Changes"},
+		)
+	default:
+		title = "  No file changes in diff"
+		hints = joinEnabledHints(
+			footerHintPart{m.keymap.IsEnabled(actHelp), m.keymap.Primary(actHelp) + " help"},
+			footerHintPart{m.keymap.IsEnabled(actQuit), m.keymap.Primary(actQuit) + " quit"},
+		)
+	}
+	content := lipgloss.NewStyle().Foreground(m.theme.TextPrimary).Render(title)
+	if hints != "" {
+		content += "\n" + lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render("  "+hints)
+	}
+	return lipgloss.NewStyle().Height(boxH).Render(content)
+}
+
 func (m Model) renderBaseBody(h, boxH int) string {
 	if m.loading {
 		return lipgloss.NewStyle().
@@ -1150,10 +1436,7 @@ func (m Model) renderBaseBody(h, boxH int) string {
 		return lipgloss.NewStyle().Height(boxH).Render(msg)
 	}
 	if m.reviewFile == "" && len(m.treeRows) == 0 && len(m.summary.Files) == 0 {
-		return lipgloss.NewStyle().
-			Foreground(m.theme.TextMuted).
-			Height(boxH).
-			Render("  Working tree clean — no changes in scope " + string(m.scope))
+		return m.emptyScopeView(boxH)
 	}
 
 	diffPane := m.renderDiffPane(h)
@@ -1193,6 +1476,13 @@ func (m Model) renderBody() (string, *tea.Cursor) {
 	case modeGrep:
 		rect = m.modalBoxRect(modalGrep, h)
 		modal, cursor = m.renderGrepOverlayRect(rect)
+	case modeComment:
+		if !m.isCompact() && (m.commentTarget != nil || m.commentEditID != "" || m.commentGeneral) {
+			rect = m.modalBoxRect(modalComment, h)
+			modal, cursor = m.renderCommentOverlay(rect)
+		} else {
+			return m.renderBaseBody(h, boxH), nil
+		}
 	default:
 		return m.renderBaseBody(h, boxH), nil
 	}
@@ -1200,6 +1490,119 @@ func (m Model) renderBody() (string, *tea.Cursor) {
 		return modal, cursor
 	}
 	return m.composeModalOverBase(m.renderBaseBody(h, boxH), modal, rect, boxH), cursor
+}
+
+func (m Model) renderDiffTopBorder(innerW int, borderColor color.Color) string {
+	plainTop := func() string {
+		return renderStyledSeg("╭"+strings.Repeat("─", innerW)+"╮", borderColor, nil, false, false)
+	}
+	if m.selectedPath == "" || innerW < 6 {
+		return plainTop()
+	}
+
+	var rightTitle string
+	if m.cursorRow >= 0 && m.cursorRow < len(m.rows) {
+		if l := m.rowLineForAction(m.rows[m.cursorRow]); l != nil {
+			ln := l.NewLine
+			if ln == 0 {
+				ln = l.OldLine
+			}
+			if ln > 0 {
+				if len(m.rows) > m.contentHeight() && len(m.rows) > 1 {
+					pct := (m.cursorRow * 100) / (len(m.rows) - 1)
+					rightTitle = fmt.Sprintf("L%d · %d%%", ln, pct)
+				} else {
+					rightTitle = fmt.Sprintf("L%d", ln)
+				}
+			}
+		}
+	}
+
+	var rightSeg string
+	var rightW int
+	if rightTitle != "" {
+		w := ansi.StringWidth(rightTitle) + 3
+		if innerW >= w+12 {
+			rightSeg = renderStyledSeg(" "+rightTitle+" ", m.theme.TextMuted, nil, false, false) +
+				renderStyledSeg("─", borderColor, nil, false, false)
+			rightW = w
+		}
+	}
+
+	leftMaxW := innerW - rightW - 4
+	if leftMaxW < 1 {
+		return plainTop()
+	}
+
+	pathText := sanitizeSingleLine(m.selectedPath)
+	minPathCols := min(20, max(8, ansi.StringWidth(filepath.Base(pathText))))
+
+	var badgeSegs []string
+	badgeTotalW := 0
+	if m.canReviewMark() && m.isFileReviewed(m.selectedPath) {
+		revText := "[✓ reviewed]"
+		if revW := ansi.StringWidth(revText); revW+1+minPathCols <= leftMaxW {
+			badgeSegs = append(badgeSegs, renderStyledSeg(revText, m.theme.StatusAdd, nil, true, false))
+			badgeTotalW += 1 + revW
+		}
+	}
+	if m.fileRisks != nil {
+		if risk, ok := m.fileRisks[m.selectedPath]; ok && risk.IsHighSignal() {
+			riskFg := m.theme.StatusMod
+			if risk.Level == snapshot.RiskSecret || risk.Level == snapshot.RiskTestDel {
+				riskFg = m.theme.StatusDel
+			}
+			riskText := "[! " + risk.Summary() + "]"
+			if riskW := ansi.StringWidth(riskText); badgeTotalW+1+riskW+minPathCols <= leftMaxW {
+				badgeSegs = append(badgeSegs, renderStyledSeg(riskText, riskFg, nil, true, false))
+				badgeTotalW += 1 + riskW
+			}
+		}
+	}
+
+	pathBudget := max(1, leftMaxW-badgeTotalW)
+	if ansi.StringWidth(pathText) > pathBudget {
+		if lastSlash := strings.LastIndex(pathText, "/"); lastSlash > 0 && lastSlash < len(pathText)-1 {
+			parent := pathText[:lastSlash+1]
+			leaf := pathText[lastSlash+1:]
+			leafW := ansi.StringWidth(leaf)
+			switch {
+			case leafW+4 <= pathBudget:
+				pathText = truncatePathPrefixLeft(parent, pathBudget-leafW) + leaf
+			case leafW <= pathBudget:
+				pathText = ansi.Truncate(pathText, pathBudget, "…")
+			default:
+				pathText = ansi.Truncate(leaf, pathBudget, "…")
+			}
+		}
+		if ansi.StringWidth(pathText) > pathBudget {
+			pathText = ansi.Truncate(pathText, pathBudget, "…")
+		}
+	}
+
+	isFocused := m.focused && (m.activePane == focusDiff || !m.sidebarVisible())
+	pathFg := m.theme.TextMuted
+	if isFocused {
+		pathFg = m.theme.Accent
+	} else if m.focused {
+		pathFg = m.theme.TextPrimary
+	}
+
+	leftInner := renderStyledSeg(pathText, pathFg, nil, isFocused, false)
+	for _, b := range badgeSegs {
+		leftInner += " " + b
+	}
+	leftBlock := renderStyledSeg("─", borderColor, nil, false, false) + " " + leftInner + " "
+	usedW := ansi.StringWidth(leftBlock) + rightW
+	if usedW > innerW {
+		return plainTop()
+	}
+
+	fillW := innerW - usedW
+	middle := leftBlock + renderStyledSeg(strings.Repeat("─", fillW), borderColor, nil, false, false) + rightSeg
+	return renderStyledSeg("╭", borderColor, nil, false, false) +
+		middle +
+		renderStyledSeg("╮", borderColor, nil, false, false)
 }
 
 func (m Model) renderDiffPane(h int) string {
@@ -1250,7 +1653,7 @@ func (m Model) renderDiffPane(h int) string {
 
 	var sb strings.Builder
 	sb.Grow((h + 2) * (w + 24))
-	sb.WriteString(renderStyledSeg("╭"+strings.Repeat("─", innerW)+"╮", borderColor, nil, false, false))
+	sb.WriteString(m.renderDiffTopBorder(innerW, borderColor))
 	sb.WriteByte('\n')
 
 	for rowIdx := 0; rowIdx < h; rowIdx++ {
@@ -1286,6 +1689,9 @@ func (m Model) renderKindSelector(active comments.Kind, wide bool) string {
 		comments.KindSuggestion,
 		comments.KindNit,
 	}
+	if norm == comments.KindNote {
+		kinds = append(kinds, comments.KindNote)
+	}
 	parts := make([]string, 0, len(kinds))
 	for _, k := range kinds {
 		if k == norm {
@@ -1319,6 +1725,14 @@ func joinEnabledHints(parts ...footerHintPart) string {
 }
 
 func (m Model) renderPromptInput(prompt, hintText, query string, cursor int) (string, int) {
+	if strings.ContainsAny(query, "\r\n") {
+		query = strings.Map(func(r rune) rune {
+			if r == '\n' || r == '\r' {
+				return ' '
+			}
+			return r
+		}, query)
+	}
 	promptW := ansi.StringWidth(prompt)
 	textStyle := lipgloss.NewStyle().Foreground(m.theme.TextPrimary)
 	if m.width > 0 && promptW+ansi.StringWidth(query)+1+ansi.StringWidth(hintText) > m.width {
@@ -1339,7 +1753,15 @@ func (m Model) renderPromptInput(prompt, hintText, query string, cursor int) (st
 func (m Model) renderFooterWithCursor() (string, int, bool) {
 	if m.mode == modeSearch {
 		prompt := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render(" Find > ")
-		rendered, cursorX := m.renderPromptInput(prompt, "  [Enter search · Esc clear]", m.searchQuery, m.searchCursor)
+		hint := "  [Enter search · Esc clear]"
+		if strings.TrimSpace(m.searchQuery) != "" {
+			if len(m.searchMatches) == 0 {
+				hint = "  [0 matches · Esc clear]"
+			} else {
+				hint = fmt.Sprintf("  [%d/%d · ↑/↓ step · Enter jump · Esc clear]", m.searchMatchIdx+1, len(m.searchMatches))
+			}
+		}
+		rendered, cursorX := m.renderPromptInput(prompt, hint, m.searchQuery, m.searchCursor)
 		return rendered, cursorX, true
 	}
 
@@ -1354,20 +1776,11 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 	}
 
 	if m.mode == modeComment && (m.commentTarget != nil || m.commentEditID != "" || m.commentGeneral) {
-		promptLabel := " Edit "
-		if m.commentGeneral {
-			promptLabel = " General "
-		} else if m.commentEditID == "" && m.commentTarget != nil {
-			lineNo := m.commentTarget.NewLine
-			if m.commentTarget.Kind == snapshot.LineDel {
-				lineNo = m.commentTarget.OldLine
-			}
-			loc := fmt.Sprintf(":%d", lineNo)
-			if m.commentEndLine > lineNo {
-				loc = fmt.Sprintf(":%d-%d", lineNo, m.commentEndLine)
-			}
-			promptLabel = fmt.Sprintf(" Comment %s ", loc)
+		if !m.isCompact() {
+			hint := lipgloss.NewStyle().Foreground(m.theme.TextMuted).Render(" Comment — Tab/click type · Enter save · Shift+Enter newline · Esc cancel")
+			return ansi.Truncate(hint, m.width, "…"), 0, false
 		}
+		promptLabel := m.commentComposerTitle(false)
 		k := comments.NormalizeKind(m.commentKind)
 		prompt := lipgloss.NewStyle().
 			Foreground(m.theme.Accent).
@@ -1403,12 +1816,8 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 			Foreground(lipgloss.Color("#111111")).
 			Bold(true).
 			Render(fmt.Sprintf(" VISUAL%s · %d %s ", sideLabel, codeLines, lineWord))
-		sendLabel := "send to agent"
-		if !m.canComment() {
-			sendLabel = "ask agent"
-		}
 		hintText := "  " + joinEnabledHints(
-			footerHintPart{m.keymap.IsEnabled(actVisualSend), m.keymap.Primary(actVisualSend) + " " + sendLabel},
+			footerHintPart{m.canSendToAgent() && m.keymap.IsEnabled(actVisualSend), m.keymap.Primary(actVisualSend) + " send to agent"},
 			footerHintPart{m.canComment() && m.keymap.IsEnabled(actAddComment), m.keymap.Primary(actAddComment) + " comment"},
 			footerHintPart{m.keymap.IsEnabled(actCopyCode), m.keymap.Primary(actCopyCode) + " copy"},
 			footerHintPart{m.keymap.IsEnabled(actCopyLocation), m.keymap.Primary(actCopyLocation) + " path:line"},
@@ -1429,28 +1838,30 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 		), 0, false
 	}
 
-	fileInfo := ""
-	if m.selectedPath != "" {
-		fileInfo = fmt.Sprintf(" %s  ", sanitizeSingleLine(m.selectedPath))
-	}
-	reviewedBadge := ""
-	if m.selectedPath != "" && m.canReviewMark() && m.isFileReviewed(m.selectedPath) {
-		reviewedBadge = lipgloss.NewStyle().
-			Foreground(m.theme.StatusAdd).
-			Bold(true).
-			Render("[✓ reviewed]  ")
-	}
-	riskBadge := ""
-	if m.selectedPath != "" && m.fileRisks != nil {
-		if risk, ok := m.fileRisks[m.selectedPath]; ok && risk.IsHighSignal() {
-			fg := m.theme.StatusMod
-			if risk.Level == snapshot.RiskSecret || risk.Level == snapshot.RiskTestDel {
-				fg = m.theme.StatusDel
-			}
-			riskBadge = lipgloss.NewStyle().
-				Foreground(fg).
+	fileInfo := " "
+	var reviewedBadge, riskBadge string
+	if m.isCompact() {
+		fileInfo = ""
+		if m.selectedPath != "" {
+			fileInfo = fmt.Sprintf(" %s  ", sanitizeSingleLine(m.selectedPath))
+		}
+		if m.selectedPath != "" && m.canReviewMark() && m.isFileReviewed(m.selectedPath) {
+			reviewedBadge = lipgloss.NewStyle().
+				Foreground(m.theme.StatusAdd).
 				Bold(true).
-				Render("[! " + risk.Summary() + "]  ")
+				Render("[✓ reviewed]  ")
+		}
+		if m.selectedPath != "" && m.fileRisks != nil {
+			if risk, ok := m.fileRisks[m.selectedPath]; ok && risk.IsHighSignal() {
+				fg := m.theme.StatusMod
+				if risk.Level == snapshot.RiskSecret || risk.Level == snapshot.RiskTestDel {
+					fg = m.theme.StatusDel
+				}
+				riskBadge = lipgloss.NewStyle().
+					Foreground(fg).
+					Bold(true).
+					Render("[! " + risk.Summary() + "]  ")
+			}
 		}
 	}
 
@@ -1470,6 +1881,13 @@ func (m Model) renderFooterWithCursor() (string, int, bool) {
 			footerHintPart{m.keymap.IsEnabled(actLeft) || m.keymap.IsEnabled(actRight), m.keymap.PairSlash(actLeft, actRight) + " fold/open"},
 			footerHintPart{m.keymap.IsEnabled(actSearch), m.keymap.Primary(actSearch) + " filter"},
 			footerHintPart{m.keymap.IsEnabled(actHelp), m.keymap.Primary(actHelp) + " help"},
+		)
+	case !m.inSidebar() && m.canComment() && m.cursorRow >= 0 && m.cursorRow < len(m.rows) && m.rows[m.cursorRow].isComment:
+		keys = joinEnabledHints(
+			footerHintPart{m.keymap.IsEnabled(actEdit), m.keymap.Primary(actEdit) + " edit"},
+			footerHintPart{m.keymap.IsEnabled(actToggleCommentStatus), m.keymap.Primary(actToggleCommentStatus) + " toggle"},
+			footerHintPart{m.keymap.IsEnabled(actDeleteComment), m.keymap.Primary(actDeleteComment) + " del"},
+			footerHintPart{m.keymap.IsEnabled(actCommentsPanel), m.keymap.Primary(actCommentsPanel) + " comments"},
 		)
 	case m.scope == snapshot.ScopeCommit:
 		keys = joinEnabledHints(

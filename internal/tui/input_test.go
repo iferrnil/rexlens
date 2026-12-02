@@ -51,3 +51,46 @@ func TestInputSliceWindowAndFuzzyMatch(t *testing.T) {
 		t.Fatalf("expected valid CJK rune subsequence to match")
 	}
 }
+
+func TestWrapTextWithCursorMultiLineAndCJK(t *testing.T) {
+	t.Parallel()
+
+	// Explicit newline places cursor at start of second line.
+	lines, row, col := wrapTextWithCursor("hello\nworld", 6, 20, 4)
+	if len(lines) != 2 || lines[0] != "hello" || lines[1] != "world" || row != 1 || col != 0 {
+		t.Fatalf("unexpected newline wrap: lines=%q row=%d col=%d", lines, row, col)
+	}
+
+	// Double-width CJK soft wraps before exceeding display width.
+	cjk := "你好世界测试"
+	cjkLines, cRow, cCol := wrapTextWithCursor(cjk, len([]rune(cjk)), 6, 4)
+	if len(cjkLines) != 2 || cjkLines[0] != "你好世" || cjkLines[1] != "界测试" || cRow != 1 || cCol != 6 {
+		t.Fatalf("unexpected CJK wrap: lines=%q row=%d col=%d", cjkLines, cRow, cCol)
+	}
+
+	// Viewport windowing scrolls when line count exceeds maxLines while tracking cursor.
+	scrollText := "l1\nl2\nl3\nl4\nl5"
+	vis, sRow, sCol := wrapTextWithCursor(scrollText, len([]rune(scrollText)), 10, 3)
+	if len(vis) != 3 || vis[0] != "l3" || vis[2] != "l5" || sRow != 2 || sCol != 2 {
+		t.Fatalf("unexpected scrolled window: vis=%q row=%d col=%d", vis, sRow, sCol)
+	}
+
+	// Vertical cursor movement across multi-line text preserves column or clamps to shorter line.
+	ml := "abcdef\nxy\n123456"
+	if got := moveCursorVertical(ml, 4, 1); got != 9 { // col 4 on line 0 -> clamped to end of "xy" (index 9)
+		t.Fatalf("expected down from col 4 to clamp at 9, got %d", got)
+	}
+	if got := moveCursorVertical(ml, 14, -1); got != 9 { // col 4 on line 2 -> clamped to end of "xy" (index 9)
+		t.Fatalf("expected up from line 2 col 4 to clamp at 9, got %d", got)
+	}
+	if got := moveCursorVertical(ml, 8, -1); got != 1 { // col 1 on line 1 -> col 1 on line 0
+		t.Fatalf("expected up from line 1 col 1 to land at 1, got %d", got)
+	}
+
+	// Multi-line paste preserves newlines while normalizing CRLF and stripping ANSI.
+	buf := ""
+	cur := 0
+	if !insertMultilineTextAtCursor(&buf, &cur, "\x1b[31mline1\x1b[0m\r\nline2") || buf != "line1\nline2" || cur != 11 {
+		t.Fatalf("unexpected multiline paste: buf=%q cur=%d", buf, cur)
+	}
+}
